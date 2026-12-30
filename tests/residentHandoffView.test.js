@@ -1617,3 +1617,64 @@ test('renderは画面へ取り付けた帯を端末のfit予約より前に同�
   });
   assert.deepEqual(events, ['mount', 'attach', 'observe']);
 });
+
+// #840: フォーカスを持つ帯のボタンが隠れると、打った文字がどこにも入らなくなる。
+function focusFixture() {
+  const doc = fakeDocument();
+  const store = View.createDraftStore();
+  const terminal = { name: 'terminal' };
+  const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onOpenSettings() {}, onOpenDefinition() {},
+    onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { doc.activeElement = terminal; } });
+  return { doc, store, terminal, make };
+}
+const restartFailedState = running({ status: 'error', error: '理由', restartFailed: { keptEngine: 'claude' } });
+const restartingState = running({ status: 'starting', restartHold: { stage: 'starting', cause: 'definition' } });
+
+test('フォーカスを持つ帯のボタンが隠れたら、下の欄の入力欄が見えていれば入力欄へ、無ければ端末へ移す', () => {
+  const cases = [
+    ['定義を開く → 起動し直し中', 'definition', restartFailedState, restartingState],
+    ['定義を開く → 帯なし', 'definition', restartFailedState, running()],
+    ['閉じる → 帯なし', 'dismiss', running({ handoffNotice: 'done' }), running()],
+    ['もう一度試す → 段階 1/2', 'retry', running({ handoffNotice: 'failed' }), running({ handoff: { phase: 'summarizing' } })],
+    ['設定を開く → 帯なし', 'settings', running({ handoffNotice: 'halted' }), running()],
+  ];
+  for (const [label, name, before, after] of cases) {
+    for (const draft of ['', '書きかけ']) {
+      const { doc, terminal, make } = focusFixture();
+      const band = make();
+      band.update(before);
+      if (draft) band.textarea.input(draft);
+      doc.activeElement = band[name];
+      band.update(after);
+      assert.equal(doc.activeElement, draft ? band.textarea : terminal, `${label}（欄${draft ? 'あり' : 'なし'}）`);
+    }
+  }
+});
+
+test('帯のボタンが隠れても、フォーカスが別の場所にあれば動かさない', () => {
+  const { doc, make } = focusFixture();
+  const band = make();
+  band.update(restartFailedState);
+  const elsewhere = { name: 'elsewhere' };
+  doc.activeElement = elsewhere;
+  band.update(restartingState);
+  assert.equal(doc.activeElement, elsewhere);
+});
+
+test('帯を作り直すとき、フォーカスを持っていたボタンが出ていればそこへ戻し、無ければ端末へ移す', () => {
+  for (const [label, after, shown] of [['出ている', restartFailedState, true], ['隠れた', restartingState, false]]) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(restartFailedState);
+    doc.activeElement = first.definition;
+    first.destroy();
+    const second = make();
+    second.element.isConnected = false; // 画面へつなぐ前は、古いボタンがまだフォーカスを持っている。
+    second.update(after);
+    assert.equal(doc.activeElement, first.definition, `${label}: つなぐ前は動かさない`);
+    doc.activeElement = null; // 古い帯を画面から外すと、フォーカスは失われる。
+    second.element.isConnected = true;
+    second.sync();
+    assert.equal(doc.activeElement, shown ? second.definition : terminal, label);
+  }
+});

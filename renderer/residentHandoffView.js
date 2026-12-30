@@ -338,6 +338,8 @@
       },
       // 本体が入力を預からなかった出来事の連番を取り込む（取り込み済みの連番）。最初に見た連番は基準にするだけ（画面の読み直しで、古い拒否を新しい拒否と取り違えない）。
       rejectionSeen: null,
+      // 作り直す前の帯でフォーカスを持っていた部品の番号（新しい帯が引き取る。無ければ null）。
+      focusHandover: null,
       /** 本体の連番が増えていれば、新しい拒否として 1 回だけ知らせを出す（欄が拒否した入力と同じ tooLong・noticeSerial。表示と解除は acknowledgeInput と 2/2 から抜けたときだけ）。 */
       absorbRejections(seq) {
         if (!Number.isFinite(seq)) return;
@@ -613,7 +615,27 @@
       syncBodyScroll(body, retryNote, model?.kind || null, note, previousBody, !bodyInitialized);
       bodyInitialized = true;
     }
+    // フォーカスを持てる帯の部品（作り直しの引き継ぎは、この並びの番号で行う）。
+    const bandParts = [body, retry, settings, definition, dismiss];
     function render() {
+      const held = bandParts.find(part => part === document.activeElement);
+      renderContent();
+      keepFocus(held);
+    }
+    // フォーカスを持つ帯の部品が隠れる・作り直されると、打った文字がどこにも入らなくなる。下の欄か端末へ移す（別の場所のフォーカスは奪わない）。
+    function keepFocus(held) {
+      // 作り直した帯は、画面につながってから引き取る。
+      const handover = band.isConnected !== false ? draft.focusHandover : null;
+      if (handover !== null) draft.focusHandover = null;
+      const target = held || bandParts[handover];
+      if (!target) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== held) return;
+      if (!band.hidden && !target.hidden) { if (!held) target.focus(); return; }
+      if (!dock.hidden && !compose.hidden) textarea.focus();
+      else if (handlers.onReturnFocus) handlers.onReturnFocus();
+    }
+    function renderContent() {
       const hadFocus = hasFocus(); // 隠す前の、欄とその中のボタンのフォーカス。
       const model = bandModel(lastState);
       band.hidden = !model;
@@ -845,6 +867,8 @@
     function destroy() {
       if (bodyInitialized && !band.hidden && band.parentElement?.clientHeight) previousBody.scrollTop = body.scrollTop;
       destroyed = true;
+      const focused = bandParts.indexOf(document.activeElement);
+      draft.focusHandover = focused < 0 ? null : focused;
       resizeObserver?.disconnect();
       draft.unsubscribe(sync);
       finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。

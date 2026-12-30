@@ -1950,7 +1950,7 @@ function failCleanupOf(t, kind) {
   return failing;
 }
 
-async function cleanupWaiting(t, { registered, stopped, kind = 'pending' }) {
+async function cleanupWaiting(t, { registered, stopped, kind = 'pending', alive = async () => true }) {
   const c = connectedSidebar(t, listed());
   const directory = path.dirname(c.file);
   const pendingStore = pendingFiles(c);
@@ -1959,7 +1959,7 @@ async function cleanupWaiting(t, { registered, stopped, kind = 'pending' }) {
   const create = () => require('../utils/residentAgentRuntime').createResidentRuntime({
     files,
     launch: async request => { launches.push([request.agent.id, request.conversationId]); const termId = request.agent.id === 'one' ? '7' : '8'; request.onPane?.(termId); return { termId, conversationId: request.conversationId || CONVERSATION }; },
-    stop: async () => {}, restore: async () => null, screen: async () => null, alive: async () => true,
+    stop: async () => {}, restore: async () => null, screen: async () => null, alive,
     handoff: handoffStub(pendingStore), handOffConfirmed: confirmedByMain(c),
   });
   let runtime = create();
@@ -2051,25 +2051,129 @@ test('片付けを待つ間の保存・停止・再開・預かり・削除は�
   assert.deepEqual(s.added(), []);
 });
 
-// A31: 片付けの完了後に戻った常駐は、停止していたかによらず、新しい常駐として起動する。
+// A31: 片付けの完了後に戻った常駐は、停止していれば停止のまま登録し、動作中なら新しい会話で起動する。
+const assertResumes = async s => {
+  const revision = s.runtime().stopRevision('one');
+  await s.runtime().resume('one');
+  await s.settle();
+  assert.deepEqual(s.added(), [['one', null]]);
+  assert.equal(s.files.read('one').stopped, false);
+  assert.equal(s.runtime().stopRevision('one'), revision);
+};
+
 for (const registered of [true, false]) {
   for (const stopped of [false, true]) {
     for (const restarted of [false, true]) {
       const name = `${registered ? '登録済み' : '未登録'}・${stopped ? '停止済み' : '動作中'}${restarted ? '・片付けの途中で起動し直す' : ''}`;
-      test(`片付けの完了後に定義が戻ると、定義の読み取りだけで新しい常駐として1回だけ起動する（${name}）`, async t => {
+      test(`片付けの完了後に定義が戻ると、定義の読み取りだけで、停止していれば停止中として登録し、動作中なら1回だけ起動する（${name}）`, async t => {
         const s = await cleanupWaiting(t, { registered, stopped });
         if (restarted) await s.restart();
+        const revision = s.runtime().stopRevision('one');
         s.failing.on = false;
         await s.settle();
         assert.equal(s.files.read('one'), null);
         assert.deepEqual(s.added(), []);
+        assert.equal(s.runtime().stopRevision('one'), revision);
+        assert.equal(s.runtime().isStopped('one'), stopped);
         await s.returnDefinition();
         await s.returnDefinition();
-        assertRenewed(s, false);
+        assertRenewed(s, stopped);
+        assert.equal(s.runtime().stopRevision('one'), revision);
+        if (stopped) await assertResumes(s);
       });
     }
   }
 }
+
+// 停止済みの常駐の片付けを終えた状態。
+async function cleanedStopped(t, options = {}) {
+  const s = await cleanupWaiting(t, { registered: true, stopped: true, ...options });
+  const revision = s.runtime().stopRevision('one');
+  assert.ok(revision > 0);
+  s.failing.on = false;
+  await s.settle();
+  return { ...s, revision };
+}
+const assertStillStopped = async s => {
+  assertRenewed(s, true);
+  assert.equal(s.runtime().stopRevision('one'), s.revision);
+  s.c.states.splice(0, s.c.states.length, ...s.runtime().states().filter(state => state.id === 'one'));
+  await s.c.sidebar.load();
+  assert.equal(s.c.sidebar.section.textContent.includes('停止中'), true);
+};
+
+// 戻った定義を受け付けてから登録するまでの間（前の周期の確認が終わらない）に、定義がまた使えなくなる。
+// 手放したあとは常駐のペインが無く、保護の判定は定義を読まないため、サイドバーの読み取りを使う。
+const breakRead = s => { fs.writeFileSync(s.c.file, '{ broken'); s.c.context.residentAgents.read(); };
+const INTERRUPTIONS = {
+  また抜ける: [async s => { breakRead(s); s.c.write(onlyTwo()); s.c.context.residentAgents.read(); await tick(); }, false],
+  読めなくなる: [async s => { breakRead(s); await tick(); }, true],
+  読めないまま調停される: [async s => { breakRead(s); void s.runtime().reconcile({ agents: [], error: '読めません' }); await tick(); }, false],
+};
+for (const [name, [interrupt, registers]] of Object.entries(INTERRUPTIONS)) {
+  test(`停止済みの常駐の定義を受け付けた直後に${name}と、戻ったあとも停止のまま登録する`, async t => {
+    const gate = gateOf();
+    let hold = false;
+    const s = await cleanedStopped(t, { alive: async () => { if (hold) await gate.promise; return true; } });
+    hold = true;
+    const busy = s.runtime().tick();
+    await tick();
+    s.c.write(listed());
+    s.c.context.residentAgents.read();
+    await tick();
+    assert.equal(s.state(), undefined); // 登録はまだ。
+    await interrupt(s);
+    assert.equal(s.runtime().stopRevision('one'), s.revision);
+    hold = false;
+    gate.open();
+    await busy;
+    await s.settle();
+    assert.equal(!!s.state(), registers);
+    assert.deepEqual(s.added(), []);
+    await s.returnDefinition();
+    await assertStillStopped(s);
+    await assertResumes(s);
+  });
+}
+
+test('停止済みの常駐の定義をアプリ内の保存で戻すと、停止のまま登録し、再開すると新しい会話で起動する', async t => {
+  const s = await cleanedStopped(t);
+  await appOperations(s.c)('save', agent('one', '一番'));
+  await s.settle();
+  await assertStillStopped(s);
+  await assertResumes(s);
+});
+
+test('停止済みの常駐を停止のまま登録したあと、アプリを起動し直しても停止のまま', async t => {
+  const s = await cleanedStopped(t);
+  await s.returnDefinition();
+  await s.restart();
+  await assertStillStopped(s);
+  await assertResumes(s);
+});
+
+test('停止済みの常駐の定義が戻って登録を待つ間にアプリ内で削除すると、停止の状態を捨てる', async t => {
+  const gate = gateOf();
+  let hold = false;
+  const s = await cleanedStopped(t, { alive: async () => { if (hold) await gate.promise; return true; } });
+  hold = true;
+  const busy = s.runtime().tick();
+  await tick();
+  s.c.write(listed());
+  s.c.context.residentAgents.read();
+  await tick();
+  const removing = appOperations(s.c)('remove', 'one');
+  await tick();
+  assert.equal(s.runtime().isStopped('one'), false);
+  assert.equal(s.runtime().stopRevision('one'), 0);
+  hold = false;
+  gate.open();
+  await Promise.all([busy, removing]);
+  await s.settle();
+  await appOperations(s.c)('save', agent('one', '一番'));
+  await s.settle();
+  assertRenewed(s, false);
+});
 
 test('片付けを待つ間にアプリ内で削除した定義は、片付けのあとに外で戻しても、読み取りだけでは起動しない', async t => {
   const s = await cleanupWaiting(t, { registered: true, stopped: false });
@@ -2188,7 +2292,7 @@ for (const after of ['付属ファイルの削除', 'ディレクトリの走査
       await s.settle();
       assert.equal(s.files.read('one'), null);
       await s.returnDefinition();
-      assertRenewed(s, false); // 片付けは終わっていて、戻った定義は新しい常駐として起動する。
+      assertRenewed(s, stopped); // 片付けは終わっていて、戻った定義は停止の状態だけを引き継いで登録する。
     });
   }
 }

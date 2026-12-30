@@ -147,6 +147,12 @@ function createResidentFiles(dataDirectory) {
     const key = agentKey(id);
     return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`), pending: path.join(directory, `${key}.pending`) };
   }
+  const removeLaunchNames = id => {
+    const prefix = agentKey(id) + '-';
+    for (const name of fs.readdirSync(directory)) {
+      if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log|\.access)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+    }
+  };
   return {
     list() {
       privateDirectory(directory);
@@ -194,10 +200,14 @@ function createResidentFiles(dataDirectory) {
     remove(id) {
       const paths = files(id);
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
-      const prefix = agentKey(id) + '-';
-      for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log|\.access)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
-      }
+      removeLaunchNames(id);
+    },
+    // 運用記録を残して、預かった文・起動票・指示ファイル・要点を消す。確定した手放しの片付けで、印の付いた記録を最後に扱うために使う。
+    removeLeftovers(id) {
+      const paths = files(id);
+      fs.rmSync(paths.pending, { force: true });
+      removeLaunchNames(id);
+      fs.rmSync(paths.instructions, { force: true });
     },
   };
 }

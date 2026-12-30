@@ -1867,19 +1867,30 @@ test('画面のメインフレーム以外からのペインを閉じる要求�
   assert.deepEqual(w.killed, ['7']);
 });
 
-// A25: 実際のファイルと削除の順で、預かった文だけを消せない状態にする。
-function failPendingRemoval(t) {
-  const original = fs.rmSync;
+// A25: 実際のファイルと削除の順で、定義 one の片付けの 1 か所だけを失敗させる。
+// record は印の付いた記録の削除と、空の記録への置き換え。mark は印の保存。
+const CLEANUP_TARGETS = {
+  pending: name => name.endsWith('.pending'), ticket: name => name.endsWith('.launch'),
+  instructions: name => name.endsWith('.md'), summary: name => name.endsWith('.handoff'), record: name => name.endsWith('.json'),
+};
+function failCleanupOf(t, kind) {
+  const { rmSync, renameSync } = fs;
   const failing = { on: true };
+  const ofOne = file => path.basename(String(file)).startsWith(agentKey('one'));
+  const marking = temporary => fs.readFileSync(temporary, 'utf8').includes('"discarding":true');
   fs.rmSync = (file, options) => {
-    if (failing.on && String(file).endsWith('.pending')) throw new Error('permission denied');
-    return original(file, options);
+    if (failing.on && ofOne(file) && CLEANUP_TARGETS[kind]?.(String(file))) throw new Error('permission denied');
+    return rmSync(file, options);
   };
-  t.after(() => { fs.rmSync = original; });
+  fs.renameSync = (from, to) => {
+    if (failing.on && ofOne(to) && String(to).endsWith('.json') && (kind === 'mark' ? marking(from) : kind === 'record' && !marking(from))) throw new Error('disk full');
+    return renameSync(from, to);
+  };
+  t.after(() => { Object.assign(fs, { rmSync, renameSync }); });
   return failing;
 }
 
-async function cleanupWaiting(t, { registered, stopped }) {
+async function cleanupWaiting(t, { registered, stopped, kind = 'pending' }) {
   const c = connectedSidebar(t, listed());
   const directory = path.dirname(c.file);
   const pendingStore = pendingFiles(c);
@@ -1905,7 +1916,9 @@ async function cleanupWaiting(t, { registered, stopped }) {
     }
   }
   assert.equal(pendingStore.addPending('one', PENDING_TEXT).ok, true);
-  const failing = failPendingRemoval(t);
+  files.writeInstructions('one', 'ROLE');
+  fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${OWNER}.handoff`), '要点', { mode: 0o600 });
+  const failing = failCleanupOf(t, kind);
   breakFile(c);
   c.write(onlyTwo());
   if (registered) mainReads(c); else c.context.reconcileResidents({ cleanup: true, announce: true });
@@ -2021,3 +2034,49 @@ test('片付けを待つ間に、定義が読めなくなる・もう一度抜�
   await s.settle();
   assertRenewed(s, true);
 });
+
+// A25: 定義を戻す前にアプリを起動し直しても、印と停止の要求を失わない。
+const AT_RESTART = { '定義だけが抜けている': () => {}, '定義ファイルが無い': c => fs.rmSync(c.file) };
+for (const kind of Object.keys(CLEANUP_TARGETS)) {
+  for (const [missing, remove] of Object.entries(AT_RESTART)) {
+    for (const registered of [true, false]) {
+      for (const stopped of [false, true]) {
+        test(`片付けの途中で、定義を戻す前に再起動する（${kind} が消せない・${missing}・${registered ? '登録済み' : '未登録'}・${stopped ? '停止済み' : '動作中'}）`, async t => {
+          const s = await cleanupWaiting(t, { registered, stopped, kind });
+          remove(s.c);
+          await s.restart();
+          await s.restart(); // 何度起動し直しても同じ。
+          assert.equal(s.files.read('one')?.discarding, true);
+          assert.equal(s.files.read('one').stopped, stopped);
+          assert.deepEqual(s.added(), []);
+          await s.returnDefinition();
+          assertWaiting(s, stopped);
+          s.failing.on = false;
+          await s.settle();
+          assertRenewed(s, stopped);
+        });
+      }
+    }
+  }
+}
+
+for (const stopped of [false, true]) {
+  for (const restarts of [false, true]) {
+    test(`片付け中の印を保存できない間は確定せず、${restarts ? '再起動して' : 'そのまま'}定義を戻すと常駐のまま続ける（${stopped ? '停止済み' : '動作中'}）`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped, kind: 'mark' });
+      assert.equal(s.files.read('one').discarding, undefined);
+      assert.equal(s.files.read('one').conversationId, CONVERSATION);
+      assert.equal(pendingCount(s.pendingStore), 1);
+      assert.equal(s.c.context.isProtectedResidentPane('7'), true);
+      // 定義を戻してから起動し直す（定義が無いままの起動は、今までどおり孤立した記録として片付ける）。
+      if (restarts) { await s.runtime().close(); s.c.write(listed()); await s.restart(); }
+      else await s.returnDefinition();
+      s.failing.on = false;
+      await s.settle();
+      assert.equal(s.files.read('one').stopped, stopped);
+      assert.equal(s.files.read('one').conversationId, CONVERSATION);
+      assert.equal(pendingCount(s.pendingStore), 1);
+      assert.equal(s.state().status === 'stopped', stopped);
+    });
+  }
+}

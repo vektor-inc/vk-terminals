@@ -692,7 +692,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }, conversationLookupMs);
       if (!isValidConversationId(id)) return;
       if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
-      onConversation(id);
+      onConversation(id, result.conversationId ?? null);
       // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない（停止の呼び出し元は、上で受け取った ID を控える）。
       runtime.rememberConversation(owner.id, owner.token, id, { staleResultId: result.conversationId ?? null });
     } catch (error) {
@@ -717,9 +717,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   async function stop(record, { beforeSignal, beforeRelease = () => true, termination, onConversation } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
-    if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner, onConversation);
-    if (termination) termination.stage ||= 'before-signal';
-    if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    // paneEnded は、終了を確かめたあと、会話の保存を待っていたペイン。終了の指示は送らず、起動の情報を消すところから進める。
+    if (record.paneEnded !== true) {
+      if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner, onConversation);
+      if (termination) termination.stage ||= 'before-signal';
+      if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    }
     if (termination) termination.stage = 'confirmed';
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);

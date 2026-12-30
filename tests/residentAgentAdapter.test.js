@@ -725,3 +725,62 @@ for (const [flow, recoveredFirst] of [['手放しの候補の停止', true], ['�
     });
   }
 }
+
+// A27: 定義が抜けた回復の一覧と停止が重なっても、取り直した会話の ID を保存するまで、起動の情報を消さない。
+const NO_DEFINITIONS = { agents: [], error: '' };
+for (const order of ['停止の途中で候補になる', '候補になってから停止する']) {
+  for (const failures of [1, Infinity]) {
+    for (const recovers of failures === Infinity ? [false, true] : [true]) {
+      test(`A27: ${order}・会話の保存の失敗が${failures === 1 ? '1回だけ' : '続く'}${failures === Infinity ? (recovers ? '（終了の前に直る）' : '（直らないまま終了）') : ''}`, async t => {
+        const gate = gated(); const reached = gated();
+        const f = codexStopFixture(t, { findConversation: async () => { reached.open(); if (order === '停止の途中で候補になる') await gate.promise; return NEW_CONVERSATION; } });
+        let remaining = 0;
+        const files = { ...f.files, save: record => {
+          if (record.conversationId === NEW_CONVERSATION && remaining > 0) { remaining--; throw new Error('disk full'); }
+          f.files.save(record);
+        } };
+        const runtime = createResidentRuntime({ files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+        f.adapter.setRuntime(runtime);
+        await runtime.reconcile({ agents: [codexAgent], error: '' });
+        remaining = failures;
+        const stopping = runtime.stop('one');
+        if (order === '停止の途中で候補になる') await reached.promise;
+        const recovering = runtime.reconcile(NO_DEFINITIONS, { recovered: true });
+        runtime.observeDefinitions({ agents: [], error: 'unreadable' }); // 確定させない。
+        gate.open();
+        await Promise.all([stopping, recovering]);
+        if (failures === Infinity) {
+          await runtime.tick(); await runtime.tick();
+          // 保存できない間は、起動票・起動結果・所有を残し、終了の指示を重ねない。
+          assert.deepEqual([f.file, f.file + '.result'].map(file => fs.existsSync(file)), [true, true]);
+          assert.equal(f.adapter.owns('9'), true);
+        }
+        if (recovers) { remaining = 0; await runtime.tick(); await runtime.tick(); }
+        assert.equal(f.order.filter(item => item === 'stop').length, 1);
+        await runtime.close();
+        remaining = 0;
+        const next = createResidentRuntime({ files: f.files, ...createResidentAdapter({ dataDirectory: f.directory, files: f.files, listPtys: () => [], getPty: () => null,
+          restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, createPane: async () => ({ error: 'no pane' }) }), screen: async () => null, canLaunch: () => false });
+        await next.reconcile({ agents: [codexAgent], error: '' });
+        assert.equal(f.files.read('one').stopped, true);
+        // 一度も保存できずに終了した回は、記録に新しい ID を書けていない（ディスクに書けないため）。
+        assert.equal(f.files.read('one').conversationId, recovers ? NEW_CONVERSATION : OTHER);
+      });
+    }
+  }
+}
+
+test('A27: 停止を終えられなかったあとに届いた新しい会話の ID は、停止の前に取り直した控えで戻さない', async t => {
+  const NEWER = '55555555-5555-4555-8555-555555555555';
+  let fail = true;
+  const f = codexStopFixture(t, { findConversation: () => (fail ? NEW_CONVERSATION : null), stopPane: async () => { if (fail) throw new Error('cannot stop'); } });
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  await assert.rejects(runtime.stop('one'), /cannot stop/);
+  f.writeResult({ conversationId: NEWER }); // ランナーが起動結果を更新し、周期の確認で届いた。
+  runtime.rememberConversation('one', TOKEN, NEWER);
+  fail = false;
+  await runtime.tick();
+  assert.equal(f.files.read('one').conversationId, NEWER);
+});

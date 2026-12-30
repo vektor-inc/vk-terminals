@@ -631,8 +631,14 @@
       if (!target) return;
       const active = document.activeElement;
       if (active && active !== document.body && active !== held) return;
-      if (!band.hidden && !target.hidden) { if (!held) target.focus(); return; }
-      if (!dock.hidden && !compose.hidden) textarea.focus();
+      if (!band.hidden && !target.hidden) {
+        if (held) return;
+        target.focus();
+        if (document.activeElement === target) return; // 本文はあふれていないとフォーカスできないため、戻せたかを確かめる。
+      }
+      // 入力を固定していない間の引き継ぎは、端末への入力で取りやめる。やり直しを押したあとと段階 1/2 は、下の欄が出ていても端末へ移す。
+      const cancelByTerminal = !restarting && phase !== 'switching' && (target === retry || phase === 'summarizing');
+      if (!cancelByTerminal && !dock.hidden && !compose.hidden) textarea.focus();
       else if (handlers.onReturnFocus) handlers.onReturnFocus();
     }
     function renderContent() {

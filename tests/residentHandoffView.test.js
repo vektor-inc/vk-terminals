@@ -116,7 +116,7 @@ function fakeDocument() {
     fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
     contains(node) { return node === this || this.children.some(child => typeof child !== 'string' && child.contains(node)); }
   }
-  const doc = { createElement: tag => { const el = new El(tag); el.focus = () => { doc.activeElement = el; }; return el; }, activeElement: null };
+  const doc = { createElement: tag => { const el = new El(tag); el.focus = () => { if (['button', 'textarea'].includes(tag) || 'tabindex' in el.attrs) doc.activeElement = el; }; return el; }, activeElement: null };
   return doc;
 }
 function makeBand(overrides = {}) {
@@ -1646,7 +1646,9 @@ test('フォーカスを持つ帯のボタンが隠れたら、下の欄の入�
       if (draft) band.textarea.input(draft);
       doc.activeElement = band[name];
       band.update(after);
-      assert.equal(doc.activeElement, draft ? band.textarea : terminal, `${label}（欄${draft ? 'あり' : 'なし'}）`);
+      // 段階 1/2 は端末への入力で取りやめるため、欄があっても端末へ移す。
+      const expected = draft && name !== 'retry' ? band.textarea : terminal;
+      assert.equal(doc.activeElement, expected, `${label}（欄${draft ? 'あり' : 'なし'}）`);
     }
   }
 });
@@ -1676,5 +1678,44 @@ test('帯を作り直すとき、フォーカスを持っていたボタンが�
     second.element.isConnected = true;
     second.sync();
     assert.equal(doc.activeElement, shown ? second.definition : terminal, label);
+  }
+});
+
+test('A17: 下書きがあっても、やり直しを押したあとと段階 1/2 は端末へ移し、入力を固定している間は欄へ移す', () => {
+  const summarizing = running({ handoff: { phase: 'summarizing' } });
+  const failed = running({ handoffNotice: 'failed' });
+  const cases = [
+    ['やり直し → 帯がいったん消える → 段階 1/2', 'retry', failed, [running(), summarizing], 'terminal'],
+    ['閉じる → 段階 1/2', 'dismiss', running({ handoffNotice: 'done' }), [summarizing], 'terminal'],
+    ['やり直し → 段階 2/2', 'retry', failed, [running({ handoff: { phase: 'switching' } })], 'textarea'],
+    ['やり直し → 起動し直し中', 'retry', failed, [restartingState], 'textarea'],
+  ];
+  for (const [label, name, before, states, expected] of cases) {
+    const { doc, terminal, make } = focusFixture();
+    const band = make();
+    band.update(before);
+    band.textarea.input('書きかけ');
+    doc.activeElement = band[name];
+    for (const state of states) {
+      band.update(state);
+      assert.equal(doc.activeElement, expected === 'terminal' ? terminal : band.textarea, label);
+    }
+  }
+});
+
+test('A18: 作り直し前だけ本文があふれていたら、新しい本文へは戻せないので、下の欄か端末へ移す', () => {
+  for (const draft of ['', '書きかけ']) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(restartFailedState);
+    if (draft) first.textarea.input(draft);
+    const body = first.element.children[0];
+    body.setAttribute('tabindex', '0'); // あふれた本文だけがフォーカスできる。
+    doc.activeElement = body;
+    first.destroy();
+    doc.activeElement = null;
+    const second = make();
+    second.update(restartFailedState);
+    assert.equal(doc.activeElement, draft ? second.textarea : terminal, `欄${draft ? 'あり' : 'なし'}`);
   }
 });

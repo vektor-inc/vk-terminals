@@ -6811,13 +6811,12 @@ function residentPlacement(termId, residentProtected) {
   return { resident, residentCloseHeld };
 }
 
-// ウィンドウを作り直したときの保護中のペインは、サイドバーの一覧を読んでから置き場を決める。
+// ウィンドウを作り直したときの保護中のペインの置き場を決める。サイドバーの一覧は、復元を問い合わせる前に読み終えておく。
 // 起動時の復元は常駐の復元より前でカードを確かめられないため、印（residentCheckCard）が付かず、常駐のままになる。
-async function placeRestoredResidentPanes(panes) {
-  const checked = panes.filter(pane => pane.residentCheckCard === true);
-  if (!checked.length) return;
-  await residentSidebar?.load();
-  for (const pane of checked) Object.assign(pane, residentPlacement(pane.id, true));
+function placeRestoredResidentPanes(panes) {
+  for (const pane of panes) {
+    if (pane.residentCheckCard === true) Object.assign(pane, residentPlacement(pane.id, true));
+  }
 }
 
 // 閉じたのに本体が終了を断ったペインへ、端末を作り直してつなぐ。
@@ -10986,6 +10985,8 @@ async function initApp() {
   if (initialRestorePending && Object.keys(terminals).length === 0) {
     initialRestorePending = false;
     let restored = null;
+    // 置き場の判定に使う一覧は、復元を問い合わせる前に読む。応答のあとに待ちを挟むと、待つ間に終了したペインの端末まで作ってしまう。
+    try { await residentSidebar?.load(); } catch (error) { console.warn('resident list load failed', error); }
     restoreWaitingUpdates = new Map();
     try { restored = await VKIpc.invoke('terminal:restore'); } catch (error) { console.warn('pane restore failed', error); }
     if (restored?.panes?.length) {
@@ -10994,7 +10995,7 @@ async function initApp() {
       internalBrowserWide = null;
       focusedPaneId = null;
       const validPanes = restored.panes.filter(p => /^pane-\d+$/.test(p.paneId) && /^\d+$/.test(String(p.id)));
-      await placeRestoredResidentPanes(validPanes);
+      placeRestoredResidentPanes(validPanes);
       const ids = new Set(validPanes.map(p => p.paneId));
       // 常駐ペインは、保存された並びのどこにあっても（古い保存も含めて）グリッドにも格納一覧にも置かない。
       const restoredLayout = ResidentPaneView.layoutForRestore(restored.order, restored.stashOrder, validPanes);

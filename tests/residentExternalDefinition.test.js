@@ -311,7 +311,7 @@ function paneScreen({ openable = true, ...overrides } = {}) {
     showDemotedPane: paneId => { context.terminals[paneId].resident = false; context.tree.order.push(paneId); return true; },
     requestAnimationFrame: callback => callback(), VKIpc: { send: (...args) => sent.push(args), invoke: async () => null }, ...overrides,
   };
-  vm.runInNewContext(['function residentPlacement', 'async function placeRestoredResidentPanes', 'async function restoreRefusedPanes',
+  vm.runInNewContext(['function residentPlacement', 'function placeRestoredResidentPanes', 'async function restoreRefusedPanes',
     'function adoptResidentPanes', 'function adoptResidentPane(', 'function removeFromPaneLayout', 'async function demoteResidentPanes'].map(marker => block(renderer, marker)).join('')
     + renderer.match(/^function isCloseLocked.*$/m)[0], context);
   const addPane = extra => { context.terminals['pane-9'] = { termId: '7', resident: false, ...extra }; context.tree.order.push('pane-9'); };
@@ -408,14 +408,60 @@ test('終了を断られたペインを戻す描画は、端末の作成の後�
   assert.deepEqual(f.calls, ['create', 'flush', 'capture', 'render', ['restore', 'focused']]);
 });
 
-test('ウィンドウの作り直しでは、サイドバーの一覧を読んでから置き場を決める。起動時の復元は確かめずに常駐のままにする', async () => {
+test('起動時の復元は、カードを確かめずに常駐のままにする', () => {
   const f = paneScreen({ openable: false });
   const startup = { id: '7', resident: true };
-  await f.context.placeRestoredResidentPanes([startup]);
-  assert.deepEqual(f.calls, []);
+  f.context.placeRestoredResidentPanes([startup]);
   assert.equal(startup.resident, true);
-  await f.context.placeRestoredResidentPanes([{ ...startup, residentCheckCard: true }]);
-  assert.deepEqual(f.calls, ['load']);
+});
+
+// 画面の起動処理のうち復元の部分を、実物のまま動かす。本体は、問い合わせの時点で生きているペインを返す。
+async function restoreWithExitDuringListLoad(exited) {
+  const live = new Map([['7', { paneId: 'pane-7', resident: true, residentCheckCard: true }], ['8', { paneId: 'pane-8' }]]);
+  const sent = []; const handlers = {};
+  const context = {
+    console: { warn() {} }, initialRestorePending: true, initialRenderDone: false, restoreWaitingUpdates: null, _idCounter: 0, DEFAULT_SIDEBAR_WIDTH: 280,
+    terminals: {}, tree: null, paneFocusMode: null, internalBrowserWide: null, focusedPaneId: null,
+    ResidentPaneView: require('../renderer/residentPaneView'),
+    residentSidebar: {
+      canOpenTermId: () => true, reloadIfIdle() {},
+      // 一覧を読んでいる間に、シェルが終了する。
+      load: async () => { await tick(); for (const id of exited) { live.delete(id); handlers['terminal:exit'](id); } },
+    },
+    VKIpc: {
+      on: (name, callback) => { handlers[name] = callback; },
+      invoke: async () => ({ panes: [...live].map(([id, pane]) => ({ id, ...pane })), order: [...live.values()].filter(pane => !pane.resident).map(pane => pane.paneId), stashOrder: [] }),
+      send: (...args) => sent.push(args),
+    },
+    createTerminal: async (paneId, _cwd, options, result) => { context.terminals[paneId] = { termId: result.id, resident: options.resident, term: { cols: 80, rows: 24, focus() {} } }; },
+    closePane: paneId => { delete context.terminals[paneId]; },
+    isSafeExternalUrl: () => true, render() {}, updatePaneCloseLock() {}, recomputeStatus() {}, fitTerminal() {}, markRestoredPaneRedraw() {},
+    showGenericToast() {}, showRestoreWarning() {}, requestAnimationFrame: callback => callback(),
+  };
+  const start = renderer.indexOf('  if (initialRestorePending && Object.keys(terminals).length === 0) {');
+  const restore = renderer.slice(start, renderer.indexOf('  // 起動時に既存端末が残っていた場合の防御', start));
+  vm.runInNewContext(block(renderer, 'function residentPlacement') + (block(renderer, 'function placeRestoredResidentPanes') || block(renderer, 'async function placeRestoredResidentPanes'))
+    + block(renderer, "VKIpc.on('terminal:exit'", '\n});') + `async function restoreStep() {\n${restore}\nreturn 'initial-pane';\n}`, context);
+  return { outcome: await context.restoreStep(), context, sent };
+}
+
+for (const [name, exited, remaining] of [['通常ペイン', ['8'], ['7']], ['常駐ペイン自身', ['7'], ['8']], ['すべてのペイン', ['7', '8'], []]]) {
+  test(`作り直した画面が一覧を読む間に${name}が終了しても、終了したペインの端末を作らない`, async () => {
+    const { outcome, context, sent } = await restoreWithExitDuringListLoad(exited);
+    assert.equal(JSON.stringify(Object.values(context.terminals).map(t => t.termId)), JSON.stringify(remaining));
+    const ready = sent.filter(args => args[0] === 'terminal:restore-ready').flatMap(args => args[1].map(pane => pane.id));
+    assert.equal(JSON.stringify(ready), JSON.stringify(remaining));
+    // すべて終了していたら、最初のペインを作る処理へ進み、画面を空のままにしない。
+    assert.equal(outcome, remaining.length ? undefined : 'initial-pane');
+  });
+}
+
+test('タイトル・PR の状態とエンジンの入れ替えは、ウィンドウがあっても戻す並びの記録に反映する（復元の途中は画面に届かない）', () => {
+  const title = main.indexOf("win.webContents.send('terminal:title'");
+  assert.ok(main.lastIndexOf('lastPaneLayout = applyTitleUpdateToLayout', title) > main.lastIndexOf('const paneNoteUpdate = parsePaneNoteUpdate', title));
+  for (const match of main.matchAll(/win\.webContents\.send\('terminal:engine-changed'/g)) {
+    assert.match(main.slice(match.index - 300, match.index), /lastPaneLayout = applyEngineChangeToLayout\([^\n]*\n\s*if \(win/);
+  }
 });
 
 test('変換の途中・画面の準備前は作り直さない', async () => {

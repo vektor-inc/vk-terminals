@@ -97,6 +97,12 @@ for (const engine of ['claude', 'codex']) {
       expect((await states(win))[0].termId).toBe(retainedTermId);
       const deadPid = launches(tmpHome)[8].pid;
       const shellTerm = (await states(win))[0].termId;
+      // 起動し直しの間は端末への入力が止まり、合図が捨てられるため、戻るのを待ってから送る（#840）。
+      // 上限は、起動を確かめてから入力を戻すまでの待ち（utils/residentRestartHold.js の SCREEN_FALLBACK_MS）より長くする。
+      await expect.poll(async () => {
+        const [state] = await states(win);
+        return state?.termId === retainedTermId && state.liveConfirmed === true && !state.restartHold;
+      }, { timeout: 30000 }).toBe(true);
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x1e'), shellTerm);
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(10);
       expect(launches(tmpHome)[9].id).toBe(first.conversationId);

@@ -560,7 +560,7 @@ const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
 })();
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
 // agents は調停が最後に受け付けた定義の一覧。サイドバーへの知らせに付ける（読めない・断られた一覧では更新しない）。
-// recoveryPending（回復待ち）は、定義を読めなかったあと、読める一覧をまだ調停が受け付けていない印。持つのはここ 1 か所で、ランタイムへは調停のたびに値を渡す。
+// recoveryPending（回復待ち）は、定義を読めなかったあと（手放しの候補があるうちにファイルが無くなった・候補の定義が戻ったときを含む）、読める一覧をまだ調停が受け付けていない印。持つのはここ 1 か所で、ランタイムへは調停のたびに値を渡す。
 // recoveryScheduled は、回復の調停を予約してから終えるまでの印。
 const residentReconcile = { revision: 0, cleanupPending: false, agents: null, recoveryPending: false, recoveryScheduled: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
@@ -577,7 +577,12 @@ function recordResidentDefinitionsRead(state) {
 }
 function observeResidentDefinitions(state) {
   if (recordResidentDefinitionsRead(state)) scheduleResidentRecovery(); // ランタイムより先に記録する（起動の途中はランタイムの参照が例外になる）。
-  residentRuntime?.observeDefinitions(state);
+  // 手放しの候補があるうちに、ファイルが無くなった・候補の定義が戻ったら、回復待ちに戻す。
+  if (residentRuntime?.observeDefinitions(state) === true) {
+    residentReconcile.recoveryPending = true;
+    residentReconcile.revision++; // 古い一覧の調停の完了で、手放さない。
+    if (!state.missing) scheduleResidentRecovery();
+  }
 }
 // 読み取りは保存や保護の判定の途中でも起きるため、回復の調停はその処理が終わってから、その時点の定義で行う。
 function scheduleResidentRecovery() {
@@ -603,23 +608,23 @@ ipcMain.handle('resident-agents:read', event => {
 });
 ipcMain.handle('resident-agents:register-templates', (event, ids) => {
   assertResidentDefinitionSender(event);
-  return residentTemplateApi.registerTemplates({ ids, store: residentAgents, files: require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR), reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
+  return residentTemplateApi.registerTemplates({ ids, store: residentAgents, files: require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR), reconcile: agents => reconcileResidents({ state: { agents, error: '' } }), notify: notifyResidentDefinitionsChanged });
 });
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);
-  const result = residentAgents.save(value);
-  if (result.ok) { reconcileResidents({ retryId: result.agent?.id }); notifyResidentDefinitionsChanged(); }
+  const { agents, ...result } = residentAgents.save(value); // agents は書き込んだ一覧。画面へは返さない。
+  if (result.ok) { reconcileResidents({ state: { agents, error: '' }, retryId: result.agent?.id }); notifyResidentDefinitionsChanged(); }
   return result;
 });
 ipcMain.handle('resident-agents:remove', async (event, id) => {
   assertResidentDefinitionSender(event);
-  const result = residentAgents.remove(id);
+  const { agents, ...result } = residentAgents.remove(id);
   if (result.ok) {
     // ランタイムが動いていない起動でも、その定義の運用記録・起動票を片付ける（失敗は警告だけ。手放しと通知は続ける）。
     if (!residentRuntime) {
       try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     }
-    reconcileResidents({ cleanup: true, removedId: id });
+    reconcileResidents({ state: { agents, error: '' }, cleanup: true, removedId: id });
     try { await processRoomNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
     notifyResidentDefinitionsChanged();
   }
@@ -4426,10 +4431,10 @@ function isProtectedResidentPane(termId, definitionIds) {
   // トークンの無いペインは、起動票も定義も読まずに通常ペイン。
   return !!pane?.residentToken && require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, pane, definitionIds === undefined ? currentResidentDefinitionIds() : definitionIds);
 }
-// 起動票の名前の鍵と突き合わせる、今の定義の ID。定義を読めないときは null（起動票の名前だけで決める）。
+// 起動票の名前の鍵と突き合わせる、今の定義の ID。定義を読めないとき・回復待ちでファイルが無いときは null（起動票の名前だけで決める）。
 function currentResidentDefinitionIds() {
   const state = residentAgents.read();
-  return state.error ? null : state.agents.map(agent => agent.id);
+  return state.error || (state.missing && residentReconcile.recoveryPending) ? null : state.agents.map(agent => agent.id);
 }
 // ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了・手放しを含む）通知のあとで、手放して残ったペインを知らせる。
 function notifyResidentState(state) {

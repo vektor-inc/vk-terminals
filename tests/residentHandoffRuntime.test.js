@@ -2309,3 +2309,14 @@ test('A21: 定義を読めなかったあとに抜けた常駐は、引き継ぎ
   assert.equal(before.calls.launches.length, 1);
   assert.equal(before.runtime.states().length, 0);
 });
+
+test('A22: 手放しの候補は、引き継ぎをやめても要点を確定まで残す', async () => {
+  const f = await started({ overrides: { forget: () => ['1'] } });
+  await tick(f.runtime);
+  const removed = f.calls.removed.length;
+  f.runtime.observeDefinitions({ agents: [], error: '読めません' });
+  const recovering = f.runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+  assert.equal(f.calls.removed.length, removed);
+  await recovering;
+  assert.equal(f.runtime.states().length, 0);
+});

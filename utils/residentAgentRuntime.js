@@ -69,6 +69,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   let closing = null;
   let validDefinitions = true;
   let agents = [];
+  // 手放しの候補: 回復の一覧に無い常駐の ID（記録だけがある未登録のものを含む）。確定（confirmHandOffs）までは、記録・起動票・要点・預かった文を残す。
+  const candidates = new Set();
+  const returnedCandidates = new Set(); // 定義が戻ったと読み取りで分かった候補。次の調停が引き戻すまで確定しない。
+  const handOffRetries = new Set(); // 確定できなかった候補。周期の処理でやり直す。
+  let definitionsPresent = true; // 最後に見た定義が、読めるファイルのものか。読めない・無い間は確定しない。
+  function keepDefined(id) {
+    candidates.delete(id); returnedCandidates.delete(id); handOffRetries.delete(id);
+  }
   function enqueue(operation) {
     const result = queue.then(operation);
     queue = result.catch(() => {}); // 呼び出し元へ失敗を返し、後続の停止操作は受け付ける。
@@ -749,6 +757,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify,
+    // 手放しの候補の要点は、引き継ぎをやめても確定まで残す。
+    removeSummaries: (id, keep) => { if (!candidates.has(id)) handoffDeps.removeSummaries(id, keep); },
     // 確定する候補の起動票のフォルダ。
     candidateFolder: (record, token) => readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record }).cwd }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
     turns, restartHold, deliveryAccess, runsDefinition, mayHaveStarted: token => stopMarks.mayHaveStarted(token),
@@ -923,20 +933,59 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { aborted = !!error.residentStopAborted; console.warn('Resident stop on delete:', error.message); }
       // 停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まず、次の起動の片付けに任せる。終了を試みたペインは、close で止め直さない。
       if (closed) { if (!aborted) entry.ownedOnDelete = false; return; }
+      if (candidates.has(id)) entry.ownedOnDelete = false; // 終了の指示は済んだ。確定の時に重ねて送らない。
     }
+    if (candidates.has(id)) return; // 手放しの候補は、確定（confirmHandOffs）まで片付けない。
+    discardEntry(entry);
+  }
+  // 定義の無い常駐を手放し、記録・起動票・要点を片付ける。控えられなければ false。
+  function discardEntry(entry) {
+    const id = entry.record.id;
     // 一覧に無いペインの引き渡しを控えられないうちは、起動票を消さない（次の調停でやり直す）。
-    try { deferUnlisted(id); } catch (error) { console.warn('Resident hand-off:', error.message); return; }
+    try { deferUnlisted(id); } catch (error) { console.warn('Resident hand-off:', error.message); return false; }
     let demoted = [];
     try { demoted = forget(id) || []; } catch (error) { console.warn('Resident hand-off:', error.message); }
     try { files.remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     entries.delete(id);
     try { notify({ ...shownRecord(entry.record), status: 'stopped', termId: null, deleted: true, demoted }); } catch (error) { console.warn('Resident deletion could not be notified:', error.message); }
+    return true;
+  }
+  // 手放しの確定。候補の記録・起動票・要点・預かった文を片付けるのは、ここだけ。
+  // 調停の順番の最後（ほかの常駐の復元と調停が済んだあと）に呼ぶ。ここより前に定義が戻れば常駐のまま続け、あとで戻れば新しい会話で起動する。
+  function confirmHandOffs(ids) {
+    if (closed || !validDefinitions || !definitionsPresent) return;
+    let confirmed = false;
+    for (const id of ids) {
+      handOffRetries.delete(id);
+      if (!candidates.has(id) || returnedCandidates.has(id)) continue;
+      const entry = entries.get(id);
+      if (entry) {
+        // 利用者が停止を求めた常駐の終了がまだなら、終えてから確定する。
+        if (entry.desired || (entry.ownedOnDelete && !entry.keepRunning && entry.record.termId && !entry.lostPane) || !discardEntry(entry)) {
+          handOffRetries.add(id);
+          continue;
+        }
+      } else {
+        try { deferUnlisted(id); files.remove(id); } catch (error) {
+          handOffRetries.add(id);
+          console.warn('Resident record could not be removed:', error.message);
+          continue;
+        }
+      }
+      candidates.delete(id);
+      confirmed = true;
+    }
+    if (confirmed) sweepHandoffFiles();
+  }
+  // 定義が無い常駐の要点・預かった文のファイルを、状態ファイルの有無によらず回収する。手放しの候補のものは残す。
+  function sweepHandoffFiles() {
+    try { handoffDeps?.sweepOrphans?.([...agents.map(agent => agent.id), ...candidates]); } catch (error) { console.warn('Resident orphan sweep:', error.message); }
   }
   // 定義の無い常駐の記録と起動票を片付ける。失敗したものは、周期の処理でやり直す。
   const orphanRetries = new Set();
   function removeOrphan(id) {
     orphanRetries.delete(id);
-    if (agents.some(agent => agent.id === id) || entries.has(id)) return;
+    if (agents.some(agent => agent.id === id) || entries.has(id) || candidates.has(id)) return;
     try { deferUnlisted(id); files.remove(id); } catch (error) {
       orphanRetries.add(id);
       console.warn('Resident record could not be removed:', error.message);
@@ -1089,6 +1138,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     agents = normalized;
     onAccept?.(agents);
     const desired = new Map(agents.map(agent => [agent.id, agent]));
+    definitionsPresent = !state.missing;
+    for (const id of [...candidates]) if (desired.has(id)) keepDefined(id);
+    if (recovered) {
+      for (const id of entries.keys()) if (!desired.has(id)) candidates.add(id);
+      try { for (const record of files.list?.() || []) if (!desired.has(record.id)) candidates.add(record.id); } catch (error) { console.warn('Resident record list:', error.message); }
+    }
+    if (removedId !== undefined) keepDefined(removedId); // アプリ内の削除は、候補にせず今までどおり扱う。
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;
       if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
@@ -1143,8 +1199,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       let orphans = [];
       try { orphans = files.list?.() || []; } catch (error) { console.warn('Resident record list:', error.message); }
       for (const orphan of orphans) removeOrphan(orphan.id);
-      // 定義が無い常駐の要点・預かった文のファイルを、状態ファイルの有無によらず回収する。
-      try { handoffDeps?.sweepOrphans?.(agents.map(agent => agent.id)); } catch (error) { console.warn('Resident orphan sweep:', error.message); }
+      sweepHandoffFiles();
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
       const toConfirm = await restorePendingEntries();
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
@@ -1162,6 +1217,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         setDesired(entry, next);
         await isolate(entry, () => settle(entry));
       }
+      confirmHandOffs([...candidates]);
       // 全定義の登録と調停が済んでから、待たせない別経路で生存確認する（遅い確認が後続を塞がない）。
       for (const entry of toConfirm) void confirmRestored(entry);
     });
@@ -1202,14 +1258,23 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 定義を読む入口のどれかが、読み取りの失敗を検知したとき。受け付け済みの要求は、読めるように戻っても通さない。
   // 定義を読んだ結果を受け取る（保存先のどの入口の読み取りでも同じ）。読み取りの失敗は全常駐の番号を進める。
   // 読めたときは、常駐ごとに前回観測した定義と比べ、内容が変わった・一覧から消えた常駐だけ進める（初めての観測は比べない）。
+  // 戻り値が true なら、呼び出し元は回復待ちに戻す（手放しの候補があるうちに、ファイルが無くなった・候補の定義が戻った）。
   function observeDefinitions(state) {
-    if (state.error) { for (const entry of entries.values()) entry.accessEpoch += 1; return; }
+    definitionsPresent = !state.error && !state.missing;
+    if (state.error) { for (const entry of entries.values()) entry.accessEpoch += 1; return false; }
     for (const entry of entries.values()) {
       const agent = state.agents.find(item => item.id === entry.record.id);
       const observed = agent ? definitionHash(agent) : null;
       if (entry.observedDefinition !== undefined && entry.observedDefinition !== observed) entry.accessEpoch += 1;
       entry.observedDefinition = observed;
     }
+    if (state.missing) return candidates.size > 0;
+    let returned = false;
+    for (const id of candidates) {
+      if (!state.agents.some(agent => agent.id === id)) returnedCandidates.delete(id);
+      else if (!returnedCandidates.has(id)) { returnedCandidates.add(id); returned = true; }
+    }
+    return returned;
   }
   // 入口の資格情報がいま有効か。許可なら認可の改訂番号を、そうでなければ null を返す。受付時に番号を控え、あとの照合で一致を条件にする。
   // 許可の条件: 最新の定義（latestDefinition。読めない・無いときは不許可）の内容が、起動した CLI の定義と同じ（runsDefinition）・停止の要求が無い・
@@ -1364,6 +1429,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
       for (const id of [...orphanRetries]) removeOrphan(id);
+      confirmHandOffs([...handOffRetries]);
       for (const entry of entries.values()) {
         if (closed) return; // アプリの終了が始まったら、次の常駐の監視・調停へ進まない。
         if (entry.restorePending && entry.desired) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。定義が無いものは手放す。

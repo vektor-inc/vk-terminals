@@ -1041,7 +1041,7 @@ async function runningResident(t, { overrides = {}, stored = null, beforeStart =
     // アダプターの手放し（所有を外し、トークンを消す）の代わり。
     forget: id => { if (id !== 'one' || !c.pane.residentToken) return []; c.pane.setResidentToken(null); return ['7']; },
     notify: state => { if (state.deleted) void c.context.residentPaneHandover.handOver(state.demoted); },
-    ...overrides,
+    ...(typeof overrides === 'function' ? overrides(c) : overrides),
   });
   c.context.residentRuntime = runtime;
   Object.assign(c.context, { process: { platform: 'darwin' } });
@@ -1275,13 +1275,14 @@ for (const [waiting, table] of [[true, WAITING], [false, NOT_WAITING]]) {
 }
 
 // 回復の調停が一覧を受け付けたあと、順番待ちの間（手放しが終わる前）に定義ファイルがまた変わる場合。
+// pending は、読めないまま・無いままなので確定せず、記録もペインも残す。
 for (const [name, changes, expected] of [
-  ['読めなくなる', ['読めない'], 'handed'],
-  ['無くなる', ['ファイルが無い'], 'handed'],
-  ['読めなくなってから無くなる', ['読めない', 'ファイルが無い'], 'handed'],
+  ['読めなくなる', ['読めない'], 'pending'],
+  ['無くなる', ['ファイルが無い'], 'pending'],
+  ['読めなくなってから無くなる', ['読めない', 'ファイルが無い'], 'pending'],
   ['読めなくなってから、定義の抜けた一覧に直る', ['読めない', '定義が抜けた一覧'], 'handed'],
   ['読めなくなってから、定義が戻る', ['読めない', '定義あり'], 'kept'],
-  ['無くなったあとに起動時の調停が来る', ['ファイルが無い', '起動時の調停'], 'handed'],
+  ['無くなったあとに起動時の調停が来る', ['ファイルが無い', '起動時の調停'], 'pending'],
 ]) {
   test(`手放しが終わる前に定義ファイルが${name}と、終了の指示を出さない（${expected}）`, async t => {
     let release;
@@ -1303,7 +1304,16 @@ for (const [name, changes, expected] of [
     await busy;
     await c.settle();
     assert.equal(c.calls.stops.includes('7'), false);
-    assert.equal(outcome(c), expected);
+    assert.equal(outcome(c), expected === 'pending' ? 'kept' : expected);
+    assert.equal(c.records.has('one'), expected !== 'handed');
+    if (expected !== 'pending') return;
+    // 読める一覧が届いたら、候補は残り続けずに確定する。
+    c.write(onlyTwo());
+    mainReads(c);
+    await c.settle();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(outcome(c), 'handed');
+    assert.equal(c.records.has('one'), false);
   });
 }
 
@@ -1398,4 +1408,258 @@ test('初めから定義ファイルが無い起動は、今までどおり調�
   c.context.startResidents();
   await c.settle();
   assert.equal(c.pane.residentToken, null);
+});
+
+// A22: 回復の一覧に無い常駐は、確定するまで記録・起動票・要点・預かった文を残す。預かった文のファイルは実物を使う。
+const PENDING_TEXT = '預かった文';
+function handoffStub(files) {
+  return {
+    sweepOrphans: ids => files.sweepOrphans(ids), removeSummaries() {}, threshold: () => 80, measure: async () => null,
+    pending: { list: id => files.listPending(id), add: (id, text) => files.addPending(id, text), remove() {}, setState() {} },
+    humanInput: { mark: () => 0, changedSince: () => false },
+  };
+}
+// 定義の保存先と同じ場所に、定義 one の預かった文を置く。
+function pendingFiles(c) {
+  const directory = path.dirname(c.file);
+  fs.chmodSync(path.join(directory, 'resident-agents'), 0o700);
+  return require('../utils/residentHandoffFiles').createHandoffFiles(directory);
+}
+const pendingCount = files => files.listPending('one').length;
+const gateOf = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
+
+// 稼働中の定義 one を回復の一覧から外し、手放しの順番が来る前で止める。
+async function heldCandidate(t) {
+  const gate = gateOf();
+  let hold = false;
+  let files;
+  const c = await runningResident(t, {
+    overrides: w => { files = pendingFiles(w); return { handoff: handoffStub(files), alive: async () => { if (hold) await gate.promise; return true; } }; },
+  });
+  assert.equal(files.addPending('one', PENDING_TEXT).ok, true);
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  breakFile(c);
+  c.write(onlyTwo());
+  mainReads(c);
+  await tick();
+  const release = async () => { gate.open(); await busy; await c.settle(); };
+  return { c, files, release };
+}
+
+const RETURNS = {
+  ペインの保護の判定の読み取り: c => mainReads(c),
+  サイドバーの読み取り: c => c.context.residentAgents.read(),
+  アプリ内の保存: c => appOperations(c)('save', agent('two', '二番改')),
+};
+for (const [name, read] of Object.entries(RETURNS)) {
+  test(`候補の定義が確定の前に戻ると、記録・預かった文を残して常駐のまま続ける（${name}）`, async t => {
+    const { c, files, release } = await heldCandidate(t);
+    c.write(listed());
+    read(c);
+    await tick();
+    await release();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(c.records.has('one'), true);
+    assert.equal(pendingCount(files), 1);
+    assert.equal(c.pane.residentToken, TOKEN_ONE);
+    assert.equal(c.calls.launches.filter(id => id === 'one').length, 1);
+    assert.deepEqual(c.handedOver(), []);
+    assert.deepEqual(c.runtime.states().map(state => state.id).sort(), ['one', 'two']);
+  });
+
+  test(`候補の定義が確定の後に戻ると、記録・預かった文は片付いていて、新しい会話で起動する（${name}）`, async t => {
+    const { c, files, release } = await heldCandidate(t);
+    await release();
+    assert.equal(c.records.has('one'), false);
+    assert.equal(pendingCount(files), 0);
+    c.write(listed());
+    read(c);
+    c.context.reconcileResidents();
+    await c.settle();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(c.calls.launches.filter(id => id === 'one').length, 2);
+    assert.equal(c.pane.residentToken, null);
+  });
+}
+
+test('候補の定義が戻ってから調停する前にまた抜けると、確定する', async t => {
+  const { c, files, release } = await heldCandidate(t);
+  c.write(listed());
+  mainReads(c);
+  c.write(onlyTwo());
+  mainReads(c);
+  await release();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.records.has('one'), false);
+  assert.equal(pendingCount(files), 0);
+});
+
+test('候補が戻る読み取りで回復待ちに戻り、同じ時に別の定義が抜けていても、その AI を終了しない', async t => {
+  const { c, release } = await heldCandidate(t);
+  c.write([agent('one', '一番')]); // one が戻り、two が抜けた。
+  mainReads(c);
+  await release();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.records.has('one'), true);
+});
+
+test('候補をアプリ内で削除すると、AI を終了して片付ける', async t => {
+  const { c, release } = await heldCandidate(t);
+  const removing = appOperations(c)('remove', 'one');
+  await release();
+  await removing;
+  assert.deepEqual(c.calls.stops, ['7']);
+  assert.equal(c.records.has('one'), false);
+});
+
+// 起動時: 記録だけがある未登録の常駐 one が回復の一覧に無く、別の常駐の復元を待っている。
+async function startupCandidate(t, { stopped = false } = {}) {
+  const gate = gateOf();
+  const token = '33333333-3333-4333-8333-333333333333';
+  const record = (id, termId) => ({ version: 1, id, engine: 'claude', stopped: false, status: 'running', termId, ownerToken: token, conversationId: '22222222-2222-4222-8222-222222222222', failures: 0, error: '', definitionHash: '' });
+  const records = new Map([['one', { ...record('one', '7'), stopped }], ['two', record('two', '8')]]);
+  const restored = [];
+  const c = connectedSidebar(t, listed());
+  const files = pendingFiles(c);
+  const handoff = handoffStub(files);
+  assert.equal(files.addPending('one', PENDING_TEXT).ok, true);
+  const calls = { launches: [], stops: [] };
+  const create = () => require('../utils/residentAgentRuntime').createResidentRuntime({
+    files: { read: id => (records.has(id) ? { ...records.get(id) } : null), save: value => records.set(value.id, { ...value }), remove: id => records.delete(id), list: () => [...records.values()] },
+    launch: async request => { calls.launches.push(request.agent.id); return { termId: '9', conversationId: record('x').conversationId }; },
+    stop: async request => { calls.stops.push(request.termId); },
+    restore: async value => { restored.push(value.id); if (value.id === 'two') await gate.promise; return { termId: value.id === 'one' ? '7' : '8', token }; },
+    screen: async () => null, alive: async () => true, handoff,
+  });
+  c.context.residentRuntime = create();
+  Object.assign(c.context, { process: { platform: 'darwin' } });
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick(); await c.sidebar.whenLoadsSettled(); };
+  breakFile(c);
+  c.write(onlyTwo());
+  c.context.reconcileResidents({ cleanup: true, announce: true }); // 起動時の調停。
+  await settle();
+  assert.deepEqual(restored, ['two']); // two の復元を待っている。
+  return { c, files, records, restored, calls, create, settle, release: async () => { gate.open(); await settle(); } };
+}
+
+test('起動時の未登録の候補は、ほかの常駐の復元を待つ間に戻ると、記録・預かった文を残して会話を引き継ぐ', async t => {
+  const s = await startupCandidate(t);
+  assert.equal(s.records.has('one'), true);
+  assert.equal(pendingCount(s.files), 1);
+  s.c.write(listed());
+  appOperations(s.c)('save', agent('two', '二番'));
+  await s.release();
+  assert.deepEqual(s.restored, ['two', 'one']);
+  assert.equal(s.records.get('one').conversationId, '22222222-2222-4222-8222-222222222222');
+  assert.equal(pendingCount(s.files), 1);
+  assert.equal(s.c.pane.residentToken, TOKEN_ONE);
+  assert.deepEqual([s.calls.launches, s.calls.stops], [[], []]);
+});
+
+test('起動時の未登録の候補は、戻らなければ復元を終えたあとに記録と預かった文を片付ける', async t => {
+  const s = await startupCandidate(t);
+  await s.release();
+  assert.equal(s.records.has('one'), false);
+  assert.equal(pendingCount(s.files), 0);
+  assert.equal(s.c.pane.residentToken, null);
+  assert.deepEqual(s.calls.stops, []);
+});
+
+for (const [name, returns, expected] of [['定義がある', true, true], ['定義が無い', false, false]]) {
+  test(`候補のままアプリを終了し、次の起動で${name}と、記録は${expected ? '引き継ぐ' : '片付ける'}`, async t => {
+    const s = await startupCandidate(t);
+    const closing = s.c.context.residentRuntime.close();
+    await s.release();
+    await closing;
+    assert.equal(s.records.has('one'), true);
+    assert.equal(pendingCount(s.files), 1);
+    if (returns) s.c.write(listed());
+    s.c.context.residentRuntime = s.create(); // 次の起動。
+    s.c.context.reconcileResidents({ cleanup: true, announce: true });
+    await s.settle();
+    assert.equal(s.records.has('one'), expected);
+    assert.equal(pendingCount(s.files), expected ? 1 : 0);
+  });
+}
+
+test('利用者が停止を求めた候補は、停止を進め、記録と預かった文は確定まで残す', async t => {
+  const gate = gateOf();
+  let hold = false;
+  let files;
+  const c = await runningResident(t, {
+    overrides: w => { files = pendingFiles(w); return { handoff: handoffStub(files), alive: async () => { if (hold) await gate.promise; return true; } }; },
+  });
+  assert.equal(files.addPending('one', PENDING_TEXT).ok, true);
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  const stopping = c.runtime.stop('one');
+  breakFile(c);
+  c.write(onlyTwo());
+  mainReads(c);
+  await tick();
+  c.write(listed()); // 確定の前に戻る。
+  mainReads(c);
+  gate.open();
+  await Promise.all([busy, stopping]);
+  await c.settle();
+  assert.ok(c.calls.stops.includes('7'));
+  assert.equal(c.records.get('one').stopped, true);
+  assert.equal(pendingCount(files), 1);
+});
+
+// A23: アプリ内の操作が定義を書き込んだあと、調停の前にファイルが変わる。
+const AFTER_WRITE = { 無くなる: c => fs.rmSync(c.file), 壊れる: c => fs.writeFileSync(c.file, '{ broken') };
+const afterWrite = (c, method, change) => {
+  const original = c.context.residentAgents[method];
+  c.context.residentAgents[method] = (...args) => { const result = original(...args); change(c); return result; };
+};
+for (const [name, change] of Object.entries(AFTER_WRITE)) {
+  test(`アプリ内の削除の書き込み直後にファイルが${name}と、削除した定義の AI は終了する`, async t => {
+    const c = await runningResident(t);
+    afterWrite(c, 'remove', change);
+    const result = await appOperations(c)('remove', 'one');
+    await c.settle();
+    assert.equal(JSON.stringify(result), JSON.stringify({ ok: true }));
+    assert.deepEqual(c.calls.stops, ['7']);
+  });
+
+  test(`アプリ内の保存の書き込み直後にファイルが${name}と、書き込んだ一覧で調停し、ほかの AI を終了しない`, async t => {
+    const c = await runningResident(t);
+    afterWrite(c, 'save', change);
+    const result = appOperations(c)('save', agent('three', '三番'));
+    await c.settle();
+    assert.equal(result.ok, true);
+    assert.equal('agents' in result, false);
+    assert.deepEqual(c.calls.stops, []);
+    assert.ok(c.calls.launches.includes('three'));
+  });
+
+  test(`テンプレート登録の書き込み直後にファイルが${name}と、書き込んだ一覧で調停し、ほかの AI を終了しない`, async t => {
+    const c = await runningResident(t);
+    afterWrite(c, 'addMany', change);
+    const result = appOperations(c)('register-templates', ['marketing']);
+    await c.settle();
+    assert.equal(result.ok, true);
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(c.runtime.states().length, 3);
+  });
+}
+
+// A24
+test('定義を読めなかったあとにファイルが無い間も、起動票で常駐ペインと判定する', async t => {
+  const c = connectedSidebar(t, null);
+  mainReads(c);
+  fs.rmSync(c.file);
+  assert.equal(c.context.isProtectedResidentPane('7'), true);
+  c.write(onlyTwo());
+  assert.equal(c.context.isProtectedResidentPane('7'), false);
+});
+
+test('読めなかったことが無く、定義ファイルが無いときは、定義 0 件として判定する', async t => {
+  const c = connectedSidebar(t, []);
+  fs.rmSync(c.file);
+  assert.equal(c.context.isProtectedResidentPane('7'), false);
 });

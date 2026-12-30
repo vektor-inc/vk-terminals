@@ -1903,7 +1903,7 @@ test('A4 定義の保存先は、画面の読み取り・保存・削除・最�
 test('A4 main.js: 定義の保存先の読み取りの失敗は、ランタイムの失効の処理へ渡す', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.ok(main.includes('createStore(DATA_DIR, { onRead: observeResidentDefinitions })'));
-  assert.match(main, /function observeResidentDefinitions\(state\) \{[^]*?residentRuntime\?\.observeDefinitions\(state\);\n\}/);
+  assert.match(main, /function observeResidentDefinitions\(state\) \{[^]*?residentRuntime\?\.observeDefinitions\(state\)/);
 });
 
 test('A4 定義の読み取りの失敗を、どの入口が見つけても、受け付け済みの要求は読めるように戻っても通さない。同じ内容の保存・生存確認では進まない', async () => {

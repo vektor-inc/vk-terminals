@@ -72,8 +72,9 @@ function createStore(directory, { onRead = () => {} } = {}) {
     if (state.error) return { ok: false, error: state.error };
     try {
       if (remove) {
-        write(state.agents.filter(a => a.id !== value));
-        return { ok: true };
+        const remaining = state.agents.filter(a => a.id !== value);
+        write(remaining);
+        return { ok: true, agents: remaining };
       }
       const agent = normalize(value);
       const error = agent && nameError(agent, state.agents);
@@ -86,7 +87,7 @@ function createStore(directory, { onRead = () => {} } = {}) {
         try { const stat = fs.statSync(k.path); return !stat.isFile() && !stat.isDirectory(); }
         catch { return true; }
       });
-      return { ok: true, agent, missing };
+      return { ok: true, agent, agents, missing };
     } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。' }; }
   }
   // 最新の一覧で重複を除き、全件を一度の原子的置換で追加する。

@@ -820,3 +820,20 @@ for (const definition of ['定義がある', '手放しの候補']) {
     }
   }
 }
+
+test('A27: 停止に失敗して再開したあと会話が切り替わって戻ったら、停止の前の控えは使わない', async t => {
+  let fail = true;
+  const f = codexStopFixture(t, { findConversation: () => (fail ? NEW_CONVERSATION : null), stopPane: async () => { if (fail) throw new Error('cannot stop'); } });
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  await assert.rejects(runtime.stop('one'), /cannot stop/);
+  await runtime.resume('one');
+  for (const conversationId of [NEWER, OTHER]) { // 周期の確認が、切り替わった会話と、戻した会話を受け取る。
+    f.writeResult({ conversationId });
+    await runtime.tick();
+  }
+  fail = false;
+  await runtime.stop('one');
+  assert.equal(f.files.read('one').conversationId, OTHER);
+});

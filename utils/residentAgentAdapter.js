@@ -843,7 +843,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // 記録と違うエンジンの起動の ID は、記録の会話にしない。
     if (ticket && engine && ticket.engine !== engine) return { state: read.state, exitReason, paneGone };
     const conversationId = selectConversationId({ engine: ticket?.engine || engine, token, record, ticket, result: read.value || null });
-    return { state: read.state, conversationId, exitReason, paneGone, cwd: ticket?.cwd };
+    // resultConversationId は、選ぶ前の起動結果にある ID（停止の前の控えと比べる）。
+    return { state: read.state, conversationId, exitReason, paneGone, cwd: ticket?.cwd, resultConversationId: read.value?.conversationId ?? null };
   }
   return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation, findResumeFolder,
     handoffReaders: {

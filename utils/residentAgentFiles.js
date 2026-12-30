@@ -202,6 +202,8 @@ function createResidentFiles(dataDirectory) {
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
       removeLaunchNames(id);
     },
+    // 運用記録だけを消す。片付けの印を消す操作を、失敗しうる操作の最後の 1 つにするために使う。
+    removeState(id) { fs.rmSync(files(id).state, { force: true }); },
     // 運用記録を残して、預かった文・起動票・指示ファイル・要点を消す。確定した手放しの片付けで、印の付いた記録を最後に扱うために使う。
     removeLeftovers(id) {
       const paths = files(id);

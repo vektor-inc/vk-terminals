@@ -1874,10 +1874,14 @@ const CLEANUP_TARGETS = {
   instructions: name => name.endsWith('.md'), summary: name => name.endsWith('.handoff'), record: name => name.endsWith('.json'),
 };
 function failCleanupOf(t, kind) {
-  const { rmSync, renameSync } = fs;
+  const { rmSync, renameSync, readdirSync } = fs;
   const failing = { on: true };
   const ofOne = file => path.basename(String(file)).startsWith(agentKey('one'));
   const marking = temporary => fs.readFileSync(temporary, 'utf8').includes('"discarding":true');
+  fs.readdirSync = (folder, options) => {
+    if (failing.on && kind === 'scan' && path.basename(String(folder)) === 'resident-agents') throw new Error('permission denied');
+    return readdirSync(folder, options);
+  };
   fs.rmSync = (file, options) => {
     if (failing.on && ofOne(file) && CLEANUP_TARGETS[kind]?.(String(file))) throw new Error('permission denied');
     return rmSync(file, options);
@@ -1886,7 +1890,7 @@ function failCleanupOf(t, kind) {
     if (failing.on && ofOne(to) && String(to).endsWith('.json') && (kind === 'mark' ? marking(from) : kind === 'record' && !marking(from))) throw new Error('disk full');
     return renameSync(from, to);
   };
-  t.after(() => { Object.assign(fs, { rmSync, renameSync }); });
+  t.after(() => { Object.assign(fs, { rmSync, renameSync, readdirSync }); });
   return failing;
 }
 
@@ -2080,3 +2084,71 @@ for (const stopped of [false, true]) {
     });
   }
 }
+
+// A25: 印の付いた記録を消したあとに、失敗しうる片付けを残さない（残すと、終了して定義を戻したときに停止の要求を復元できない）。
+for (const after of ['付属ファイルの削除', 'ディレクトリの走査']) {
+  for (const stopped of [false, true]) {
+    test(`片付けの記録の削除は最後の 1 回で、そのあとの${after}の失敗に左右されない（${stopped ? '停止済み' : '動作中'}）`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped });
+      const record = path.join(path.dirname(s.c.file), 'resident-agents', `${agentKey('one')}.json`);
+      const { rmSync, readdirSync } = fs;
+      t.after(() => { Object.assign(fs, { rmSync, readdirSync }); });
+      const gone = () => !fs.existsSync(record);
+      if (after === '付属ファイルの削除') fs.rmSync = (file, options) => { if (gone() && String(file).endsWith('.pending')) throw new Error('permission denied'); return rmSync(file, options); };
+      else fs.readdirSync = (folder, options) => { if (gone() && path.basename(String(folder)) === 'resident-agents') throw new Error('permission denied'); return readdirSync(folder, options); };
+      s.failing.on = false;
+      await s.settle();
+      assert.equal(s.files.read('one'), null);
+      await s.returnDefinition();
+      assert.equal(s.state(), undefined); // 片付けは終わっていて、戻った定義を待たせる候補は残っていない。
+    });
+  }
+}
+
+// 走査に失敗すると記録の一覧も取れないため、定義を戻してから起動し直す順で確かめる（未登録の常駐は一覧が取れないと候補にならないため、登録済みだけ）。
+for (const registered of [true]) {
+  for (const stopped of [false, true]) {
+    test(`片付けの途中でディレクトリを走査できないまま、定義を戻して再起動しても、停止の要求を引き継ぐ（${registered ? '登録済み' : '未登録'}・${stopped ? '停止済み' : '動作中'}）`, async t => {
+      const s = await cleanupWaiting(t, { registered, stopped, kind: 'scan' });
+      await s.runtime().close();
+      s.c.write(listed());
+      await s.restart();
+      assertWaiting(s, stopped);
+      s.failing.on = false;
+      await s.settle();
+      assertRenewed(s, stopped);
+    });
+  }
+}
+
+// A28: 定義ファイルが無いまま起動して片付けを抱えたら、次に読めた一覧に候補の ID が無くても調停する。
+const FIRST_LISTS = { '空': [], '別の定義だけ': onlyTwo(), '候補を含む': listed() };
+for (const [name, list] of Object.entries(FIRST_LISTS)) {
+  for (const stopped of [false, true]) {
+    test(`定義ファイルが無い起動のあと最初に読む一覧が${name}でも、片付けを再開する（${stopped ? '停止済み' : '動作中'}）`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped });
+      fs.rmSync(s.c.file);
+      await s.restart();
+      s.failing.on = false;
+      await s.settle();
+      assert.equal(s.files.read('one').discarding, true); // ファイルが無い間は、片付けを進めない。
+      s.c.write(list);
+      s.c.context.residentAgents.read();
+      await s.settle();
+      assert.equal(pendingCount(s.pendingStore), 0);
+      assert.equal(s.files.read('one')?.discarding, undefined);
+      assert.deepEqual(s.runtime().states().map(item => item.id).sort(), list.map(item => item.id).sort());
+      if (name === '候補を含む') assert.equal(s.files.read('one').stopped, stopped);
+      else assert.equal(s.files.read('one'), null);
+    });
+  }
+}
+
+test('片付けを抱えていない定義ファイルの無い起動は、読めた一覧だけでは調停を求めない', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  s.failing.on = false;
+  await s.settle();
+  fs.rmSync(s.c.file);
+  await s.restart();
+  assert.equal(s.runtime().observeDefinitions({ agents: onlyTwo(), error: '' }), false);
+});

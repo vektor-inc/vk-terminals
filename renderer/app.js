@@ -5191,7 +5191,11 @@ function ensureResidentHandoffBand(paneEl, t) {
     // 起動し直せなかった帯の「定義を開く」。開いている間にペインが描き直されるため、戻し先のボタンと端末は閉じる時点のものを引く。
     onOpenDefinition: () => openResidentAgents(agentId, {
       returnFocus: () => residentHandoffBands.get(agentId)?.definition,
-      fallbackFocus: () => Object.values(terminals).find(pane => pane.resident === true && residentSidebar?.agentIdForTermId(pane.termId) === agentId)?.term?.focus(),
+      fallbackFocus: () => {
+        Object.values(terminals).find(pane => pane.resident === true && residentSidebar?.agentIdForTermId(pane.termId) === agentId)?.term?.focus();
+        // ペインが消えた・しまわれて端末へ移せないときは、打った文字がどこにも入らなくならないよう行き先へ移す。
+        if (isFocusLost()) focusAfterResidentHidden(agentId, { userInitiated: true });
+      },
     }),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
     onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。

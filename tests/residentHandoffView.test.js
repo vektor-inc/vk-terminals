@@ -1830,7 +1830,14 @@ async function openDefinitionFixture(t) {
   window.terminals = {};
   const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
   window.eval(source.slice(source.indexOf('const residentHandoffDrafts = new Map();'), source.indexOf('// 常駐ペインの帯と見出しのバッジを')));
+  // 端末へも移せないときの行き先は、app.js の決まりをそのまま使う。カードはサイドバーの代わりに置く。
+  for (const pattern of [/^const isFocusLost = .*/m, /^function isFocusableNow\([\s\S]*?^}/m, /^function focusAfterResidentHidden\([\s\S]*?^}/m]) window.eval(source.match(pattern)[0].replace(/^const /, 'var ')); // eval をまたいで参照できる形にする。
   const doc = window.document;
+  const card = doc.body.appendChild(doc.createElement('button'));
+  const menu = doc.body.appendChild(doc.createElement('button'));
+  menu.id = 'menu-btn';
+  Object.assign(window, { sidebarOpen: true, paneFocusMode: { resident: true }, tree: { order: [] }, focusedPaneId: null });
+  window.residentSidebar.focusMainButton = () => { card.focus(); return doc.activeElement === card; };
   let current;
   // ペインの描き直しと同じく、新しいペインへ帯を作ってから、古いペインと端末を外す。
   function renderPane(state, termId = 1) {
@@ -1859,7 +1866,7 @@ async function openDefinitionFixture(t) {
     assert.equal(doc.querySelector('.resident-overlay'), null);
     return result;
   }
-  return { doc, renderPane, openAndClose };
+  return { window, doc, card, menu, renderPane, openAndClose };
 }
 
 test('A21: 定義を開いている間に帯が作り直されたら、閉じたあとは新しい帯の「定義を開く」へ戻す', async t => {
@@ -1882,3 +1889,19 @@ test('A21: 作り直しが無ければ、押した「定義を開く」へ戻す
   await f.openAndClose();
   assert.equal(f.doc.activeElement, first.band.definition);
 });
+
+// しまった・隠れたペインの端末は置き場が inert で、focus() が効かない（jsdom は inert を扱わないため、何もしない形で表す）。
+for (const [name, lose] of [
+  ['ペインが消えた', (f, pane) => { pane.pane.remove(); f.window.terminals = {}; }],
+  ['ペインがしまわれて端末へ移せない', (f, pane) => { pane.pane.remove(); pane.terminal.term.focus = () => {}; }],
+]) {
+  for (const sidebarOpen of [true, false]) {
+    test(`A23: 定義を開いている間に${name}場合、閉じたあとは${sidebarOpen ? 'カード' : 'メニューボタン'}へ移す`, async t => {
+      const f = await openDefinitionFixture(t);
+      const first = f.renderPane(restartFailedState);
+      f.window.sidebarOpen = sidebarOpen;
+      await f.openAndClose(() => lose(f, first));
+      assert.equal(f.doc.activeElement, sidebarOpen ? f.card : f.menu);
+    });
+  }
+}

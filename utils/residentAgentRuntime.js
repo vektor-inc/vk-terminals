@@ -76,6 +76,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // （protect が true の間は、ペインを常駐として保護し続ける）。
   // released の間に定義が戻っても、登録も起動もしない。片付けが済んでから、stop を引き継いだ空の記録で登録する。
   const candidates = new Map();
+  // 回復で手放して片付けを終え、定義の無かった ID。一覧に戻ったと読めたら回復の調停を求め、一覧を受け付けた時点で除く（メモリだけに持つ）。
+  // 保護の判定・未確定の候補の判定・手放しの掃除には使わない。アプリ内で削除した ID は入れない。
+  const handedOffIds = new Set();
   // 確定の許可に使う値。latest: 最後に一覧を受け付けた調停の番号。finished: 処理が終わった調停の番号。
   // interrupted: 最後に一覧を受け付けてから、読めない・ファイルが無い・候補の定義が戻った、のいずれかを検知した。
   // awaitingList: 定義ファイルが無いまま、片付け中の候補を抱えて調停した。次に読めた一覧は、候補の ID の有無によらず調停する。
@@ -1108,6 +1111,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
       candidates.delete(id);
       if (agent) returned.push({ agent, stop: candidate.stop });
+      else if (!candidate.removedInApp) handedOffIds.add(id);
     }
     if (released.size) {
       sweepHandoffFiles();
@@ -1288,6 +1292,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     agents = normalized;
     onAccept?.(agents);
+    for (const agent of agents) handedOffIds.delete(agent.id);
     const desired = new Map(agents.map(agent => [agent.id, agent]));
     const seq = ++handOffGate.latest;
     handOffGate.interrupted = !!state.missing;
@@ -1302,7 +1307,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       for (const id of entries.keys()) hold(id);
       try { for (const record of files.list?.() || []) hold(record.id); } catch (error) { console.warn('Resident record list:', error.message); }
     }
-    if (removedId !== undefined && !candidates.get(removedId)?.released) candidates.delete(removedId); // アプリ内の削除は、候補にせず今までどおり扱う。所有を外したものは、片付けを続ける。
+    if (removedId !== undefined) {
+      handedOffIds.delete(removedId);
+      const candidate = candidates.get(removedId);
+      if (candidate?.released) candidate.removedInApp = true; // 所有を外したものは、片付けを続ける。
+      else candidates.delete(removedId); // アプリ内の削除は、候補にせず今までどおり扱う。
+    }
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;
       if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
@@ -1429,7 +1439,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 定義を読む入口のどれかが、読み取りの失敗を検知したとき。受け付け済みの要求は、読めるように戻っても通さない。
   // 定義を読んだ結果を受け取る（保存先のどの入口の読み取りでも同じ）。読み取りの失敗は全常駐の番号を進める。
   // 読めたときは、常駐ごとに前回観測した定義と比べ、内容が変わった・一覧から消えた常駐だけ進める（初めての観測は比べない）。
-  // 戻り値が true なら、呼び出し元は回復待ちに戻す（手放しの候補があるうちに、ファイルが無くなった・候補の定義が戻った）。
+  // 戻り値が true なら、呼び出し元は回復待ちに戻す（手放しの候補があるうちに、ファイルが無くなった・候補の定義が戻った・回復で手放した定義が戻った）。
   function observeDefinitions(state) {
     const interrupted = handOffGate.interrupted;
     if (state.error) { handOffGate.interrupted = true; for (const entry of entries.values()) entry.accessEpoch += 1; return false; }
@@ -1441,6 +1451,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     if (state.missing) { handOffGate.interrupted = true; return candidates.size > 0; }
     if (handOffGate.awaitingList) { handOffGate.interrupted = true; return true; }
+    // 片付けを終えたあとに戻った定義は、途中でファイルが無い時間を挟んでいても（interrupted が立ったままでも）、調停を求める。
+    if (state.agents.some(agent => handedOffIds.has(agent.id))) { handOffGate.interrupted = true; return true; }
     // 受け付け済みの一覧にある ID（片付けを待っている常駐）は、戻ったと扱い直さない。
     if (!state.agents.some(agent => candidates.has(agent.id) && !agents.some(item => item.id === agent.id))) return false;
     handOffGate.interrupted = true;

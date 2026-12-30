@@ -1450,8 +1450,14 @@ async function heldCandidate(t) {
   return { c, files, release };
 }
 
+// 保護の判定は、常駐のトークンのあるペインがあるときだけ定義を読む。one を手放したあとは、残っている別の常駐のペインで判定する。
+const protectionReads = c => {
+  if (!c.pane.residentToken) c.context.ptys.set('9', { residentToken: TOKEN, setResidentToken(value) { this.residentToken = value; } });
+  c.context.isProtectedResidentPane(c.pane.residentToken ? '7' : '9');
+};
 const RETURNS = {
-  ペインの保護の判定の読み取り: c => mainReads(c),
+  ペインの保護の判定の読み取り: protectionReads,
+  起動票の照合に使うIDの読み取り: c => c.context.currentResidentDefinitionIds(),
   サイドバーの読み取り: c => c.context.residentAgents.read(),
   アプリ内の保存: c => appOperations(c)('save', agent('two', '二番改')),
 };
@@ -1476,15 +1482,65 @@ for (const [name, read] of Object.entries(RETURNS)) {
     await release();
     assert.equal(c.records.has('one'), false);
     assert.equal(pendingCount(files), 0);
+    assert.equal(c.sidebar.section.textContent.includes('一番'), false);
     c.write(listed());
-    read(c);
-    c.context.reconcileResidents();
+    read(c); // 調停は呼ばない。定義の読み取りだけで起動する。
     await c.settle();
     assert.deepEqual(c.calls.stops, []);
     assert.equal(c.calls.launches.filter(id => id === 'one').length, 2);
     assert.equal(c.pane.residentToken, null);
+    assert.equal(c.sidebar.section.textContent.includes('一番'), true);
   });
 }
+
+// A31: 回復で手放して片付けを終えた常駐が、あとから保存された定義に戻ったら、定義の読み取りだけで起動する。
+const sidebarReads = c => c.context.residentAgents.read();
+const launchedOne = c => c.calls.launches.filter(id => id === 'one').length;
+
+test('片付けの完了後に定義が戻り、別の常駐が抜けていても、その AI は終了せず手放す', async t => {
+  const { c, release } = await heldCandidate(t);
+  await release();
+  c.write([agent('one', '一番')]); // one が戻り、two が抜けた。
+  sidebarReads(c);
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(launchedOne(c), 2);
+  assert.equal(c.records.has('two'), false);
+  assert.deepEqual(c.runtime.states().map(state => state.id), ['one']);
+});
+
+test('片付けの完了後にファイルが無い時間を挟んで定義が戻っても、読み取りだけで起動する', async t => {
+  const { c, release } = await heldCandidate(t);
+  await release();
+  fs.rmSync(c.file);
+  sidebarReads(c);
+  await c.settle();
+  c.write(listed());
+  sidebarReads(c);
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(launchedOne(c), 2);
+});
+
+test('定義が戻って起動し、また手放して戻すことを繰り返しても、起動は戻すたびに1回だけ', async t => {
+  const { c, release } = await heldCandidate(t);
+  await release();
+  const readRepeatedly = async () => {
+    for (let i = 0; i < 3; i++) { sidebarReads(c); await c.settle(); }
+  };
+  for (const launches of [2, 3]) {
+    c.write(listed());
+    await readRepeatedly();
+    assert.equal(launchedOne(c), launches);
+    fs.writeFileSync(c.file, '{ broken');
+    sidebarReads(c);
+    c.write(onlyTwo());
+    await readRepeatedly();
+    assert.equal(launchedOne(c), launches);
+    assert.deepEqual(c.runtime.states().map(state => state.id), ['two']);
+  }
+  assert.deepEqual(c.calls.stops, []);
+});
 
 test('候補の定義が戻ってから調停する前にまた抜けると、確定する', async t => {
   const { c, files, release } = await heldCandidate(t);
@@ -1995,6 +2051,38 @@ test('片付けを待つ間の保存・停止・再開・預かり・削除は�
   assert.deepEqual(s.added(), []);
 });
 
+// A31: 片付けの完了後に戻った常駐は、停止していたかによらず、新しい常駐として起動する。
+for (const registered of [true, false]) {
+  for (const stopped of [false, true]) {
+    for (const restarted of [false, true]) {
+      const name = `${registered ? '登録済み' : '未登録'}・${stopped ? '停止済み' : '動作中'}${restarted ? '・片付けの途中で起動し直す' : ''}`;
+      test(`片付けの完了後に定義が戻ると、定義の読み取りだけで新しい常駐として1回だけ起動する（${name}）`, async t => {
+        const s = await cleanupWaiting(t, { registered, stopped });
+        if (restarted) await s.restart();
+        s.failing.on = false;
+        await s.settle();
+        assert.equal(s.files.read('one'), null);
+        assert.deepEqual(s.added(), []);
+        await s.returnDefinition();
+        await s.returnDefinition();
+        assertRenewed(s, false);
+      });
+    }
+  }
+}
+
+test('片付けを待つ間にアプリ内で削除した定義は、片付けのあとに外で戻しても、読み取りだけでは起動しない', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  await s.returnDefinition();
+  await appOperations(s.c)('remove', 'one');
+  await s.settle();
+  s.failing.on = false;
+  await s.settle();
+  await s.returnDefinition();
+  assert.deepEqual(s.added(), []);
+  assert.equal(s.state(), undefined);
+});
+
 // A26: 確定のあとの引き渡しは、定義を読み直さない。
 for (const path_ of ['調停の末尾', '周期の処理']) {
   test(`復元を待つ間にファイルがまた壊れても、確定したペインを通常のペインにする（${path_}で確定）`, async t => {
@@ -2100,7 +2188,7 @@ for (const after of ['付属ファイルの削除', 'ディレクトリの走査
       await s.settle();
       assert.equal(s.files.read('one'), null);
       await s.returnDefinition();
-      assert.equal(s.state(), undefined); // 片付けは終わっていて、戻った定義を待たせる候補は残っていない。
+      assertRenewed(s, false); // 片付けは終わっていて、戻った定義は新しい常駐として起動する。
     });
   }
 }

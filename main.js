@@ -560,7 +560,7 @@ const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
 })();
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
 // agents は調停が最後に受け付けた定義の一覧。サイドバーへの知らせに付ける（読めない・断られた一覧では更新しない）。
-// recoveryPending（回復待ち）は、定義を読めなかったあと（手放しの候補があるうちにファイルが無くなった・候補の定義が戻ったときを含む）、読める一覧をまだ調停が受け付けていない印。持つのはここ 1 か所で、ランタイムへは調停のたびに値を渡す。
+// recoveryPending（回復待ち）は、定義を読めなかったあと（手放しの候補があるうちにファイルが無くなった・候補や回復で手放した定義が戻ったときを含む）、読める一覧をまだ調停が受け付けていない印。持つのはここ 1 か所で、ランタイムへは調停のたびに値を渡す。
 // recoveryScheduled は、回復の調停を予約してから終えるまでの印。
 const residentReconcile = { revision: 0, cleanupPending: false, agents: null, recoveryPending: false, recoveryScheduled: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
@@ -577,7 +577,7 @@ function recordResidentDefinitionsRead(state) {
 }
 function observeResidentDefinitions(state) {
   if (recordResidentDefinitionsRead(state)) scheduleResidentRecovery(); // ランタイムより先に記録する（起動の途中はランタイムの参照が例外になる）。
-  // 手放しの候補があるうちに、ファイルが無くなった・候補の定義が戻ったら、回復待ちに戻す。
+  // 手放しの候補があるうちにファイルが無くなった・候補や回復で手放した定義が戻ったら、回復待ちに戻す。
   if (residentRuntime?.observeDefinitions(state) === true) {
     residentReconcile.recoveryPending = true;
     residentReconcile.revision++; // 古い一覧の調停の完了で、手放さない。

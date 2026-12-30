@@ -32,6 +32,24 @@ function copyName(name, agents) {
   while (nameError({ id: '', name: candidate }, agents)) candidate = `${base} ${index++}`;
   return candidate;
 }
+// 画面の一覧が持つ定義の控えを古いままにしないための知らせ。読み取りの結果（定義の内容・読めるかどうか）が前回から変わったときだけ知らせる。
+// 同じ処理の中で重なった知らせは1回にまとめ、読み取りを含む処理が終わってから送る。
+function createDefinitionsNotice(send) {
+  let seen;
+  let pending = false;
+  function request() {
+    if (pending) return;
+    pending = true;
+    setImmediate(() => { pending = false; send(); });
+  }
+  function observe(state) {
+    const current = JSON.stringify([state.error, state.agents]);
+    const changed = seen !== undefined && current !== seen;
+    seen = current;
+    if (changed) request();
+  }
+  return { observe, request };
+}
 function createStore(directory, { onRead = () => {} } = {}) {
   const file = path.join(directory, 'resident-agents.json');
   // 読み取りの結果は、必ず onRead にも渡す（読み取りの失敗を、どの入口で見つけても同じ処理へ渡すため）。
@@ -109,4 +127,4 @@ function createStore(directory, { onRead = () => {} } = {}) {
   }
   return { read, save: value => mutate(value), remove: id => mutate(id, true), addMany };
 }
-module.exports = { normalize, nameError, copyName, createStore };
+module.exports = { normalize, nameError, copyName, createStore, createDefinitionsNotice };

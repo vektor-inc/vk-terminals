@@ -563,6 +563,9 @@ let residentDefinitionsUnreadable = false;
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
 const residentReconcile = { revision: 0, cleanupPending: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
+const residentDefinitionsNotice = require('./utils/residentAgents').createDefinitionsNotice(() => {
+  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
+});
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
 // 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
 function recordResidentDefinitionsRead(state) {
@@ -573,6 +576,7 @@ function recordResidentDefinitionsRead(state) {
 }
 function observeResidentDefinitions(state) {
   if (recordResidentDefinitionsRead(state)) scheduleResidentRecovery(); // ランタイムより先に記録する（起動の途中はランタイムの参照が例外になる）。
+  residentDefinitionsNotice.observe(state); // 外で直した・戻した定義を、サイドバーの一覧にも読み直させる。
   residentRuntime?.observeDefinitions(state);
 }
 // 読み取りは保存や保護の判定の途中でも起きるため、回復の調停はその処理が終わってから、その時点の定義で行う。
@@ -617,7 +621,7 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
 function notifyResidentDefinitionsChanged() {
-  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
+  residentDefinitionsNotice.request();
 }
 ipcMain.handle('resident-agents:availability', event => {
   assertResidentDefinitionSender(event);

@@ -38,6 +38,7 @@ function definitionWiring(t) {
   const ptys = new Map([['7', pane]]);
   const context = {
     require: load, ptys, DATA_DIR: directory, console: { warn() {}, error() {} }, setImmediate,
+    residentDefinitionsNotice: require('../utils/residentAgents').createDefinitionsNotice?.(() => sent.push(['resident-agents:definitions-changed'])),
     residentAdapter: null, residentRuntime: null, provisionalResidentPanes: { has: () => false },
     lastPaneLayout: null, win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
     residentPaneStop: require('../utils/residentPaneStop').createResidentPaneStop(),
@@ -671,4 +672,103 @@ test('引き渡すペインの情報は、保存した並びの作業フォル�
   };
   vm.runInNewContext(block(main, 'function savedPaneOf') + block(main, "ipcMain.handle('resident-agents:demoted-pane'", '\n});'), context);
   assert.equal(JSON.stringify(handlers['resident-agents:demoted-pane']({}, '7')), JSON.stringify({ id: '7', cwd: '/work', lock: { close: false } }));
+});
+
+// 本体の定義の読み取り（実物の保存先と知らせ）と、実物のサイドバーをつなぐ。知らせを受けた画面は、app.js と同じく一覧を読み直す。
+function connectedSidebar(t, agents) {
+  const w = definitionWiring(t);
+  const { window } = new JSDOM();
+  t.after(() => window.close());
+  if (agents === null) fs.writeFileSync(w.file, '{ broken');
+  else w.write(agents);
+  const counts = { notices: 0, reads: 0 };
+  const states = [];
+  let gate = null;
+  const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
+    document: window.document,
+    ipc: {
+      invoke: async channel => {
+        if (channel === 'resident-agents:states') return states.slice();
+        if (channel !== 'resident-agents:read') return { supported: true };
+        counts.reads++;
+        const state = w.context.residentAgents.read();
+        await gate;
+        return state;
+      },
+    },
+    getPane: () => null, getShownPaneId: () => null, showPane() {}, focusPane() {}, hideShownPane() {}, confirmStop: async () => true, openEditor() {},
+    createHeader: () => ({ header: window.document.createElement('div') }), backgroundReason: '',
+  });
+  window.document.body.append(sidebar.section);
+  w.context.win.webContents.send = channel => {
+    if (channel !== 'resident-agents:definitions-changed') return;
+    counts.notices++;
+    void sidebar.load();
+  };
+  // setup 時点の送り先を差し替えたので、知らせも同じウィンドウへ送る。
+  w.context.residentDefinitionsNotice = require('../utils/residentAgents').createDefinitionsNotice?.(() => w.context.win.webContents.send('resident-agents:definitions-changed'));
+  const settle = async () => { for (let i = 0; i < 4; i++) await tick(); await sidebar.whenLoadsSettled(); };
+  return { ...w, window, sidebar, counts, states, settle, hold: () => { let release; gate = new Promise(resolve => { release = resolve; }); return () => { gate = null; release(); }; } };
+}
+// 常駐の引き継ぎで届く状態。
+const adopt = c => { const state = { id: 'one', status: 'running', termId: '7' }; c.states.push(state); c.sidebar.applyChanged(state); };
+
+for (const [name, before] of [['定義を外した一覧', []], ['読み取りエラー', null]]) {
+  test(`サイドバーが${name}を読んだあとに定義を戻すと、本体の読み取りの知らせで一覧を読み直し、カードからペインを開ける`, async t => {
+    const c = connectedSidebar(t, before);
+    await c.sidebar.load();
+    c.write([agent('one', '一番')]);
+    c.context.isProtectedResidentPane('7'); // 復元や調停の読み取り
+    await c.settle();
+    adopt(c);
+    assert.equal(c.sidebar.canOpenTermId('7'), true);
+    assert.equal(c.counts.notices, 1);
+    assert.equal(c.counts.reads, 2); // 知らせ → 読み直し → 知らせ、と繰り返さない
+  });
+}
+
+test('先に始まった読み込みが古い一覧を受け取っていても、知らせの読み込みが後勝ちで新しい一覧になる', async t => {
+  const c = connectedSidebar(t, []);
+  await c.sidebar.load();
+  const release = c.hold();
+  const older = c.sidebar.load();
+  c.write([agent('one', '一番')]);
+  c.context.isProtectedResidentPane('7');
+  await tick(); await tick();
+  release();
+  await older;
+  await c.settle();
+  adopt(c);
+  assert.equal(c.sidebar.canOpenTermId('7'), true);
+});
+
+test('定義の内容が変わらない読み取りでは知らせず、保存のように同じ処理で重なる知らせは1回にまとめる', async t => {
+  const c = connectedSidebar(t, [agent('one', '一番')]);
+  await c.sidebar.load();
+  for (let i = 0; i < 3; i++) c.context.isProtectedResidentPane('7');
+  await c.settle();
+  assert.equal(c.counts.notices, 0);
+  c.context.residentAgents.save(agent('two', '二番'));
+  c.context.residentAgents.read(); // 保存のあとの調停の読み取り
+  c.context.residentDefinitionsNotice.request(); // 保存の知らせ
+  await c.settle();
+  assert.equal(c.counts.notices, 1);
+});
+
+test('戻し先を持つ読み込みが知らせの読み込みに置き換わっても、フォーカスを戻す', async t => {
+  const c = connectedSidebar(t, null);
+  await c.sidebar.load();
+  const reload = c.sidebar.section.querySelector('.resident-agents-reload');
+  const release = c.hold();
+  reload.click(); // 再読み込み（戻し先を持つ読み込み）
+  const newer = c.sidebar.load(); // 知らせの読み込み
+  release();
+  await newer;
+  await c.settle();
+  assert.equal(c.window.document.activeElement?.className, reload.className);
+});
+
+test('本体はすべての読み取りを知らせの判定へ渡し、保存・削除の知らせも同じ処理で送る', () => {
+  assert.match(block(main, 'function observeResidentDefinitions'), /residentDefinitionsNotice\.observe\(state\)/);
+  assert.match(block(main, 'function notifyResidentDefinitionsChanged'), /residentDefinitionsNotice\.request\(\)/);
 });

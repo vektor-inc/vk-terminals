@@ -148,6 +148,7 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
   const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery', 'function reconcileResidents', 'function residentMarks']
     .map(marker => braceBlock(source, marker)).join('\n');
   context.setImmediate = setImmediate;
+  context.residentDefinitionsNotice = { observe() {}, request() {} };
   vm.runInNewContext('var residentDefinitionsUnreadable = false;\nvar residentReconcile = { revision: 0, cleanupPending: false };', context);
   vm.runInNewContext(wiring, context);
   return context;

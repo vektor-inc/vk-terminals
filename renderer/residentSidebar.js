@@ -198,7 +198,7 @@
       // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
       pendingStop: new Set(),
       // 進行中の定義の読み込みの数と、それが全部終わるのを待つ呼び出し。停止・再開の完了の読み上げは、読み込みが終わるまで待ってから名前を引き直す。
-      loadsInFlight: 0, loadWaiters: [], renderFailed: false,
+      loadsInFlight: 0, loadWaiters: [], renderFailed: false, focusRequest: null,
       // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
@@ -796,18 +796,25 @@
     // ---- 読み込み ----
     async function load({ focus = null } = {}) {
       // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
-      const watch = focus ? watchUserMove(node => !!targetElement(focus)?.contains(node)) : null;
+      // 戻し先は読み込みをまたいで持ち、後から始まった読み込み（定義の変更の知らせ）に置き換わっても、最後の読み込みが戻す。
+      if (focus) {
+        view.focusRequest?.watch.stop();
+        view.focusRequest = { focus, watch: watchUserMove(node => !!targetElement(focus)?.contains(node)) };
+      }
       view.loadsInFlight++;
       try {
-        await loadAndRender(focus, watch);
+        await loadAndRender();
       } finally {
-        watch?.stop();
         // 全部の読み込みが終わったら、完了の読み上げを待っていた呼び出しを再開する（あとから始まった読み込みがあれば、その終わりまで待たせる）。
-        if (--view.loadsInFlight === 0) view.loadWaiters.splice(0).forEach(resolve => resolve());
+        if (--view.loadsInFlight === 0) {
+          view.focusRequest?.watch.stop();
+          view.focusRequest = null;
+          view.loadWaiters.splice(0).forEach(resolve => resolve());
+        }
       }
     }
 
-    async function loadAndRender(focus, watch) {
+    async function loadAndRender() {
       const token = ++view.loadToken;
       let read = null;
       let availability = { supported: true, reason: null };
@@ -842,8 +849,11 @@
       settleResumeAnnouncements();
       render();
       view.renderFailed = false;
-      if (focus && !watch.moved()) {
-        focusTarget(focus);
+      const request = view.focusRequest;
+      view.focusRequest = null;
+      request?.watch.stop();
+      if (request && !request.watch.moved()) {
+        focusTarget(request.focus);
         // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままなら、画面側が決めた行き先へ移す。
         if (!document.activeElement || document.activeElement === document.body) focusFallback();
       }

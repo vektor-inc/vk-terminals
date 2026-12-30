@@ -6793,6 +6793,45 @@ async function demoteResidentPanes(termIds, cause) {
   schedulePaneLayoutSave();
 }
 
+// 閉じたのに本体が終了を断ったペインへ、端末を作り直してつなぐ（常駐なら置き場へ、そうでなければ通常の並びへ）。
+// ここで戻せなければ何もしない。本体が、定期報告を見て知らせ直す。
+async function restoreRefusedPanes(panes) {
+  if (!tree || !initialRenderDone || !Array.isArray(panes)) return;
+  for (const saved of panes) {
+    const termId = String(saved.id);
+    // 変換の途中は描き直さない。
+    if (workPaneCompositionActive || Object.values(terminals).some(t => t.composing)) return;
+    if (handingOverResidentPanes.has(termId) || Object.values(terminals).some(t => String(t.termId) === termId)) continue;
+    handingOverResidentPanes.add(termId);
+    const paneId = newId();
+    try {
+      await createTerminal(paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true },
+        { id: termId, cwd: saved.cwd, engine: saved.engine });
+      const t = terminals[paneId];
+      for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'suppressWaiting', 'lock']) {
+        if (Object.hasOwn(saved, key)) t[key] = saved[key];
+      }
+      if (!isSafeExternalUrl(t.apiUrl)) t.apiUrl = '';
+      if (!isSafeExternalUrl(t.apiPrUrl)) t.apiPrUrl = '';
+      if (!t.resident) placeNewPane(paneId);
+      render();
+      updatePaneCloseLock(paneId);
+      recomputeStatus(paneId);
+      residentSidebar?.sync();
+      requestAnimationFrame(() => {
+        fitAll();
+        const term = terminals[paneId]?.term;
+        if (term) VKIpc.send('terminal:adopt-ready', { id: termId, cols: term.cols, rows: term.rows });
+      });
+    } catch (error) {
+      console.warn('Refused pane could not be restored:', error);
+      discardDemotedPane(paneId);
+    } finally {
+      handingOverResidentPanes.delete(termId);
+    }
+  }
+}
+
 // 本体が常駐エージェントとして引き継いだペインを、通常の並び・格納から外して常駐にする（demoteResidentPanes の逆）。
 // ここで反映できなければ何もしない。本体が、定期報告を見て知らせ直す。
 function adoptResidentPanes(termIds) {
@@ -11471,6 +11510,7 @@ VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state
 VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
 VKIpc.on('resident-agents:demoted', (termIds, cause) => demoteResidentPanes(termIds, cause));
 VKIpc.on('resident-agents:adopted', termIds => adoptResidentPanes(termIds));
+VKIpc.on('resident-agents:close-refused', panes => restoreRefusedPanes(panes));
 VKIpc.on('resident-agents:pane-unconfirmed', count => showUnconfirmedResidentPanes(count));
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。

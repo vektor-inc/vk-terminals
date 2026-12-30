@@ -4137,9 +4137,32 @@ ipcMain.on('terminal:resize', (event, id, cols, rows) => {
 });
 
 ipcMain.on('terminal:kill', (event, id) => {
-  if (isProtectedResidentPane(id)) return;
+  if (isProtectedResidentPane(id)) { rememberRefusedPaneClose(String(id)); return; }
   killPane(id);
 });
+// 画面は閉じたのに、本体が常駐の保護で終了を断ったペイン（番号 → 閉じた時点の並びの記録）。画面に戻ったと分かるまで残す。
+const refusedPaneCloses = new Map();
+function rememberRefusedPaneClose(id) {
+  // 作成の途中の常駐ペインは、作成の失敗の片付けを本体が行うため、戻さない。
+  if (!ptys.has(id) || provisionalResidentPanes.has(id)) return;
+  refusedPaneCloses.set(id, lastPaneLayout?.panes?.find(pane => String(pane.termId) === id) || { cwd: os.homedir() });
+  restoreRefusedPanes();
+}
+// 画面に無いままの、動いているペインを戻させる。準備前・変換中などで戻せなくても、定期報告に載るまで知らせ直す。
+// カードから開けるものは常駐として、開けないものは通常の並びへ戻し、画面から操作できないペインを残さない。
+function restoreRefusedPanes(screenStates) {
+  if (!refusedPaneCloses.size) return;
+  const shown = new Set(Object.values(screenStates || {}).map(state => String(state?.termId)));
+  const openable = new Set((residentRuntime?.states() || []).map(state => String(state.termId)));
+  const panes = [];
+  for (const [id, saved] of refusedPaneCloses) {
+    // 定義が無くなって引き渡すペインは、引き渡しが画面に端末を作る。
+    if (shown.has(id) || !ptys.has(id) || residentPaneHandover.has(id)) { refusedPaneCloses.delete(id); continue; }
+    panes.push({ ...saved, ...acceptedWaitingByTermId.get(id), id, resident: residentAdapter?.owns(id) === true && openable.has(id) });
+  }
+  if (!panes.length || !win || win.isDestroyed()) return;
+  try { win.webContents.send('resident-agents:close-refused', panes); } catch (error) { console.warn('Refused close notice:', error.message); }
+}
 // ペインのプロセスを終了して管理から外す（保護の判定は呼び出し側が行う）。画面へは PTY の終了通知で伝わる。
 function killPane(id) {
   const p = ptys.get(id);
@@ -4828,6 +4851,7 @@ ipcMain.on('terminal:report-states', (event, states) => {
   residentWorkPanes.reconcile();
   residentPaneWatch.observe();
   residentPaneWatch.pump();
+  restoreRefusedPanes(residentPaneWatchStates);
   announceAdoptedResidentPanes(Object.values(residentPaneWatchStates || {}).filter(value => value?.resident === false).map(value => value.termId));
   // terminal:data と一緒に renderer へ渡し、lastLines へ反映された識別値だけを保持する。
   // 以後 PTY に入出力があればガード側の revision が進み、古い識別値は照合で拒否される。

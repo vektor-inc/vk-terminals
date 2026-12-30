@@ -230,6 +230,21 @@ test('本体が引き継いだのに通常の並びに出ているペインは�
     await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
     await expect(win.locator(`.pane[data-id="${paneId}"] .btn-resident-hide`)).toBeVisible();
+
+    // 反映の前に閉じた場合。同じ実行の中で閉じるので、定期報告による引き継ぎは先に走らない。
+    await win.locator(`.pane[data-id="${paneId}"] .btn-resident-hide`).click();
+    await win.evaluate(id => {
+      terminals[id].resident = false;
+      placeNewPane(id);
+      render();
+      closePane(id);
+    }, paneId);
+    const restoredPane = () => win.evaluate(id => Object.entries(terminals).find(([, t]) => t.termId === id)?.[0] || null, termId);
+    await expect.poll(restoredPane, { timeout: 15000 }).not.toBeNull();
+    const restoredId = await restoredPane();
+    expect(await win.evaluate(id => terminals[id].resident, restoredId)).toBe(true);
+    await card(win, 'a1').locator('.resident-card-pane').click();
+    await expect(win.locator(`.pane[data-id="${restoredId}"] .btn-resident-hide`)).toBeVisible();
   } finally { await closeApp(running); }
 });
 

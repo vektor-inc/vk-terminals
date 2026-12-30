@@ -92,7 +92,7 @@ function adoptionWiring({ owns = ['7'], states = [{ id: 'one', termId: '7' }], h
 const reportStates = (context, states) => {
   const handlers = {};
   Object.assign(context, { ipcMain: { on: (name, callback) => { handlers[name] = callback; } }, ptys: new Map(), cachedStates: {}, residentPaneWatchStates: {},
-    reportedScreenSnapshots: new Map(), residentWorkPanes: { reconcile() {} }, writeStateFile() {}, getPublicPaneStates: () => ({}), handleNotificationTriggers() {} });
+    reportedScreenSnapshots: new Map(), residentWorkPanes: { reconcile() {} }, writeStateFile() {}, getPublicPaneStates: () => ({}), handleNotificationTriggers() {}, restoreRefusedPanes() {} });
   vm.runInNewContext(block(main, "ipcMain.on('terminal:report-states'", '\n});'), context);
   handlers['terminal:report-states']({ sender: { send() {} } }, states);
   return context.cachedStates;
@@ -239,4 +239,86 @@ test('画面の復元中に届いたロックは、控えて作成時に適用�
   assert.equal(JSON.stringify(context.restoreWaitingUpdates.get('1')), JSON.stringify({ lock: { close: false } }));
   handlers['terminal:set-lock']('1', null);
   assert.equal(JSON.stringify(context.restoreWaitingUpdates.get('1')), JSON.stringify({ lock: null }));
+});
+
+// 画面が閉じたペインの終了を、本体が常駐の保護で断ったとき。
+function refusedWiring({ owns = [], states = [], provisional = [], handingOver = [] } = {}) {
+  const handlers = {}; const sent = []; const killed = []; const handover = new Set(handingOver);
+  const context = {
+    os, console: { warn() {} }, ptys: new Map([['7', {}]]), lastPaneLayout: { panes: [{ paneId: 'pane-b', termId: '7', cwd: '/tmp', apiTitle: '作業' }] },
+    acceptedWaitingByTermId: new Map([['7', { lock: { close: true } }]]), isProtectedResidentPane: () => true, killPane: id => killed.push(id),
+    provisionalResidentPanes: { has: id => provisional.includes(id) }, residentPaneHandover: { has: id => handover.has(id) },
+    residentAdapter: { owns: id => owns.includes(id) }, residentRuntime: { states: () => states },
+    win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
+    ipcMain: { on: (name, callback) => { handlers[name] = callback; } },
+  };
+  vm.runInNewContext(block(main, 'const refusedPaneCloses', ';').replace('const ', 'var ') + block(main, "ipcMain.on('terminal:kill'", '\n});')
+    + block(main, 'function rememberRefusedPaneClose') + block(main, 'function restoreRefusedPanes'), context);
+  return { context, sent, killed, kill: () => handlers['terminal:kill']({}, '7') };
+}
+
+for (const [name, options, resident] of [
+  ['引き継ぎの反映前に閉じたペインは、常駐として', { owns: ['7'], states: [{ id: 'one', termId: '7' }] }, true],
+  ['カードから開けない保護中のペイン（重複・復元の失敗）は、通常のペインとして', { owns: ['7'], states: [{ id: 'one', termId: null }] }, false],
+]) {
+  test(`${name}画面に戻るまで画面へ知らせ、終了しない`, () => {
+    const w = refusedWiring(options);
+    w.kill();
+    assert.deepEqual(w.killed, []);
+    assert.equal(w.sent.length, 1);
+    const [channel, [pane]] = w.sent[0];
+    assert.equal(channel, 'resident-agents:close-refused');
+    assert.equal(JSON.stringify([pane.id, pane.cwd, pane.apiTitle, pane.resident, pane.lock]), JSON.stringify(['7', '/tmp', '作業', resident, { close: true }]));
+    w.context.restoreRefusedPanes({}); // 戻せていない定期報告
+    assert.equal(w.sent.length, 2);
+    w.context.restoreRefusedPanes({ 'pane-9': { termId: '7' } }); // 戻った
+    w.context.restoreRefusedPanes({});
+    assert.equal(w.sent.length, 2);
+  });
+}
+
+test('終了したペイン・引き渡すペイン・作成の途中のペインは、閉じたあとに戻さない', () => {
+  for (const options of [{ provisional: ['7'] }, { handingOver: ['7'] }]) {
+    const w = refusedWiring(options);
+    w.kill();
+    assert.deepEqual(w.sent, []);
+  }
+  const exited = refusedWiring();
+  exited.context.ptys.clear();
+  exited.kill();
+  assert.deepEqual(exited.sent, []);
+});
+
+function restoreScreen(overrides = {}) {
+  const sent = []; const placed = [];
+  const context = {
+    initialRenderDone: true, workPaneCompositionActive: false, handingOverResidentPanes: new Set(), residentSidebar: null, console: { warn() {} },
+    tree: { order: [], stashOrder: [] }, terminals: {}, newId: () => 'pane-9', isSafeExternalUrl: () => true,
+    createTerminal: async (paneId, _cwd, options, result) => { context.terminals[paneId] = { termId: result.id, resident: options.resident, term: { cols: 80, rows: 24 } }; },
+    placeNewPane: id => placed.push(id), render() {}, updatePaneCloseLock() {}, recomputeStatus() {}, fitAll() {}, discardDemotedPane() {},
+    requestAnimationFrame: callback => callback(), VKIpc: { send: (...args) => sent.push(args) }, ...overrides,
+  };
+  vm.runInNewContext(block(renderer, 'async function restoreRefusedPanes'), context);
+  return { context, sent, placed };
+}
+
+for (const resident of [true, false]) {
+  test(`終了を断られたペインは、同じペインへ端末を作り直して${resident ? '常駐の置き場' : '通常の並び'}へ戻す`, async () => {
+    const f = restoreScreen();
+    const panes = [{ id: '7', cwd: '/tmp', apiTitle: '作業', resident }];
+    await f.context.restoreRefusedPanes(panes);
+    await f.context.restoreRefusedPanes(panes); // 知らせ直しでは作り直さない
+    assert.equal(Object.keys(f.context.terminals).length, 1);
+    assert.equal(f.context.terminals['pane-9'].apiTitle, '作業');
+    assert.deepEqual(f.placed, resident ? [] : ['pane-9']);
+    assert.equal(JSON.stringify(f.sent), JSON.stringify([['terminal:adopt-ready', { id: '7', cols: 80, rows: 24 }]]));
+  });
+}
+
+test('変換の途中・画面の準備前は作り直さない', async () => {
+  for (const overrides of [{ initialRenderDone: false }, { workPaneCompositionActive: true }]) {
+    const f = restoreScreen(overrides);
+    await f.context.restoreRefusedPanes([{ id: '7', resident: false }]);
+    assert.deepEqual(f.context.terminals, {});
+  }
 });

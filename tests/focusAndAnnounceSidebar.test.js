@@ -18,7 +18,7 @@ function fixture(t, { agents = [{ id: 'a1', name: '和田', role: '' }], clickab
     document,
     ipc: {
       invoke: (channel) => {
-        if (channel === 'resident-agents:read') { calls.reads++; return Promise.resolve(calls.gate).then(() => ({ agents: data.agents })); }
+        if (channel === 'resident-agents:read') { calls.reads++; return Promise.resolve(calls.gate).then(() => ({ agents: data.agents, error: data.error })); }
         if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true });
         if (channel === 'resident-agents:states') return Promise.resolve(data.states);
         return new Promise(resolve => { calls.pending[channel] = resolve; });
@@ -161,6 +161,77 @@ test('A166: 編集画面を閉じたら、読み込みを待たずに開いた�
   open();
   await loading;
   assert.equal(ui.document.activeElement, outside);
+});
+
+// 戻し先の「追加」がある画面で編集画面を閉じ、読み込みを止めたところまで進める。
+// saved は、閉じる前に定義の変更の知らせで描き直された状態（「追加」が消え、戻し先は先頭のカードになる）。
+async function closeEditorWhileLoading(t, { saved = [] } = {}) {
+  const ui = fixture(t, { agents: [] });
+  await ui.sidebar.load();
+  const add = ui.q('.resident-agents-add');
+  add.click();
+  add.blur();
+  if (saved.length) {
+    ui.data.agents = saved;
+    await ui.sidebar.load();
+  }
+  let open;
+  ui.calls.gate = new Promise(resolve => { open = resolve; });
+  const loading = ui.sidebar.afterEditorClosed();
+  ui.finish = async () => { open(); await loading; };
+  ui.notifyBrowserInput = () => { for (const listener of ui.calls.listeners) listener(); };
+  // 呼んだ時点から後の focus() の呼び出しを数える。
+  ui.spyFocus = () => {
+    const spy = t.mock.method(ui.window.HTMLElement.prototype, 'focus');
+    return () => spy.mock.callCount();
+  };
+  return ui;
+}
+
+const WADA = { id: 'a1', name: '和田', role: '' };
+const ANDO = { id: 'a2', name: '安藤', role: '' };
+const STRUCTURE_CHANGES = [
+  { label: '「追加」が一覧に変わる', saved: [], change: data => { data.agents = [WADA]; } },
+  { label: 'カードが増える', saved: [WADA], change: data => { data.agents = [WADA, ANDO]; } },
+  { label: 'カードが減る', saved: [WADA, ANDO], change: data => { data.agents = [ANDO]; } },
+  { label: 'カードが並び替わる', saved: [WADA, ANDO], change: data => { data.agents = [ANDO, WADA]; } },
+  { label: 'エラー表示に切り替わる', saved: [WADA], change: data => { data.error = '読み込めませんでした。'; } },
+];
+
+for (const { label, saved, change } of STRUCTURE_CHANGES) {
+  test(`A147: アプリ内ブラウザの操作のあとは、読み込みの描き直し（${label}）でもフォーカスを戻さない`, async t => {
+    const ui = await closeEditorWhileLoading(t, { saved });
+    change(ui.data);
+    ui.notifyBrowserInput();
+    const focusCalls = ui.spyFocus();
+    await ui.finish();
+    assert.equal(focusCalls(), 0);
+    assert.equal(ui.document.activeElement, ui.document.body);
+  });
+
+  test(`A147: アプリ内ブラウザの操作が無ければ、読み込みの描き直し（${label}）のあともフォーカスを戻す`, async t => {
+    const ui = await closeEditorWhileLoading(t, { saved });
+    change(ui.data);
+    await ui.finish();
+    assert.equal(ui.sidebar.section.querySelector('#resident-agents-body').contains(ui.document.activeElement), true);
+  });
+}
+
+test('A147: 読み込みの間にサイドバーの別のカードへ移ったら、描き直しのあともそのカードに残す', async t => {
+  const ui = await closeEditorWhileLoading(t, { saved: [WADA, ANDO] });
+  ui.sidebar.section.querySelectorAll('.resident-card-main')[1].focus();
+  ui.data.agents = [ANDO, WADA];
+  await ui.finish();
+  assert.equal(ui.document.activeElement.closest('.resident-card').dataset.id, 'a2');
+});
+
+test('A147: アプリ内ブラウザから一覧へ操作が戻ったら、描き直しのあとも操作中のカードに残す', async t => {
+  const ui = await closeEditorWhileLoading(t, { saved: [WADA, ANDO] });
+  ui.notifyBrowserInput();
+  ui.sidebar.section.querySelectorAll('.resident-card-main')[1].focus();
+  ui.data.agents = [ANDO, WADA];
+  await ui.finish();
+  assert.equal(ui.document.activeElement.closest('.resident-card').dataset.id, 'a2');
 });
 
 test('A166: 読み込みで開いたボタンが無くなったら、行き先を決め直す', async t => {

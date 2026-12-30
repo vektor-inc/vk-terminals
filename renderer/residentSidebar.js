@@ -469,15 +469,18 @@
 
     // 非同期の待ちの間に、利用者が別の場所へ移った（クリック・フォーカス移動）かを覚える。待ちのあとにフォーカスを戻すかの判断に使う。
     // isInside は「移ったと数えない場所」（戻し先そのもの）か。アプリ自身が戻し先へ動かす分は、利用者が移ったことにしない。
+    // inBrowser は「最後の操作がアプリ内ブラウザのページか」。この間も画面側の activeElement は元のままなので、描き直しの復帰はこれで止める。
     function watchUserMove(isInside) {
       let moved = false;
-      const mark = event => { if (!isInside(event.target)) moved = true; };
+      let inBrowser = false;
+      const mark = event => { inBrowser = false; if (!isInside(event.target)) moved = true; };
       document.addEventListener('pointerdown', mark, true);
       document.addEventListener('focusin', mark, true);
       // アプリ内ブラウザのページは別の WebContents のため、上の2つが届かない。main の知らせも「移った」と数える。
-      const offBrowserInput = ipc.on?.('internal-browser:user-input', () => { moved = true; });
+      const offBrowserInput = ipc.on?.('internal-browser:user-input', () => { moved = true; inBrowser = true; });
       return {
         moved: () => moved,
+        inBrowser: () => inBrowser,
         stop() {
           document.removeEventListener('pointerdown', mark, true);
           document.removeEventListener('focusin', mark, true);
@@ -615,7 +618,9 @@
         }
       }
       body.replaceChildren(...nodes);
-      if (target) focusTarget(target);
+      // 読み込みの待ちの間に利用者がアプリ内ブラウザへ移っていたら、描き直しでもフォーカスを戻さない（issue #743）。
+      // サイドバーや画面の中で移った先は activeElement に出るので、その要素へ戻す。
+      if (target && !view.focusRequest?.watch.inBrowser()) focusTarget(target);
       return true;
     }
 

@@ -260,6 +260,5 @@ test('「定義を開く」で開いた画面を閉じると、押したボタ�
   shown = false; // 保存して、帯のボタンが隠れた。
   await closeAfterOpen();
   assert.deepEqual([doc.activeElement === button, terminal], [false, 1]);
-  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
-  assert.match(app, /onOpenDefinition: \(\) => openResidentAgents\(agentId, \{ returnFocus: band\.definition, fallbackFocus: \(\) => t\.term\?\.focus\(\) \}\)/);
+  // app.js がボタンと端末を渡すところは、residentHandoffView.test.js の A21 が実際のコードを動かして確かめる。
 });

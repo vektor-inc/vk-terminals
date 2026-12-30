@@ -2284,7 +2284,7 @@ test('#839 A17: 引き継ぎの起動の準備でペインが消えても、起�
 test('A21: 定義を読めなかったあとに抜けた常駐は、引き継ぎの途中でも終了の指示を出さずに手放す（新しい会話の起動後・旧い会話の終了の前）', async () => {
   const unreadThenWithout = runtime => {
     runtime.observeDefinitions({ agents: [], error: '読めません' });
-    return runtime.reconcile({ agents: [], error: '' });
+    return runtime.reconcile({ agents: [], error: '' }, { recovered: true });
   };
   const after = await switching({ overrides: { forget: () => ['1'] } });
   const stops = after.calls.stops.length;

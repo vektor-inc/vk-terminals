@@ -558,21 +558,22 @@ const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
     nextId = Math.max(nextId, Number(record.id) + 1);
   }
 })();
-// 定義を読めない状態かの記録。どの入口の読み取りも observeResidentDefinitions を通して、ここ 1 か所に記録する。
-let residentDefinitionsUnreadable = false;
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
 // agents は調停が最後に受け付けた定義の一覧。サイドバーへの知らせに付ける（読めない・断られた一覧では更新しない）。
-const residentReconcile = { revision: 0, cleanupPending: false, agents: null };
+// recoveryPending（回復待ち）は、定義を読めなかったあと、読める一覧をまだ調停が受け付けていない印。持つのはここ 1 か所で、ランタイムへは調停のたびに値を渡す。
+// recoveryScheduled は、回復の調停を予約してから終えるまでの印。
+const residentReconcile = { revision: 0, cleanupPending: false, agents: null, recoveryPending: false, recoveryScheduled: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
-// 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
+// 定義の読み取りの結果を記録し、回復の調停が要るかを返す。どの入口の読み取りも、ここ 1 か所を通る。
 function recordResidentDefinitionsRead(state) {
+  if (state.error) {
+    residentReconcile.recoveryPending = true;
+    residentReconcile.revision++;
+    return false;
+  }
   // 読めない状態のあとの「ファイルが無い」は、戻す途中かもしれないため、直ったとみなさない。
-  if (state.missing && residentDefinitionsUnreadable) return false;
-  const recovered = residentDefinitionsUnreadable && !state.error;
-  residentDefinitionsUnreadable = !!state.error;
-  if (state.error) residentReconcile.revision++;
-  return recovered;
+  return residentReconcile.recoveryPending && !state.missing;
 }
 function observeResidentDefinitions(state) {
   if (recordResidentDefinitionsRead(state)) scheduleResidentRecovery(); // ランタイムより先に記録する（起動の途中はランタイムの参照が例外になる）。
@@ -580,10 +581,15 @@ function observeResidentDefinitions(state) {
 }
 // 読み取りは保存や保護の判定の途中でも起きるため、回復の調停はその処理が終わってから、その時点の定義で行う。
 function scheduleResidentRecovery() {
+  if (residentReconcile.recoveryScheduled) return;
+  residentReconcile.recoveryScheduled = true;
   setImmediate(() => {
-    const state = residentAgents.read();
-    if (state.missing) residentDefinitionsUnreadable = true; // 直ったあとに、また無くなった。読めるファイルが戻るまで待つ。
-    else if (!state.error) reconcileResidents({ state, recovered: true, announce: true }); // また読めなければ記録に残り、次の回復で行う。
+    try {
+      // 先にアプリ内の保存などが一覧を受け付けていれば、読み直さない。
+      if (!residentReconcile.recoveryPending) return;
+      const state = residentAgents.read();
+      if (!state.error) reconcileResidents({ state, announce: true }); // また読めなければ記録に残り、次の回復で行う。
+    } finally { residentReconcile.recoveryScheduled = false; }
   });
 }
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
@@ -4641,13 +4647,15 @@ function startResidents() {
     residentRoom.pump().then(() => processRoomNotifications(true)).catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
   }, 2000);
 }
-// 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
-// options.state を渡すと、その読み取りの結果を使う。回復の調停は recovered: true を渡す。
+// 定義の調停。cleanup、または回復待ち（定義を読めなかったあと）のときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
+// options.state を渡すと、その読み取りの結果を使う。回復待ちかは、呼び出し元によらずここで決める。
 // announce: true（起動時・回復の調停）は、手放しのあとに、受け付けた一覧をサイドバーへ知らせる。
 function reconcileResidents(options) {
   const cleanup = options?.cleanup === true;
   const state = options?.state || residentAgents.read();
-  const recovered = options?.recovered === true;
+  // 回復待ちの間の「ファイルが無い」は、戻す途中かもしれないため調停しない（起動時の調停を含む）。読めるファイルが戻ったら、回復の調停が行う。
+  if (state.missing && residentReconcile.recoveryPending) return;
+  const recovered = residentReconcile.recoveryPending && !state.error;
   const revision = ++residentReconcile.revision;
   // 定義を読めなかった調停は印を付けない（直ったあとの回復の調停が掃除する）。
   if ((cleanup || recovered) && !state.error) residentReconcile.cleanupPending = true;
@@ -4664,11 +4672,18 @@ function reconcileResidents(options) {
     } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
   if (!residentRuntime) {
-    if (!state.error) residentReconcile.agents = state.agents;
+    if (!state.error) {
+      residentReconcile.agents = state.agents;
+      residentReconcile.recoveryPending = false;
+    }
     done();
     return;
   }
-  residentRuntime.reconcile(state, { retryId: options?.retryId, removedId: options?.removedId, onAccept: agents => { residentReconcile.agents = agents; } })
+  const onAccept = agents => {
+    residentReconcile.agents = agents;
+    residentReconcile.recoveryPending = false; // 回復待ちは、一覧を受け付けた時点でだけ解除する。
+  };
+  residentRuntime.reconcile(state, { retryId: options?.retryId, removedId: options?.removedId, recovered, onAccept })
     .catch(error => { rejected = true; console.error('Resident reconciliation:', error.message); }).then(done);
 }
 async function handleResidentCommand(event, action, id) {

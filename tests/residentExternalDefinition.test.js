@@ -43,7 +43,7 @@ function definitionWiring(t) {
     residentPaneStop: require('../utils/residentPaneStop').createResidentPaneStop(),
     residentPaneHandover: { has: () => false, handOver: async ids => { if (ids?.length) sent.push(['handOver', ids]); } },
   };
-  vm.runInNewContext('var residentDefinitionsUnreadable = false;\nvar residentReconcile = { revision: 0, cleanupPending: false };\n'
+  vm.runInNewContext('var residentReconcile = { revision: 0, cleanupPending: false };\n'
     + main.match(/^const residentAgents = .*createStore.*$/m)[0].replace('const ', 'var ') + '\n'
     + ['function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery',
       'function reconcileResidents', 'function releaseUnownedResidentPanes', 'function recordDeferredPane',
@@ -1023,7 +1023,7 @@ test('戻し先を持つ読み込みが知らせの読み込みに置き換わ�
 
 // A21: 定義を戻す途中の一覧で、動いている AI を終了しない。本体の読み取り・調停と、ランタイムは実物。終了の指示は stops に残る。
 const TOKEN_ONE = TOKEN;
-async function runningResident(t, { overrides = {}, stored = null } = {}) {
+async function runningResident(t, { overrides = {}, stored = null, beforeStart = null } = {}) {
   const c = connectedSidebar(t, listed());
   const records = new Map(stored ? [['one', stored]] : []);
   const calls = { launches: [], stops: [], shutdownStops: [] };
@@ -1046,6 +1046,7 @@ async function runningResident(t, { overrides = {}, stored = null } = {}) {
   c.context.residentRuntime = runtime;
   Object.assign(c.context, { process: { platform: 'darwin' } });
   const settle = async () => { for (let i = 0; i < 4; i++) { await tick(); await runtime.tick(); } await c.sidebar.whenLoadsSettled(); };
+  beforeStart?.(c);
   c.context.reconcileResidents({ cleanup: true, announce: true });
   await settle();
   const handedOver = () => c.sent.filter(args => args[0] === 'handOver').flatMap(args => args[1]);
@@ -1178,8 +1179,8 @@ test('回復の調停が順番を待つ間にアプリ内で削除したら、AI
   hold = true;
   const busy = c.runtime.tick();
   await tick();
-  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
-  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  c.context.observeResidentDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' } });
   c.write(listed());
   const removing = appOperations(c)('remove', 'one');
   release();
@@ -1196,8 +1197,8 @@ test('手放しが済む前に定義が戻れば、常駐のまま続ける', as
   hold = true;
   const busy = c.runtime.tick();
   await tick();
-  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
-  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  c.context.observeResidentDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' } });
   c.context.reconcileResidents({ state: { agents: listed(), error: '' } });
   release();
   await busy;
@@ -1215,10 +1216,186 @@ test('回復のあとアプリが終了しても、手放す予定のペイン�
   hold = true;
   const busy = c.runtime.tick();
   await tick();
-  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
-  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  c.context.observeResidentDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' } });
   const closing = c.runtime.close();
   release();
   await Promise.all([busy, closing]);
   assert.deepEqual([c.calls.stops, c.calls.shutdownStops], [[], []]);
+});
+
+// A21: 回復待ちの印は本体の1か所だけに置く。読み取りの結果 × 回復待ちの有無 × 呼び出し元の表。
+// 稼働中の定義 one のペイン 7 について、kept: 常駐のまま / handed: 終了せず手放す / stopped: 終了の指示を出す。
+const CALLERS = {
+  起動時の調停: c => c.context.reconcileResidents({ cleanup: true, announce: true }),
+  回復の調停: c => mainReads(c), // 読み取りだけを起こす。回復待ちで、読める定義なら予約される。
+  保存: c => appOperations(c)('save', agent('two', '二番改')),
+  テンプレート登録: c => appOperations(c)('register-templates', ['marketing']),
+  別の定義の削除: c => appOperations(c)('remove', 'two'),
+  その定義の削除: c => appOperations(c)('remove', 'one'),
+};
+const FILES = {
+  定義あり: c => c.write(listed()),
+  定義が抜けた一覧: c => c.write(onlyTwo()),
+  ファイルが無い: c => fs.rmSync(c.file, { force: true }),
+  読めない: c => fs.writeFileSync(c.file, '{ broken'),
+};
+const row = (起動時の調停, 回復の調停, 保存, テンプレート登録, 別の定義の削除, その定義の削除) => ({ 起動時の調停, 回復の調停, 保存, テンプレート登録, 別の定義の削除, その定義の削除 });
+const KEPT = row('kept', 'kept', 'kept', 'kept', 'kept', 'kept'); // 読めないときは、アプリ内の操作も失敗する。
+// 回復待ちの行に stopped があるのは、利用者がその定義を削除した列だけ。
+const WAITING = {
+  定義あり: row('kept', 'kept', 'kept', 'kept', 'kept', 'stopped'),
+  定義が抜けた一覧: row('handed', 'handed', 'handed', 'handed', 'handed', 'stopped'),
+  ファイルが無い: row('kept', 'kept', 'handed', 'handed', 'handed', 'stopped'),
+  読めない: KEPT,
+};
+// 回復待ちで無いときは、今までどおり（一覧に無い定義は削除とみなす）。読み取りだけでは調停しない。
+const NOT_WAITING = {
+  定義あり: row('kept', 'kept', 'kept', 'kept', 'kept', 'stopped'),
+  定義が抜けた一覧: row('stopped', 'kept', 'stopped', 'stopped', 'stopped', 'stopped'),
+  ファイルが無い: row('stopped', 'kept', 'stopped', 'stopped', 'stopped', 'stopped'),
+  読めない: KEPT,
+};
+const outcome = c => (c.calls.stops.includes('7') ? 'stopped' : c.pane.residentToken === TOKEN_ONE ? 'kept' : 'handed');
+for (const [waiting, table] of [[true, WAITING], [false, NOT_WAITING]]) {
+  for (const [fileName, expected] of Object.entries(table)) {
+    for (const [caller, call] of Object.entries(CALLERS)) {
+      test(`調停の表: 回復待ち${waiting ? 'あり' : 'なし'}・${fileName}・${caller} → ${expected[caller]}`, async t => {
+        const c = await runningResident(t);
+        if (waiting) { breakFile(c); await c.settle(); }
+        FILES[fileName](c);
+        await call(c);
+        await c.settle();
+        assert.equal(outcome(c), expected[caller]);
+        assert.equal(c.records.has('one'), expected[caller] === 'kept');
+        assert.equal(c.calls.launches.filter(id => id === 'one').length, 1);
+      });
+    }
+  }
+}
+
+// 回復の調停が一覧を受け付けたあと、順番待ちの間（手放しが終わる前）に定義ファイルがまた変わる場合。
+for (const [name, changes, expected] of [
+  ['読めなくなる', ['読めない'], 'handed'],
+  ['無くなる', ['ファイルが無い'], 'handed'],
+  ['読めなくなってから無くなる', ['読めない', 'ファイルが無い'], 'handed'],
+  ['読めなくなってから、定義の抜けた一覧に直る', ['読めない', '定義が抜けた一覧'], 'handed'],
+  ['読めなくなってから、定義が戻る', ['読めない', '定義あり'], 'kept'],
+  ['無くなったあとに起動時の調停が来る', ['ファイルが無い', '起動時の調停'], 'handed'],
+]) {
+  test(`手放しが終わる前に定義ファイルが${name}と、終了の指示を出さない（${expected}）`, async t => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let hold = false;
+    const c = await runningResident(t, { overrides: { alive: async () => { if (hold) await gate; return true; } } });
+    hold = true;
+    const busy = c.runtime.tick();
+    await tick();
+    breakFile(c);
+    c.write(onlyTwo());
+    mainReads(c); // 回復の調停を予約する。
+    await tick();
+    for (const change of changes) {
+      if (FILES[change]) { FILES[change](c); mainReads(c); } else CALLERS[change](c);
+      await tick();
+    }
+    release();
+    await busy;
+    await c.settle();
+    assert.equal(c.calls.stops.includes('7'), false);
+    assert.equal(outcome(c), expected);
+  });
+}
+
+// A21 の指摘の経路 1: アプリ内の操作が回復後の一覧を先に受け付けたあと、予約済みの回復処理の読み直しで定義が抜けている。
+for (const caller of ['保存', 'テンプレート登録', '別の定義の削除']) {
+  test(`回復の調停を予約したあと${caller}が先に一覧を受け付けたら、予約済みの処理は何もしない`, async t => {
+    const c = await runningResident(t);
+    breakFile(c);
+    await c.settle();
+    c.write(listed());
+    mainReads(c); // 回復の調停を予約する。
+    const operated = CALLERS[caller](c);
+    c.write(onlyTwo()); // 予約した処理が読み直す前に、定義が一時的に抜ける。
+    await operated;
+    await c.settle();
+    assert.deepEqual(c.calls.stops.filter(id => id === '7'), []);
+    assert.equal(c.pane.residentToken, TOKEN_ONE);
+  });
+}
+
+// 経路 2: 予約済みの読み直しがファイル無しになり、そのあと定義の抜けた読めるファイルが届く。
+for (const operate of [false, true]) {
+  test(`予約済みの回復処理の読み直しでファイルが無くても、そのあとの定義の抜けた一覧で AI を終了しない（先の保存: ${operate ? 'あり' : 'なし'}）`, async t => {
+    const c = await runningResident(t);
+    breakFile(c);
+    await c.settle();
+    c.write(listed());
+    mainReads(c);
+    if (operate) CALLERS.保存(c);
+    fs.rmSync(c.file);
+    await c.settle();
+    c.write(onlyTwo());
+    mainReads(c);
+    await c.settle();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(outcome(c), operate ? 'kept' : 'handed'); // 保存が受け付けたあとは回復待ちで無いため、読み取りだけでは調停しない。
+  });
+}
+
+// 経路 3: 予約済みの処理の読み直し自身が、別の読み取りエラーからの回復を検知する。
+test('予約済みの回復処理が読み直す前にもう一度壊れて直っても、回復の調停は重ねて予約せず、次の一覧で AI を終了しない', async t => {
+  const c = await runningResident(t);
+  breakFile(c);
+  await c.settle();
+  c.write(listed());
+  mainReads(c); // 回復の調停を予約する。
+  breakFile(c);
+  c.write(listed()); // 次に読むのは、予約した処理。
+  setImmediate(() => c.write(onlyTwo())); // 予約した処理の直後に、定義が一時的に抜ける。
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.pane.residentToken, TOKEN_ONE);
+});
+
+// 経路 4: 回復待ちの間にファイルが無くなってから、起動時の調停が走る。
+test('回復待ちでファイルが無いときの起動時の調停は、運用記録・起動票・ペインに触れず、読めるファイルが戻ると引き継ぐ', async t => {
+  const token = '33333333-3333-4333-8333-333333333333';
+  const stored = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', ownerToken: token, conversationId: '22222222-2222-4222-8222-222222222222', failures: 0, error: '', definitionHash: '' };
+  let restored = 0;
+  const c = await runningResident(t, {
+    stored,
+    overrides: { restore: async record => { if (record.id !== 'one') return null; restored++; return { termId: '7', token }; } },
+    beforeStart: w => { breakFile(w); fs.rmSync(w.file); },
+  });
+  assert.equal(c.records.has('one'), true);
+  assert.equal(c.pane.residentToken, TOKEN_ONE);
+  assert.deepEqual(c.handedOver(), []);
+  c.write(listed());
+  mainReads(c);
+  await c.settle();
+  assert.equal(restored, 1);
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.records.has('one'), true);
+});
+
+test('回復待ちでファイルが無いときの --plain の起動は、ペインを手放さず、読めるファイルが戻ると掃除する', async t => {
+  const c = connectedSidebar(t, null);
+  mainReads(c);
+  fs.rmSync(c.file);
+  c.context.startResidents();
+  await c.settle();
+  assert.equal(c.pane.residentToken, TOKEN_ONE);
+  c.write(onlyTwo());
+  mainReads(c);
+  await c.settle();
+  assert.equal(c.pane.residentToken, null);
+});
+
+test('初めから定義ファイルが無い起動は、今までどおり調停して掃除する', async t => {
+  const c = connectedSidebar(t, []);
+  fs.rmSync(c.file);
+  c.context.startResidents();
+  await c.settle();
+  assert.equal(c.pane.residentToken, null);
 });

@@ -149,7 +149,7 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
     .map(marker => braceBlock(source, marker)).join('\n');
   context.setImmediate = setImmediate;
   context.notifyResidentDefinitionsChanged = () => {};
-  vm.runInNewContext('var residentDefinitionsUnreadable = false;\nvar residentReconcile = { revision: 0, cleanupPending: false };', context);
+  vm.runInNewContext('var residentReconcile = { revision: 0, cleanupPending: false };', context);
   vm.runInNewContext(wiring, context);
   return context;
 }
@@ -250,7 +250,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     const order = []; let closed = false;
     c.residentAgents = observedStore(c, () => state);
     c.releaseUnownedResidentPanes = () => order.push('release');
-    c.residentRuntime = withRuntime ? { reconcile: async () => { order.push('reconcile'); }, isClosed: () => closed, observeDefinitions() {} } : null;
+    c.residentRuntime = withRuntime ? { reconcile: async (value, { onAccept }) => { if (!value.error) onAccept(value.agents); order.push('reconcile'); }, isClosed: () => closed, observeDefinitions() {} } : null;
     const settle = () => new Promise(resolve => setImmediate(resolve));
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []); // 保存などの通常の調停では掃除しない
@@ -261,7 +261,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     order.length = 0;
     state = { agents: [], error: '' };
     c.reconcileResidents(); await settle(); await settle();
-    assert.deepEqual(order, withRuntime ? ['reconcile', 'reconcile', 'release'] : ['release']); // 読めるようになった（通常の調停のあとに、回復の調停が掃除する）
+    assert.deepEqual(order, withRuntime ? ['reconcile', 'release'] : ['release']); // 読めるようになった最初の調停が掃除まで行う（予約した回復の調停は何もしない）
     order.length = 0;
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []);
@@ -282,7 +282,8 @@ test('定義の無い常駐ペインを手放す処理を揃える: 「再読み
   const calls = [];
   Object.assign(c, { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {},
     residentTemplateApi: require('../utils/residentAgentTemplates'),
-    residentAgents: observedStore(c, () => { reads++; return state; }), reconcileResidents: options => calls.push(options), notifyResidentDefinitionsChanged() {} });
+    residentAgents: observedStore(c, () => { reads++; return state; }), reconcileResidents: options => { calls.push({ ...options, pending: c.residentReconcile.recoveryPending }); c.residentReconcile.recoveryPending = false; }, // 実物と同じく、受け付けたら回復待ちを解除する。
+    notifyResidentDefinitionsChanged() {} });
   const start = source.indexOf("ipcMain.handle('resident-agents:read'");
   vm.runInNewContext(source.slice(start, source.indexOf("ipcMain.handle('resident-agents:save'", start)), c);
   const read = handlers.get('resident-agents:read');
@@ -299,15 +300,16 @@ test('定義の無い常駐ペインを手放す処理を揃える: 「再読み
   assert.equal(reads, 5); // 画面への応答の4回と、回復の調停が読む1回
   assert.equal(calls.length, 1);
   assert.equal(calls[0].state, state);
-  assert.equal(calls[0].recovered, true);
+  assert.equal(calls[0].pending, true); // 回復待ちの間に呼ぶ
   read({}); await settle();
   assert.equal(calls.length, 1); // 回復は1回だけ
-  // 渡された state の回復は、定義を読み直さずに掃除まで行う。
+  // 回復待ちの調停は、渡された state を使い、定義を読み直さずに掃除まで行う。
   const ptys = new Map([['7', tokenPane()]]);
   const d = handOffWiring({ ptys, directory: protectionDirectory(t), definitions: [{ id: 'two' }] });
   let ownReads = 0;
   d.residentAgents.read = () => { ownReads++; return { agents: [{ id: 'two' }], error: '' }; };
-  d.reconcileResidents({ state: { agents: [{ id: 'two' }], error: '' }, recovered: true });
+  d.residentReconcile.recoveryPending = true;
+  d.reconcileResidents({ state: { agents: [{ id: 'two' }], error: '' } });
   assert.equal(ptys.get('7').residentToken, null);
   assert.equal(JSON.stringify(d.sent), JSON.stringify([['resident-agents:demoted', ['7']]]));
   assert.equal(ownReads, 0);

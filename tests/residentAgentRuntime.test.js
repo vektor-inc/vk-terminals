@@ -2526,7 +2526,7 @@ test('受け付けた定義の一覧は戻る前に渡し、読めない定義�
 // A21: 定義を読めなかったあとの一覧で抜けた常駐は、どの段階にあっても終了の指示を出さずに手放す。
 const unreadThenWithout = runtime => {
   runtime.observeDefinitions({ agents: [], error: '読めません' });
-  return runtime.reconcile({ agents: [], error: '' });
+  return runtime.reconcile({ agents: [], error: '' }, { recovered: true });
 };
 
 test('定義を読めなかったあとに抜けた常駐: 起動の途中なら、起動したペインを終了せず手放す', async () => {

@@ -68,8 +68,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   let closed = false;
   let closing = null;
   let validDefinitions = true;
-  // 定義を読めなかったあと、まだ一覧を受け付けていない。次に受け付ける一覧に無い常駐は、戻す途中で抜けただけかもしれないため、ペインを終了しない。
-  let definitionsWereUnreadable = false;
   let agents = [];
   function enqueue(operation) {
     const result = queue.then(operation);
@@ -1077,8 +1075,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // retryId: 保存した定義の ID（同じ内容での保存を含む）。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
   // onAccept: 定義を受け付けた時点（戻る前）で、その一覧を渡す。読めない定義・断る定義では呼ばない。
-  // removedId: アプリ内で削除した定義の ID。読めない状態のあとでも、そのペインは終了する。
-  function reconcile(state, { retryId, removedId, onAccept } = {}) {
+  // recovered: 定義を読めなかったあと、最初に受け付ける一覧（呼び出し元が持つ印）。この一覧に無い常駐は、戻す途中で抜けただけかもしれないため、ペインを終了せず手放す。
+  // removedId: アプリ内で削除した定義の ID。recovered でも、そのペインは終了する。
+  function reconcile(state, { retryId, removedId, recovered = false, onAccept } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
     if (!validDefinitions) { observeDefinitions(state); return enqueue(() => {}); }
@@ -1089,8 +1088,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     agents = normalized;
     onAccept?.(agents);
-    const afterUnreadable = definitionsWereUnreadable;
-    definitionsWereUnreadable = false;
     const desired = new Map(agents.map(agent => [agent.id, agent]));
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;
@@ -1106,7 +1103,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         retry(entry, { keepStopFailure: true, next });
       }
       // 利用者が停止を求めた常駐は、停止を進める。
-      if (!next && entry.desired) entry.keepRunning = afterUnreadable && !entry.record.stopped;
+      if (!next && entry.desired) entry.keepRunning = recovered && !entry.record.stopped;
       if (entry.record.id === removedId) entry.keepRunning = false;
       // 定義の保存の印。停止を待つ間の保存を、停止の失敗の側で見分ける（同じ内容での保存は、改訂番号が進まないことがある）。
       if (next && (entry.record.id === retryId || JSON.stringify(next) !== JSON.stringify(entry.desired))) entry.saveCount = (entry.saveCount || 0) + 1;
@@ -1206,7 +1203,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 定義を読んだ結果を受け取る（保存先のどの入口の読み取りでも同じ）。読み取りの失敗は全常駐の番号を進める。
   // 読めたときは、常駐ごとに前回観測した定義と比べ、内容が変わった・一覧から消えた常駐だけ進める（初めての観測は比べない）。
   function observeDefinitions(state) {
-    if (state.error) { definitionsWereUnreadable = true; for (const entry of entries.values()) entry.accessEpoch += 1; return; }
+    if (state.error) { for (const entry of entries.values()) entry.accessEpoch += 1; return; }
     for (const entry of entries.values()) {
       const agent = state.agents.find(item => item.id === entry.record.id);
       const observed = agent ? definitionHash(agent) : null;

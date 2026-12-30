@@ -209,7 +209,7 @@ function createBrowserTab(id, host) {
           loadHelp(event.url).catch(() => {});
           return;
         }
-        if (!navigationReady) {
+        if (!navigationReady || host.pendingPageLoad()) {
           event.preventDefault();
           navigate(event.url, true);
           return;
@@ -373,7 +373,9 @@ function createBrowserTab(id, host) {
     initializeNavigation();
     const load = beginLoad(url, fromPage, requestId, { syntheticHelpBack });
     const contents = view.webContents;
-    navigationReady.then(async () => {
+    const pendingPageLoad = host.pendingPageLoad();
+    const ready = pendingPageLoad ? Promise.all([navigationReady, pendingPageLoad]) : navigationReady;
+    ready.then(async () => {
       if (activeLoad !== load || load.done) return;
       if (!debuggerAvailable) throw new Error('Navigation debugger unavailable');
       load.started = true;
@@ -800,17 +802,32 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine, holdRequests = null } = electron) {
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine, requestGuard = null } = electron) {
   const browserSession = session.fromPartition(PARTITION);
   browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
   browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
   browserSession.webRequest.onBeforeRequest((details, callback) => {
-    const decide = () => callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
-    // Cookie の保存し直し（issue #847）の間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
-    const pending = holdRequests?.();
+    const decide = () => {
+      // ログイン情報を消している間（issue #847）は、新しい通信を止める。
+      if (requestGuard?.blocked()) return callback({ cancel: true });
+      requestGuard?.sent(details.id);
+      return callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
+    };
+    // Cookie の保存し直しの間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
+    const pending = requestGuard?.pending();
     if (pending) pending.then(decide);
     else decide();
   });
+  if (requestGuard) {
+    // 消す前に送った通信の応答からは、Set-Cookie を取り除く。
+    browserSession.webRequest.onHeadersReceived((details, callback) => {
+      if (!requestGuard.stripsCookies(details.id)) return callback({});
+      return callback({ responseHeaders: Object.fromEntries(Object.entries(details.responseHeaders || {})
+        .filter(([name]) => name.toLowerCase() !== 'set-cookie')) });
+    });
+    browserSession.webRequest.onCompleted(details => requestGuard.finished(details.id));
+    browserSession.webRequest.onErrorOccurred(details => requestGuard.finished(details.id));
+  }
   const tabs = new Map();
   // 画面のタブの行と同じ並び（左から）。
   const tabOrder = [];
@@ -835,6 +852,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const host = {
     win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
+    // Cookie の保存し直しが終わるまで、ページの読み込みも始めない。
+    pendingPageLoad: () => requestGuard?.pending() || null,
     sendFind(tab, payload) {
       if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
     },

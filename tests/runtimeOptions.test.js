@@ -98,7 +98,7 @@ test('normalizeEmbeddedOptions: 型違い・相対パスは例外にする', () 
   assert.throws(() => normalizeEmbeddedOptions({ settingsDescriptorPath: 'a.json' }), TypeError);
   assert.throws(() => normalizeEmbeddedOptions({ selfUpdate: 'no' }), TypeError);
   assert.throws(() => normalizeEmbeddedOptions({ singleInstance: 1 }), TypeError);
-  for (const value of ['true', 1, {}]) {
+  for (const value of ['true', 1, {}, null]) {
     assert.throws(() => normalizeEmbeddedOptions({ internalBrowserCookieEncryption: value }), TypeError);
   }
   assert.equal(normalizeEmbeddedOptions({ internalBrowserCookieEncryption: true }).internalBrowserCookieEncryption, true);

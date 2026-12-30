@@ -4441,10 +4441,12 @@ body.pane-dragging * {
   color: #fff;
   font-weight: 600;
 }
-.confirm-clear-data:hover { background: #f85149; }
+/* 白文字の読みやすさを保つため、ホバーは背景を変えず枠で示す。 */
+.confirm-clear-data:hover { background: #da3633; border-color: #fff; }
 .clear-data-modal { padding: 20px 24px 24px; line-break: strict; word-break: auto-phrase; }
 .clear-data-modal .confirm-actions { flex-wrap: wrap; }
 .clear-data-modal .confirm-actions button:disabled { opacity: 0.6; cursor: default; }
+.clear-data-modal .confirm-start-task:hover { background: #238636; border-color: #fff; }
 /* 内側の余白は、本文とボタンの間以上にする（本文の margin を広げるときは合わせて見直す）。 */
 .confirm-start-task-modal {
   padding: 20px 24px 24px;

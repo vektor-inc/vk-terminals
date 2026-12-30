@@ -34,6 +34,14 @@ const VIEWS = {
     cancel: '閉じる',
     action: ['clear', 'confirm-clear-data', 'すべて消す'],
   },
+  pending: {
+    message: [
+      '消去がまだ終わっていません。',
+      'しばらく待ってから、もう一度「すべて消す」を押してください。この表示が続く場合は、アプリを再起動してから消してください。',
+    ],
+    cancel: '閉じる',
+    action: ['clear', 'confirm-clear-data', 'すべて消す'],
+  },
 };
 
 /**
@@ -119,7 +127,8 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       try { result = await invoke('internal-browser:clear-data'); }
       catch (_) { result = null; }
       setRunning(false);
-      show(result?.ok === true ? 'done' : 'failed');
+      if (result?.ok === true) show('done');
+      else show(result?.pending === true ? 'pending' : 'failed');
       // 再読み込みは入力中の内容を失うため、既定は閉じる側にする。
       cancelButton.focus();
     };

@@ -65,10 +65,14 @@ function normalizeEmbeddedOptions(raw) {
       throw new TypeError('embedded options: settingsDescriptorPath must be an absolute path');
     }
   }
-  for (const key of ['selfUpdate', 'singleInstance', 'internalBrowserCookieEncryption']) {
+  for (const key of ['selfUpdate', 'singleInstance']) {
     if (options[key] != null && typeof options[key] !== 'boolean') {
       throw new TypeError(`embedded options: ${key} must be a boolean`);
     }
+  }
+  // null も型違いとして扱う（指定の誤りで、保存し直しが実行されないまま起動しないように）。
+  if (options.internalBrowserCookieEncryption !== undefined && typeof options.internalBrowserCookieEncryption !== 'boolean') {
+    throw new TypeError('embedded options: internalBrowserCookieEncryption must be a boolean');
   }
   if (options.paneHolder != null && options.paneHolder !== 'tmux') {
     throw new TypeError('embedded options: paneHolder must be tmux');

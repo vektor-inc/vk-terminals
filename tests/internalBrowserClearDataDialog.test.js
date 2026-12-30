@@ -62,6 +62,16 @@ test('「すべて消す」は 2 回目の確認なしで消し、消してい�
   assert.equal(document.querySelector('.confirm-overlay'), null);
 });
 
+test('消去がまだ終わっていないときは、そのことと次の行動を出す', async () => {
+  const { document, open, opener, buttons, texts } = setup([{ ok: false, pending: true }]);
+  open(opener);
+  buttons()[1].click();
+  await settle();
+  assert.match(document.querySelector('.confirm-message').textContent, /消去がまだ終わっていません/);
+  assert.match(document.querySelector('.confirm-message').textContent, /アプリを再起動してから消してください/);
+  assert.deepEqual(texts(), ['閉じる', 'すべて消す']);
+});
+
 test('失敗したら消えていない可能性と次の行動を出し、もう一度消せる', async () => {
   for (const failure of [{ ok: false }, new Error('ipc')]) {
     const { document, calls, open, opener, buttons, texts } = setup([failure, { ok: true }]);

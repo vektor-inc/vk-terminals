@@ -7,7 +7,7 @@ const { publicPaneStates } = require('./renderer/statusState');
 const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
-const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
+const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification, safeStorage } = require('electron');
 const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
@@ -27,6 +27,7 @@ const isInternalBrowserSender = event => isAllowedBrowserSender(event, win);
 // アプリ内ブラウザの保存データ（issue #847）。ログイン情報を扱うため、HTTP API からは呼べないようにする。
 const internalBrowserData = createInternalBrowserData({
   getSession: () => session.fromPartition(PARTITION), WebContentsView, partition: PARTITION,
+  isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
 });
 
 // 末尾の tabId は省略可能で、省略時は選んでいるタブが対象になる（番号の検証は internalBrowser 側で行う）。
@@ -2343,7 +2344,7 @@ function createWindow() {
   });
   internalBrowser = createInternalBrowser(win, {
     WebContentsView, session, dialog, helpDocumentPath: HELP_FEATURE?.documentPath,
-    holdRequests: internalBrowserData.pendingCookieResave,
+    requestGuard: internalBrowserData.requestGuard,
   });
   // 閉じたウィンドウの通知が作り直した後に届いても、新しいウィンドウを外さないよう、このウィンドウの分だけを片付ける。
   const createdWindow = win;
@@ -2453,7 +2454,7 @@ app.whenReady().then(async () => {
   initialWindowCreated = true;
   createWindow();
   startWidgetWatcher();
-  // 保存済み Cookie の保存し直しは画面の表示を待たせず進め、終わるまでアプリ内ブラウザの通信だけを止める。
+  // 保存済み Cookie の保存し直しは画面の表示を待たせず進め、終わるまでアプリ内ブラウザのページの読み込みと通信だけを止める。
   if (EMBEDDED_OPTIONS?.internalBrowserCookieEncryption) internalBrowserData.startCookieResave();
   // issue #546: 更新確認の通信中も起動直後から HTTP API を受け付ける。
   startHttpApi();

@@ -1,12 +1,14 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { test, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
+const { createCookieEncryptionElectron } = require('./helpers/cookie-encryption-electron');
 const { PARTITION } = require('../../utils/internalBrowserPolicy');
-const { RESAVE_MARKER_FILE } = require('../../utils/internalBrowserData');
+const { RESAVE_MARKER_FILE, inspectCookieStore } = require('../../utils/internalBrowserData');
 
 // アプリ内ブラウザのログイン情報を消す機能と、保存済み Cookie の保存し直し（issue #847）。
 // Cookie は合成した値だけを使い、保存領域は一時フォルダに作る（利用者の保存領域は消さない・読まない）。
@@ -132,49 +134,149 @@ const readCookies = app => app.evaluate(async ({ WebContentsView }, partition) =
   return cookies.map(cookie => JSON.stringify(cookie)).sort();
 }, PARTITION);
 
-// @title 暗号化を有効にした起動で、保存済みの Cookie が属性を変えずに保存し直される
-test('暗号化を有効にした起動で、保存済みの Cookie が属性を変えずに保存し直される', async () => {
+// 保存し直しの検証で使う、一時フォルダの保存領域と起動。
+function resaveProfile() {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-resave-profile-'));
-  const marker = path.join(userData, 'Partitions', PARTITION.replace('persist:', ''), RESAVE_MARKER_FILE);
-  const launch = async resave => launchAppAndWait({
-    port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher,
-    config: { confirmClose: 'never', openInitialPane: false },
-    env: { VK_TEST_USER_DATA: userData, VK_TEST_RESAVE: resave ? '1' : '' },
-  });
+  const storagePath = path.join(userData, 'Partitions', PARTITION.replace('persist:', ''));
+  return {
+    userData,
+    storagePath,
+    marker: path.join(storagePath, RESAVE_MARKER_FILE),
+    warnings: () => {
+      try { return fs.readFileSync(path.join(userData, 'warnings.log'), 'utf8'); }
+      catch (_) { return ''; }
+    },
+    launch: async (resave, executablePath) => launchAppAndWait({
+      port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher, executablePath,
+      config: { confirmClose: 'never', openInitialPane: false },
+      env: { VK_TEST_USER_DATA: userData, VK_TEST_RESAVE: resave ? '1' : '' },
+    }),
+  };
+}
+
+// 属性の異なる合成 Cookie を保存して、読み戻した内容を返す。
+async function writeCookies(app) {
+  await app.evaluate(async ({ session, WebContentsView }, partition) => {
+    const view = new WebContentsView({ webPreferences: { partition } });
+    await view.webContents.loadURL('about:blank');
+    view.webContents.debugger.attach('1.3');
+    const base = { value: 'synthetic', path: '/', expires: Math.floor(Date.now() / 1000) + 86400 };
+    for (const cookie of [
+      { name: 'host', url: 'https://a.example/', secure: true, httpOnly: true, sameSite: 'Lax' },
+      { name: 'domain', url: 'https://a.example/', domain: '.a.example', secure: true, sameSite: 'None' },
+      { name: '__Host-id', url: 'https://a.example/', secure: true, sameSite: 'Strict' },
+      { name: 'plain', url: 'http://b.example/', secure: false },
+      { name: 'chip', url: 'https://c.example/', secure: true, sameSite: 'None', partitionKey: { topLevelSite: 'https://a.example', hasCrossSiteAncestor: true } },
+    ]) await view.webContents.debugger.sendCommand('Network.setCookie', { ...base, ...cookie });
+    view.webContents.close();
+    await session.fromPartition(partition).cookies.flushStore();
+  }, PARTITION);
+  return readCookies(app);
+}
+
+// @title 暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない
+test('暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない', async () => {
+  const profile = resaveProfile();
   try {
     // @step 保存し直しを有効にせず起動し、属性の異なる Cookie を保存して終了する
-    let launched = await launch(false);
+    let launched = await profile.launch(false);
     let before;
-    try {
-      await launched.app.evaluate(async ({ session, WebContentsView }, partition) => {
-        const view = new WebContentsView({ webPreferences: { partition } });
-        await view.webContents.loadURL('about:blank');
-        view.webContents.debugger.attach('1.3');
-        const base = { value: 'synthetic', path: '/', expires: Math.floor(Date.now() / 1000) + 86400 };
-        for (const cookie of [
-          { name: 'host', url: 'https://a.example/', secure: true, httpOnly: true, sameSite: 'Lax' },
-          { name: 'domain', url: 'https://a.example/', domain: '.a.example', secure: true, sameSite: 'None' },
-          { name: '__Host-id', url: 'https://a.example/', secure: true, sameSite: 'Strict' },
-          { name: 'plain', url: 'http://b.example/', secure: false },
-          { name: 'chip', url: 'https://c.example/', secure: true, sameSite: 'None', partitionKey: { topLevelSite: 'https://a.example', hasCrossSiteAncestor: true } },
-        ]) await view.webContents.debugger.sendCommand('Network.setCookie', { ...base, ...cookie });
-        view.webContents.close();
-        await session.fromPartition(partition).cookies.flushStore();
-      }, PARTITION);
-      before = await readCookies(launched.app);
-      // @check 有効にしていない起動では、完了の記録を作らない
-      expect(fs.existsSync(marker)).toBe(false);
-    } finally { await closeApp(launched); }
+    try { before = await writeCookies(launched.app); }
+    finally { await closeApp(launched); }
     expect(before).toHaveLength(5);
 
-    // @step internalBrowserCookieEncryption: true で起動し直す
-    launched = await launch(true);
+    // @step 同じ Electron で internalBrowserCookieEncryption: true を指定して起動し直す
+    launched = await profile.launch(true);
     try {
-      // @check 完了の記録ができ、Cookie の数と属性が起動前と同じ
-      await expect.poll(() => fs.existsSync(marker)).toBe(true);
+      // @check 未完了の警告が出て完了の記録は作られず、Cookie の数と属性が起動前と同じ
+      await expect.poll(profile.warnings).toContain('cookie re-save incomplete');
+      expect(fs.existsSync(profile.marker)).toBe(false);
       expect(await readCookies(launched.app)).toEqual(before);
     } finally { await closeApp(launched); }
   } finally {
-    fs.rmSync(userData, { recursive: true, force: true });
+    fs.rmSync(profile.userData, { recursive: true, force: true });
+  }
+});
+
+// @title 暗号化を有効にした Electron で、保存済みの Cookie が暗号化され、再起動後も属性が変わらない
+test('暗号化を有効にした Electron で、保存済みの Cookie が暗号化され、再起動後も属性が変わらない', async () => {
+  test.skip(process.platform !== 'darwin', '暗号化を有効にした Electron の複製は、macOS の署名の手順で作る');
+  test.setTimeout(5 * 60_000);
+  const profile = resaveProfile();
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-fused-electron-'));
+  try {
+    const encrypting = createCookieEncryptionElectron(copy);
+    // @step 暗号化が無効な Electron で、属性の異なる Cookie を保存して終了する
+    let launched = await profile.launch(false);
+    let before;
+    try { before = await writeCookies(launched.app); }
+    finally { await closeApp(launched); }
+    expect(inspectCookieStore(profile.storagePath)).toEqual({ kept: 5, plain: 5 });
+
+    // @step 暗号化を有効にした Electron で、同じ保存領域を internalBrowserCookieEncryption: true で起動する
+    launched = await profile.launch(true, encrypting);
+    try {
+      // @check 完了の記録ができる
+      await expect.poll(() => fs.existsSync(profile.marker)).toBe(true);
+    } finally { await closeApp(launched); }
+    // @check 保存ファイルの行は減らず、暗号化されていない行が無い
+    expect(inspectCookieStore(profile.storagePath)).toEqual({ kept: 5, plain: 0 });
+
+    // @step もう一度起動する
+    launched = await profile.launch(true, encrypting);
+    try {
+      // @check Cookie の値と属性が、移行前と同じ
+      expect(await readCookies(launched.app)).toEqual(before);
+    } finally { await closeApp(launched); }
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.rmSync(profile.userData, { recursive: true, force: true });
+  }
+});
+
+// @title 消す前に送った通信の応答が後から届いても、Cookie は残らない
+test('消す前に送った通信の応答が後から届いても、Cookie は残らない', async () => {
+  let respond;
+  const server = http.createServer((request, response) => {
+    if (request.url !== '/slow') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.end('<!doctype html><title>応答が遅いページ</title>');
+      return;
+    }
+    respond = () => {
+      response.setHeader('Set-Cookie', 'late=synthetic; Max-Age=3600');
+      response.end('ok');
+    };
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}/`;
+  const launched = await start('vk-terminals-e2e-clear-data-late-');
+  const { app, win } = launched;
+  const run = code => app.evaluate(({ webContents }, [url, script]) => webContents.getAllWebContents()
+    .find(contents => contents.getURL() === url).executeJavaScript(script), [origin, code]);
+  try {
+    // @step ページを開き、応答を返さないままの通信を始める
+    await win.locator('#internal-browser-toggle').click();
+    const address = win.locator('.internal-browser-toolbar').getByRole('textbox', { name: 'URL または検索語を入力' });
+    await address.fill(origin);
+    await address.press('Enter');
+    await expect.poll(() => app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+      .some(contents => contents.getURL() === url && !contents.isLoading()), origin)).toBe(true);
+    await run('window.slow = fetch("/slow").then(response => response.text()); true');
+    await expect.poll(() => typeof respond).toBe('function');
+
+    // @step ログイン情報を消してから、Cookie を付けた応答を返す
+    await win.getByRole('button', { name: MENU_NAME }).click();
+    const dialog = win.getByRole('alertdialog');
+    await dialog.getByRole('button', { name: 'すべて消す' }).click();
+    await expect(dialog).toContainText('ログイン情報を消しました。');
+    respond();
+    // @check 応答は届き、Cookie は保存されない
+    expect(await run('window.slow')).toBe('ok');
+    expect(await cookieNames(app)).toEqual([]);
+  } finally {
+    await closeApp(launched);
+    server.closeAllConnections();
+    server.close();
   }
 });

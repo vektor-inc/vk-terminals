@@ -15,7 +15,12 @@ function setup({ fetchFavicon, ...deps } = {}) {
   const session = new EventEmitter();
   session.setPermissionRequestHandler = () => {};
   session.setPermissionCheckHandler = () => {};
-  session.webRequest = { onBeforeRequest(listener) { session.beforeRequest = listener; }, onCompleted() {} };
+  session.webRequest = {
+    onBeforeRequest(listener) { session.beforeRequest = listener; },
+    onHeadersReceived(listener) { session.headersReceived = listener; },
+    onCompleted(listener) { session.completed = listener; },
+    onErrorOccurred(listener) { session.errorOccurred = listener; },
+  };
   class View {
     constructor() {
       const contents = new EventEmitter();
@@ -486,11 +491,14 @@ test('同一文書の URL 更新と読み込み停止は再検索せず、文書
 });
 
 // ─── ログイン情報と Cookie の保存し直し（issue #847）───────────────────────
+const guard = (overrides = {}) => ({
+  pending: () => null, blocked: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
+});
 
 test('Cookie の保存し直しの間は通信の判定を待たせ、終わったら通常どおり判定する', async () => {
   let release;
   let pending = new Promise(resolve => { release = resolve; });
-  const { session } = setup({ holdRequests: () => pending });
+  const { session } = setup({ requestGuard: guard({ pending: () => pending }) });
   const answers = [];
   session.beforeRequest({ resourceType: 'mainFrame', url: 'https://example.com/' }, answer => answers.push(answer));
   session.beforeRequest({ resourceType: 'mainFrame', url: 'file:///etc/hosts' }, answer => answers.push(answer));
@@ -504,6 +512,43 @@ test('Cookie の保存し直しの間は通信の判定を待たせ、終わっ�
   pending = null;
   session.beforeRequest({ resourceType: 'xhr', url: 'https://example.com/api' }, answer => answers.push(answer));
   assert.equal(answers.length, 3);
+});
+
+test('消している間は新しい通信を止め、消す前の通信の応答からは Set-Cookie を取り除く', () => {
+  let blocked = true;
+  const sent = [];
+  const finished = [];
+  const { session } = setup({ requestGuard: guard({
+    blocked: () => blocked, sent: id => sent.push(id), finished: id => finished.push(id), stripsCookies: id => id === 1,
+  }) });
+  const answers = [];
+  const answer = value => answers.push(value);
+  session.beforeRequest({ id: 1, resourceType: 'xhr', url: 'https://example.com/api' }, answer);
+  blocked = false;
+  session.beforeRequest({ id: 2, resourceType: 'xhr', url: 'https://example.com/api' }, answer);
+  assert.deepEqual(answers, [{ cancel: true }, { cancel: false }]);
+  assert.deepEqual(sent, [2]);
+  const responseHeaders = { 'Set-Cookie': ['id=synthetic'], 'content-type': ['text/html'] };
+  answers.length = 0;
+  session.headersReceived({ id: 1, responseHeaders }, answer);
+  session.headersReceived({ id: 2, responseHeaders }, answer);
+  assert.deepEqual(answers, [{ responseHeaders: { 'content-type': ['text/html'] } }, {}]);
+  session.completed({ id: 1 });
+  session.errorOccurred({ id: 2 });
+  assert.deepEqual(finished, [1, 2]);
+});
+
+test('Cookie の保存し直しが終わるまで、ページの読み込みを始めない', async () => {
+  let release;
+  let pending = new Promise(resolve => { release = resolve; });
+  const { browser, views } = setup({ requestGuard: guard({ pending: () => pending }) });
+  browser.navigate('https://example.com/a', false, 1);
+  await flushBrowserLoads();
+  assert.equal(views[0].webContents.loads.length, 0);
+  release();
+  pending = null;
+  await flushBrowserLoads();
+  assert.equal(views[0].webContents.loads.length, 1);
 });
 
 test('「開いているタブを再読み込み」は、ページのある全タブを読み込み直す', async () => {

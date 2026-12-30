@@ -4,7 +4,9 @@
 // 環境変数:
 //   VK_TEST_USER_DATA  保存領域にする一時フォルダ（絶対パス）。利用者の保存領域に触れないよう、無ければ起動しない。
 //   VK_TEST_RESAVE     '1' なら internalBrowserCookieEncryption: true を渡す。
+// 保存し直しの終了を spec が待てるように、警告は保存領域の warnings.log にも書く。
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { app } = require('electron');
 
@@ -13,6 +15,11 @@ if (!userData || !path.isAbsolute(userData)) throw new Error('VK_TEST_USER_DATA 
 app.setPath('userData', userData);
 // 利用者のキーチェーンに触れない。
 app.commandLine.appendSwitch('use-mock-keychain');
+const warn = console.warn;
+console.warn = (...args) => {
+  fs.appendFileSync(path.join(userData, 'warnings.log'), `${args.join(' ')}\n`);
+  warn(...args);
+};
 
 const repoRoot = path.resolve(__dirname, '..', '..');
 require(path.join(repoRoot, 'embedded')).start({

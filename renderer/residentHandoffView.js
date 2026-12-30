@@ -338,7 +338,7 @@
       },
       // 本体が入力を預からなかった出来事の連番を取り込む（取り込み済みの連番）。最初に見た連番は基準にするだけ（画面の読み直しで、古い拒否を新しい拒否と取り違えない）。
       rejectionSeen: null,
-      // 作り直す前の帯でフォーカスを持っていた部品の番号（新しい帯が引き取る。無ければ null）。
+      // 作り直す前の帯と下の欄でフォーカスを持っていた部品（{ name, id?, start?, end? }。新しい帯が引き取る。無ければ null）。
       focusHandover: null,
       /** 本体の連番が増えていれば、新しい拒否として 1 回だけ知らせを出す（欄が拒否した入力と同じ tooLong・noticeSerial。表示と解除は acknowledgeInput と 2/2 から抜けたときだけ）。 */
       absorbRejections(seq) {
@@ -615,29 +615,39 @@
       syncBodyScroll(body, retryNote, model?.kind || null, note, previousBody, !bodyInitialized);
       bodyInitialized = true;
     }
-    // フォーカスを持てる帯の部品（作り直しの引き継ぎは、この並びの番号で行う）。
-    const bandParts = [body, retry, settings, definition, dismiss];
+    // フォーカスを持てる帯の部品と、下の欄の部品（送信待ちの「取り消す」は行ごとのため、id で見分ける）。
+    const bandParts = { body, retry, settings, definition, dismiss };
+    const dockParts = { textarea, send };
+    const partName = (parts, active) => Object.keys(parts).find(name => parts[name] === active);
     function render() {
-      const held = bandParts.find(part => part === document.activeElement);
+      const held = partName(bandParts, document.activeElement);
       renderContent();
       keepFocus(held);
     }
-    // フォーカスを持つ帯の部品が隠れる・作り直されると、打った文字がどこにも入らなくなる。下の欄か端末へ移す（別の場所のフォーカスは奪わない）。
+    // フォーカスを持つ帯の部品が隠れる・帯と下の欄が作り直されると、打った文字がどこにも入らなくなる。同じ部品へ戻すか、下の欄か端末へ移す（別の場所のフォーカスは奪わない）。
+    // 同じ帯のまま下の欄の部品が隠れるときは、trackCompose と syncQueue が移す。
     function keepFocus(held) {
       // 作り直した帯は、画面につながってから引き取る。
       const handover = band.isConnected !== false ? draft.focusHandover : null;
       if (handover !== null) draft.focusHandover = null;
-      const target = held || bandParts[handover];
-      if (!target) return;
+      const name = held || handover?.name;
+      if (!name) return;
+      const inBand = Object.hasOwn(bandParts, name);
+      const target = inBand ? bandParts[name] : name === 'remove' ? queueRows.find(row => row.id === handover.id)?.remove : dockParts[name];
       const active = document.activeElement;
-      if (active && active !== document.body && active !== held) return;
-      if (!band.hidden && !target.hidden) {
+      if (active && active !== document.body && active !== bandParts[held]) return;
+      const shown = inBand ? !band.hidden && !target.hidden : !!target && !dock.hidden && (name === 'remove' || !compose.hidden);
+      if (shown) {
         if (held) return;
         target.focus();
-        if (document.activeElement === target) return; // 本文はあふれていないとフォーカスできないため、戻せたかを確かめる。
+        // 本文はあふれていないとフォーカスできないため、戻せたかを確かめる。
+        if (document.activeElement === target) {
+          if (name === 'textarea') textarea.setSelectionRange?.(handover.start, handover.end);
+          return;
+        }
       }
       // 入力を固定していない間の引き継ぎは、端末への入力で取りやめる。やり直しを押したあとと段階 1/2 は、下の欄が出ていても端末へ移す。
-      const cancelByTerminal = !restarting && phase !== 'switching' && (target === retry || phase === 'summarizing');
+      const cancelByTerminal = inBand && !restarting && phase !== 'switching' && (name === 'retry' || phase === 'summarizing');
       if (!cancelByTerminal && !dock.hidden && !compose.hidden) textarea.focus();
       else if (handlers.onReturnFocus) handlers.onReturnFocus();
     }
@@ -868,13 +878,22 @@
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
     function appendInput(data) { draft.holdInput(data); }
     draft.subscribe(sync);
+    /** 帯と下の欄のうち、フォーカスを持っている部品の控え。無ければ null。 */
+    function focusedPart() {
+      const active = document.activeElement;
+      if (!active) return null;
+      const name = partName(bandParts, active) || partName(dockParts, active);
+      if (name === 'textarea') return { name, start: textarea.selectionStart, end: textarea.selectionEnd };
+      if (name) return { name };
+      const row = queueRows.find(item => item.remove === active);
+      return row ? { name: 'remove', id: row.id } : null;
+    }
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
     let destroyed = false;
     function destroy() {
       if (bodyInitialized && !band.hidden && band.parentElement?.clientHeight) previousBody.scrollTop = body.scrollTop;
       destroyed = true;
-      const focused = bandParts.indexOf(document.activeElement);
-      draft.focusHandover = focused < 0 ? null : focused;
+      draft.focusHandover = focusedPart();
       resizeObserver?.disconnect();
       draft.unsubscribe(sync);
       finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。

@@ -902,7 +902,14 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
       // フォーカス: 期待する移動先を表で与える。書く欄が閉じて 2/2 でないときだけ表のとおり、預け入れの応答のとき（送信ボタンにいたままなら）だけ欄へ。ほかは動かさない。
       const closes = before.visible && !afterVisible && ctx.phase !== 'switching';
       let expected = labelBefore;
-      if (name === 'blur' || name === 'rebuild') expected = 'elsewhere';
+      if (name === 'blur') expected = 'elsewhere';
+      else if (name === 'rebuild') {
+        // A19: 下の欄にいたときは、作り直した欄の同じ部品へ戻す。消えていれば、出ている入力欄 → 端末。欄の外にいたときは戻さない。
+        const fallback = composeVisible() ? 'textarea' : 'terminal';
+        if (labelBefore === 'textarea' || labelBefore === 'send') expected = composeVisible() ? labelBefore : 'terminal';
+        else if (labelBefore.startsWith('row:')) expected = ctx.queue.some(item => item.id === labelBefore.slice(4)) ? labelBefore : fallback;
+        else expected = 'elsewhere';
+      }
       else if (labelBefore.startsWith('row:')) {
         // 一覧の行のボタンにいるとき: 行が残っていれば動かさない。行が消えたときは、同じ一覧の次の行 → 前の行 → 書く欄（出ていれば）→ 端末の順（本体の一覧の更新の前の並びで決める）。
         const id = labelBefore.slice(4);
@@ -1718,4 +1725,69 @@ test('A18: 作り直し前だけ本文があふれていたら、新しい本文
     second.update(restartFailedState);
     assert.equal(doc.activeElement, draft ? second.textarea : terminal, `欄${draft ? 'あり' : 'なし'}`);
   }
+});
+
+test('A19: 帯を作り直すとき、下の欄の同じ部品へ戻し、消えていれば入力欄、端末の順に移す', () => {
+  const two = [{ id: 'a', text: '一つ目', state: 'queued' }, { id: 'b', text: '二つ目', state: 'queued' }];
+  const removeOf = index => band => band.queue.children[index].children[2];
+  const textareaOf = band => band.textarea;
+  const sendOf = band => band.send;
+  const terminalOf = (_, terminal) => terminal;
+  // [場面, 欄の書きかけ, 作り直し前の状態, 作り直し後の状態, フォーカスの位置, 期待する移し先]
+  const cases = [
+    ['入力欄が残る', '書きかけ', restartingState, restartingState, textareaOf, textareaOf],
+    ['送るが残る', '書きかけ', restartingState, restartingState, sendOf, sendOf],
+    ['取り消すの行が残る', '', switching({ pendingTexts: two }), switching({ pendingTexts: two }), removeOf(1), removeOf(1)],
+    ['行の並びが変わる', '', switching({ pendingTexts: two }), switching({ pendingTexts: [two[1]] }), removeOf(1), removeOf(0)],
+    ['行が消え、欄がある', '', switching({ pendingTexts: two }), switching({ pendingTexts: [two[0]] }), removeOf(1), textareaOf],
+    ['行が消え、欄がある（段階 1/2）', '書きかけ', running({ pendingTexts: two }), running({ handoff: { phase: 'summarizing' } }), removeOf(0), textareaOf],
+    ['行が消え、欄が無い', '', running({ pendingTexts: two }), running(), removeOf(0), terminalOf],
+    ['入力欄が消える', '', switching(), running(), textareaOf, terminalOf],
+    ['送るが消える', '', switching(), running(), sendOf, terminalOf],
+  ];
+  for (const [label, text, before, after, from, to] of cases) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(before);
+    if (text) first.textarea.input(text);
+    doc.activeElement = from(first);
+    first.destroy();
+    const second = make();
+    second.element.isConnected = false;
+    second.update(after);
+    doc.activeElement = null; // 古いペインを画面から外すと、フォーカスは失われる。
+    second.element.isConnected = true;
+    second.sync();
+    assert.equal(doc.activeElement, to(second, terminal), label);
+  }
+});
+
+test('A19: 作り直した入力欄は、カーソル位置と変換中の文を保つ', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('あいうえお');
+  first.textarea.setSelectionRange(1, 3);
+  first.textarea.fire('compositionstart');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  doc.activeElement = null;
+  const second = make();
+  second.update(restartingState);
+  assert.equal(doc.activeElement, second.textarea);
+  assert.equal(second.textarea.value, 'あいうえお');
+  assert.deepEqual([second.textarea.selectionStart, second.textarea.selectionEnd], [1, 3]);
+});
+
+test('A19: 作り直しの間にフォーカスが別の場所へ移っていれば、下の欄へ戻さない', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('書きかけ');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  const elsewhere = { name: 'elsewhere' };
+  doc.activeElement = elsewhere;
+  make().update(restartingState);
+  assert.equal(doc.activeElement, elsewhere);
 });

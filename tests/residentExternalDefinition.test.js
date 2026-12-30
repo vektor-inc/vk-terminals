@@ -2487,3 +2487,199 @@ for (const atStart of [false, true]) for (const read of [false, true]) for (cons
     });
   }
 }
+
+// A32: アプリ内の削除の意思は、削除を受け付けた時点の状態と、そのあとの出来事によらず途切れない。
+async function intentWorld(t) {
+  const c = connectedSidebar(t, listed());
+  const directory = path.dirname(c.file);
+  const pendingStore = pendingFiles(c);
+  const files = require('../utils/residentAgentFiles').createResidentFiles(directory);
+  const gates = { launch: null, stop: null };
+  const failing = { stop: false };
+  const launches = [];
+  const stops = [];
+  const create = () => require('../utils/residentAgentRuntime').createResidentRuntime({
+    files,
+    launch: async request => {
+      if (request.agent.id === 'one') await gates.launch?.promise;
+      launches.push(request.agent.id);
+      const termId = request.agent.id === 'one' ? '7' : '8';
+      request.onPane?.(termId);
+      return { termId, conversationId: request.conversationId || CONVERSATION };
+    },
+    stop: async request => {
+      stops.push(request.termId);
+      await gates.stop?.promise;
+      if (failing.stop) throw new Error('stop failed');
+    },
+    restore: async () => null, screen: async () => null, alive: async () => true,
+    handoff: handoffStub(pendingStore), handOffConfirmed: confirmedByMain(c),
+  });
+  const w = { c, files, gates, failing, launches, stops, runtime: create() };
+  c.context.residentRuntime = w.runtime;
+  Object.assign(c.context, { process: { platform: 'darwin' } });
+  // 起動・終了を待たせている間は、順番待ちの処理を待たない。
+  w.pause = async () => { for (let i = 0; i < 20; i++) await tick(); };
+  w.settle = async () => { for (let i = 0; i < 4; i++) { await tick(); await w.runtime.tick(); } await c.sidebar.whenLoadsSettled(); };
+  w.boot = () => c.context.reconcileResidents({ cleanup: true, announce: true });
+  w.newRuntime = () => { w.runtime = create(); c.context.residentRuntime = w.runtime; };
+  w.ones = () => launches.filter(id => id === 'one').length;
+  w.boot();
+  await w.settle();
+  return w;
+}
+const ignore = promise => { promise.catch(() => {}); };
+// 常駐の印のあるペインが無いと保護の判定は定義を読まないため、サイドバーの読み取りも起こす。
+const readDefinitions = c => { mainReads(c); c.context.residentAgents.read(); };
+// 削除を受け付ける時点の状態。
+const AT_DELETE = {
+  動作中: async () => {},
+  停止中: async w => { await w.runtime.stop('one'); await w.settle(); },
+  停止の失敗中: async w => { w.failing.stop = true; await w.runtime.stop('one').catch(() => {}); await w.settle(); },
+  停止の途中: async w => { w.gates.stop = gateOf(); ignore(w.runtime.stop('one')); await w.pause(); },
+  起動の途中: async w => {
+    await w.runtime.stop('one'); await w.settle();
+    w.gates.launch = gateOf(); ignore(w.runtime.resume('one')); await w.pause();
+  },
+  引き継ぎの途中: async w => {
+    await w.runtime.close();
+    w.files.save({ ...w.files.read('one'), handoff: { phase: 'summarizing', requestId: OWNER, previousConversationId: CONVERSATION, startedAt: Date.now() } });
+    w.newRuntime(); w.boot(); await w.settle();
+  },
+  起動直後の未復元: async w => { await w.runtime.close(); w.newRuntime(); w.boot(); },
+};
+// 削除を受け付けたあと、終了を待つ間に起きること。
+const AFTER_DELETE = {
+  定義が壊れて直る: async w => { breakFile(w.c); await w.pause(); w.c.write(onlyTwo()); readDefinitions(w.c); },
+  壊れてファイルが無くなって戻る: async w => {
+    breakFile(w.c); await w.pause(); fs.rmSync(w.c.file); readDefinitions(w.c); await w.pause(); w.c.write(onlyTwo()); readDefinitions(w.c);
+  },
+  別の定義の保存: async w => { ignore(Promise.resolve(appOperations(w.c)('save', agent('two', '二番改')))); },
+  アプリの再起動: async w => { w.newRuntime(); w.boot(); },
+  壊れたまま再起動して直る: async w => {
+    breakFile(w.c); w.newRuntime(); w.boot(); await w.pause(); w.c.write(onlyTwo()); readDefinitions(w.c);
+  },
+};
+async function deletedInApp(t, atDelete, afterDelete, stopFails) {
+  const w = await intentWorld(t);
+  await AT_DELETE[atDelete](w);
+  w.gates.stop ||= gateOf();
+  await appOperations(w.c)('remove', 'one');
+  await w.pause();
+  await AFTER_DELETE[afterDelete](w);
+  await w.pause();
+  w.failing.stop = stopFails;
+  w.gates.stop.open();
+  w.gates.launch?.open();
+  await w.settle();
+  w.failing.stop = false;
+  await w.settle();
+  return w;
+}
+const intentNames = new Set();
+for (const atDelete of Object.keys(AT_DELETE)) {
+  for (const afterDelete of Object.keys(AFTER_DELETE)) {
+    for (const stopFails of [false, true]) {
+      const name = `削除時=${atDelete} その後=${afterDelete} 終了の失敗=${stopFails}`;
+      intentNames.add(name);
+      test(`アプリ内の削除の意思（${name}）: 外で戻しても読み取りだけでは起動せず、アプリ内の保存では起動する`, async t => {
+        const w = await deletedInApp(t, atDelete, afterDelete, stopFails);
+        const before = w.ones();
+        w.c.write(listed());
+        w.c.context.residentAgents.read();
+        await w.settle();
+        assert.equal(w.ones(), before, '読み取りだけでは起動しない');
+        assert.equal(w.runtime.states().find(item => item.id === 'one'), undefined);
+        assert.equal(w.runtime.isStopped('one'), false);
+        await appOperations(w.c)('save', agent('one', '一番'));
+        await w.settle();
+        assert.equal(w.ones(), before + 1, 'アプリ内の保存では起動する');
+        assert.equal(w.runtime.isStopped('one'), false);
+        assert.equal(w.files.read('one').removedInApp, undefined);
+      });
+    }
+  }
+}
+
+// 削除の印を捨てたあとは、停止の状態を今までどおり控える。
+for (const stopped of [false, true]) {
+  test(`片付けを待つ間にアプリ内で削除して保存し直し、外で抜けて片付けても、停止の状態を失わない（${stopped ? '停止済み' : '動作中'}）`, async t => {
+    const s = await cleanupWaiting(t, { registered: true, stopped });
+    await s.returnDefinition();
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    await appOperations(s.c)('save', agent('one', '一番'));
+    await s.settle();
+    assert.equal(s.files.read('one').removedInApp, undefined);
+    s.c.write(onlyTwo());
+    s.c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, cleanup: true });
+    await s.settle();
+    s.failing.on = false;
+    await s.settle();
+    await s.returnDefinition();
+    assert.equal(s.state()?.id, 'one');
+    assert.equal(s.runtime().isStopped('one'), stopped);
+  });
+}
+
+for (const [name, comeBack] of Object.entries({
+  アプリ内の保存: async w => { await appOperations(w.c)('save', agent('one', '一番')); },
+  外で足して調停: async w => {
+    w.c.write(listed());
+    w.c.context.reconcileResidents({ state: { agents: listed(), error: '' } });
+  },
+})) {
+  test(`AI の終了を待つ間に削除した定義が${name}で戻ったら、削除の印を捨て、そのあと抜けても停止の状態を控える`, async t => {
+    const w = await intentWorld(t);
+    w.gates.stop = gateOf();
+    await appOperations(w.c)('remove', 'one');
+    await w.pause();
+    assert.equal(w.files.read('one').removedInApp, true);
+    await comeBack(w);
+    await w.pause();
+    w.gates.stop.open();
+    await w.settle();
+    await w.runtime.stop('one');
+    await w.settle();
+    assert.equal(w.files.read('one').removedInApp, undefined);
+    breakFile(w.c);
+    await w.pause();
+    w.c.write(onlyTwo());
+    readDefinitions(w.c);
+    await w.settle();
+    w.c.write(listed());
+    w.c.context.residentAgents.read();
+    await w.settle();
+    assert.equal(w.runtime.states().find(item => item.id === 'one')?.stopped, true);
+  });
+}
+
+// 削除時=片付け中。出来事は上の総当たりと同じ。
+for (const [name, happen] of Object.entries({
+  定義が壊れて直る: async s => { breakFile(s.c); await s.settle(); s.c.write(onlyTwo()); readDefinitions(s.c); },
+  壊れてファイルが無くなって戻る: async s => {
+    breakFile(s.c); await s.settle(); fs.rmSync(s.c.file); readDefinitions(s.c); await s.settle(); s.c.write(onlyTwo()); readDefinitions(s.c);
+  },
+  別の定義の保存: async s => { await appOperations(s.c)('save', agent('two', '二番改')); },
+  アプリの再起動: async s => { await s.restart(); },
+  壊れたまま再起動して直る: async s => {
+    breakFile(s.c); await s.restart(); s.c.write(onlyTwo()); readDefinitions(s.c);
+  },
+})) {
+  for (const stopped of [false, true]) {
+    test(`アプリ内の削除の意思（削除時=片付け中 その後=${name} ${stopped ? '停止済み' : '動作中'}）: 外で戻しても読み取りだけでは起動せず、アプリ内の保存では起動する`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped });
+      await s.returnDefinition();
+      await appOperations(s.c)('remove', 'one');
+      await s.settle();
+      await happen(s);
+      await s.settle();
+      await assertNotReturned(s);
+      await appOperations(s.c)('save', agent('one', '一番'));
+      await s.settle();
+      assert.equal(s.state()?.id, 'one');
+      assert.equal(s.runtime().isStopped('one'), false);
+      assert.equal(s.files.read('one').removedInApp, undefined);
+    });
+  }
+}

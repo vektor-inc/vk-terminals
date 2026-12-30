@@ -2509,3 +2509,85 @@ test('停止を求めて確かめられていない間だけ、停止未確認�
   assert.equal(f.runtime.isStopUnconfirmed('one'), false);
   await f.runtime.close();
 });
+
+test('受け付けた定義の一覧は戻る前に渡し、読めない定義と断る定義では渡さない', async () => {
+  const f = fixture();
+  const accepted = [];
+  const onAccept = agents => accepted.push(agents.map(item => item.id));
+  const first = f.runtime.reconcile({ agents: [agent()], error: '' }, { onAccept });
+  assert.deepEqual(accepted, [['one']]);
+  await first;
+  await f.runtime.reconcile({ agents: [], error: '読めません' }, { onAccept });
+  await assert.rejects(f.runtime.reconcile({ agents: [agent(), agent()], error: '' }, { onAccept }), /invalid resident definitions/);
+  assert.equal(accepted.length, 1);
+  await f.runtime.close();
+});
+
+// A21: 定義を読めなかったあとの一覧で抜けた常駐は、どの段階にあっても終了の指示を出さずに手放す。
+const unreadThenWithout = runtime => {
+  runtime.observeDefinitions({ agents: [], error: '読めません' });
+  return runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+};
+
+test('定義を読めなかったあとに抜けた常駐: 起動の途中なら、起動したペインを終了せず手放す', async () => {
+  const gate = gateOf();
+  const forgotten = [];
+  const f = fixture({ forget: id => { forgotten.push(id); return ['1']; }, launch: async () => { await gate.promise; return { termId: '1', conversationId: UUID }; } });
+  const starting = f.runtime.reconcile({ agents: [agent()], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  const recovering = unreadThenWithout(f.runtime);
+  gate.open();
+  await Promise.all([starting, recovering]);
+  assert.equal(f.stops.length, 0);
+  assert.deepEqual(forgotten, ['one']);
+  assert.deepEqual(f.notifications.at(-1).demoted, ['1']);
+  assert.equal(f.runtime.states().length, 0);
+});
+
+test('定義を読めなかったあとに抜けた常駐: 復元した停止待ちの終了は、指示の直前に見送る', async () => {
+  const gate = gateOf();
+  const stops = [];
+  const token = '33333333-3333-4333-8333-333333333333';
+  const stored = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '1', ownerToken: token, conversationId: UUID, failures: 0, error: '', definitionHash: 'x' };
+  const f = fixture({
+    files: { read: () => ({ ...stored }), save() {}, remove() {} },
+    restore: async () => ({ termId: '1', token, stopPending: true }),
+    stop: async (request, { beforeSignal } = {}) => { await gate.promise; if (beforeSignal && beforeSignal() !== true) return 'deferred'; stops.push(request); },
+  });
+  const restoring = f.runtime.reconcile({ agents: [agent()], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  const recovering = unreadThenWithout(f.runtime);
+  gate.open();
+  await Promise.all([restoring, recovering]);
+  assert.equal(stops.length, 0);
+  assert.equal(f.runtime.states().length, 0);
+});
+
+test('定義を読めなかったあとに抜けた常駐: 復元待ちなら、復元も終了もせず手放す', async () => {
+  const gate = gateOf();
+  let restored = 0;
+  const f = fixture({ files: { read: () => null, save() {}, remove() {} }, restore: async () => { restored++; await gate.promise; return null; } });
+  const first = f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  const recovering = unreadThenWithout(f.runtime);
+  gate.open();
+  await Promise.all([first, recovering]);
+  assert.equal(restored, 1);
+  assert.equal(f.stops.length, 0);
+  assert.equal(f.runtime.states().length, 0);
+});
+
+test('定義を読めなかったあとに抜けた常駐: 利用者が停止を求めていたら、停止を進める', async () => {
+  const gate = gateOf();
+  let waiting = false;
+  const f = fixture({ alive: async () => { if (waiting) await gate.promise; return true; } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  waiting = true;
+  const busy = f.runtime.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  const stopping = f.runtime.stop('one');
+  const recovering = unreadThenWithout(f.runtime);
+  gate.open();
+  await Promise.all([busy, stopping, recovering]);
+  assert.equal(f.stops.length, 1);
+});

@@ -93,7 +93,7 @@ function registerTemplates({ ids, store, files, reconcile, notify }) {
         stopped: true, status: 'stopped', termId: null, conversationId: null, failures: 0,
         error: '', definitionHash: '' });
     } });
-    if (result.ok && result.added.length) { reconcile(); notify(); }
+    if (result.ok && result.added.length) { reconcile(result.agents); notify(); }
     if (!result.ok) return { ...result, error: result.error || '保存先の空き容量と書き込み権限を確認して、もう一度お試しください。' };
     return { ...result, skipped: selected.filter(t => !result.added.some(a => a.name === t.name)).map(t => t.name) };
   } catch { return { ok: false, error: '保存先を確認して、もう一度お試しください。' }; }

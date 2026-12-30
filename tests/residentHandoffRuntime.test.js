@@ -2280,3 +2280,72 @@ test('#839 A17: 引き継ぎの起動の準備でペインが消えても、起�
   await tick(f.runtime);
   assert.deepEqual([released, saved], [true, latest]);
 });
+
+test('A21: 定義を読めなかったあとに抜けた常駐は、引き継ぎの途中でも終了の指示を出さずに手放す（新しい会話の起動後・旧い会話の終了の前）', async () => {
+  const unreadThenWithout = runtime => {
+    runtime.observeDefinitions({ agents: [], error: '読めません' });
+    return runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+  };
+  const after = await switching({ overrides: { forget: () => ['1'] } });
+  const stops = after.calls.stops.length;
+  await unreadThenWithout(after.runtime);
+  await tick(after.runtime);
+  assert.equal(after.calls.stops.length, stops);
+  assert.equal(after.runtime.states().length, 0);
+  assert.equal(after.runtime.handoff.isHolding('1'), false);
+
+  const gate = deferred();
+  const before = await started({ overrides: { forget: () => ['1'] } });
+  before.state.beforeStopGate = gate.promise;
+  await tick(before.runtime);
+  before.state.summary = { ok: true, text: '要点' };
+  const switchingRun = before.runtime.tick();
+  await settleLoop();
+  const recovering = unreadThenWithout(before.runtime);
+  gate.release();
+  await Promise.all([switchingRun, recovering]);
+  await tick(before.runtime);
+  assert.equal(before.calls.stops.length, 0);
+  assert.equal(before.calls.launches.length, 1);
+  assert.equal(before.runtime.states().length, 0);
+});
+
+test('A22: 手放しの候補は、引き継ぎをやめても要点を確定まで残す', async () => {
+  const f = await started({ overrides: { forget: () => ['1'] } });
+  await tick(f.runtime);
+  const removed = f.calls.removed.length;
+  f.runtime.observeDefinitions({ agents: [], error: '読めません' });
+  const recovering = f.runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+  assert.equal(f.calls.removed.length, removed);
+  await recovering;
+  assert.equal(f.runtime.states().length, 0);
+});
+
+test('エンジンの切り替えで新しい AI の起動を待つ間にアプリ内で削除したら、起動した AI を終了して記録を消す', async () => {
+  let release;
+  const launching = new Promise(resolve => { release = resolve; });
+  const launched = [];
+  const f = fixture({ overrides: { launch: async request => {
+    launched.push(request.agent.engine);
+    if (request.agent.engine === 'claude') { request.onPane?.('1'); return { termId: '1', conversationId: ORIGINAL }; }
+    assert.equal(request.beforeTerminate(), true);
+    request.onPane?.(request.termId);
+    await launching;
+    return { termId: request.termId, conversationId: NEW_CONVERSATION };
+  } } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const switching = f.runtime.reconcile({ agents: [agent('codex')], error: '' });
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(launched, ['claude', 'codex']);
+  const token = f.records.get('one').ownerToken;
+  const removed = f.runtime.reconcile({ agents: [], error: '' }, { removedId: 'one' });
+  release();
+  await switching;
+  await removed;
+  await tick(f.runtime);
+  assert.equal(f.calls.stops.at(-1).token, token);
+  assert.equal(f.runtime.states().length, 0);
+  assert.equal(f.records.has('one'), false);
+  assert.equal(f.calls.notifications.at(-1).deleted, true);
+  assert.deepEqual(launched, ['claude', 'codex']);
+});

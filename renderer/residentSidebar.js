@@ -198,7 +198,7 @@
       // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
       pendingStop: new Set(),
       // 進行中の定義の読み込みの数と、それが全部終わるのを待つ呼び出し。停止・再開の完了の読み上げは、読み込みが終わるまで待ってから名前を引き直す。
-      loadsInFlight: 0, loadWaiters: [],
+      loadsInFlight: 0, loadWaiters: [], renderFailed: false, focusRequest: null,
       // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
@@ -794,33 +794,52 @@
     }
 
     // ---- 読み込み ----
-    async function load({ focus = null } = {}) {
+    // agents は本体の知らせに付いた定義の一覧（あればファイルを読まない）。idle は開けないペインがあるときの読み直し。
+    async function load({ focus = null, agents = null, idle = false } = {}) {
       // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
-      const watch = focus ? watchUserMove(node => !!targetElement(focus)?.contains(node)) : null;
+      // 戻し先は読み込みをまたいで持ち、後から始まった読み込み（定義の変更の知らせ）に置き換わっても、最後の読み込みが戻す。
+      if (focus) {
+        view.focusRequest?.watch.stop();
+        view.focusRequest = { focus, watch: watchUserMove(node => !!targetElement(focus)?.contains(node)) };
+      }
       view.loadsInFlight++;
       try {
-        await loadAndRender(focus, watch);
+        await loadAndRender(agents, idle);
       } finally {
-        watch?.stop();
         // 全部の読み込みが終わったら、完了の読み上げを待っていた呼び出しを再開する（あとから始まった読み込みがあれば、その終わりまで待たせる）。
-        if (--view.loadsInFlight === 0) view.loadWaiters.splice(0).forEach(resolve => resolve());
+        if (--view.loadsInFlight === 0) {
+          view.focusRequest?.watch.stop();
+          view.focusRequest = null;
+          view.loadWaiters.splice(0).forEach(resolve => resolve());
+        }
       }
     }
 
-    async function loadAndRender(focus, watch) {
+    async function loadAndRender(agents, idle) {
       const token = ++view.loadToken;
       let read = null;
       let availability = { supported: true, reason: null };
       // 状態の取得に失敗したときは null。空の一覧とは区別し、前の状態を残す。
       let states = null;
-      try { read = await ipc.invoke('resident-agents:read'); } catch (error) { read = { agents: [], error: TEXT.loadFailed }; }
+      // 知らせの一覧は、ファイルを読み直すと本体が調停していない内容に変わりうるので、そのまま使う。
+      if (Array.isArray(agents)) read = { agents, error: '' };
+      else try { read = await ipc.invoke('resident-agents:read'); } catch (error) { read = { agents: [], error: TEXT.loadFailed }; }
       try { availability = await ipc.invoke('resident-agents:availability'); } catch (error) { availability = { supported: true, reason: null }; }
       try { states = await ipc.invoke('resident-agents:states'); } catch (error) { states = null; }
       if (token !== view.loadToken) return;
-      view.readError = typeof read?.error === 'string' && read.error ? read.error : '';
+      const error = typeof read?.error === 'string' && read.error ? read.error : '';
+      const drawn = view.loaded && !view.readError && view.definitions.length > 0;
+      // 開けないペインの読み直しで読めなかったときは、描けているカードを残す（消すと、動いているペインを開けなくなる）。
+      if (!error || !idle || !drawn) view.readError = error;
       // 読み取りに失敗したときは、定義が「0 件になった」のではなく「読めなかった」。前の一覧を残し、再開の待ちを消さない。
       // （画面はエラー文と「再読み込み」だけにする。）
-      if (!view.readError) view.definitions = Array.isArray(read?.agents) ? read.agents : [];
+      if (!error) {
+        const fresh = Array.isArray(read?.agents) ? read.agents : [];
+        // idle は足りないカードを足すための読み直し。本体が調停していない定義の削除で、描いてあるカードを減らさない。
+        view.definitions = idle && drawn
+          ? [...view.definitions.map(old => fresh.find(agent => agent.id === old.id) || old), ...fresh.filter(agent => !view.definitions.some(old => old.id === agent.id))]
+          : fresh;
+      }
       view.availability = availability && typeof availability.supported === 'boolean' ? availability : { supported: true, reason: null };
       if (Array.isArray(states)) {
         const known = new Map();
@@ -836,11 +855,17 @@
         view.panes.set(agent.id, { termId: model.state?.termId ?? null, label: model.pane?.label || '', visible: model.pane?.visible === true });
       }
       view.loaded = true;
+      // カードを描き終えるまでは、カードから開けるとみなさない（描画が例外で止まったときも同じ）。
+      view.renderFailed = true;
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();
       render();
-      if (focus && !watch.moved()) {
-        focusTarget(focus);
+      view.renderFailed = false;
+      const request = view.focusRequest;
+      view.focusRequest = null;
+      request?.watch.stop();
+      if (request && !request.watch.moved()) {
+        focusTarget(request.focus);
         // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままなら、画面側が決めた行き先へ移す。
         if (!document.activeElement || document.activeElement === document.body) focusFallback();
       }
@@ -855,6 +880,13 @@
       focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
       resumeFromRoom(id) { const agent = latestAgent(id); const model = agent && modelOf(agent); if (model && toggleAction(model.key, model.state) === 'resume') return onToggle(id); },
       load,
+      // 最初の読み込みが進行中（カードの有無がまだ分からない）か。
+      isFirstLoadPending() { return !view.loaded && view.loadsInFlight > 0; },
+      // 進行中の読み込みが全部終わるまで待つ。読み込みが失敗・例外で終わっても解決する。
+      async whenLoadsSettled() { while (view.loadsInFlight > 0) await new Promise(resolve => view.loadWaiters.push(resolve)); },
+      // 読み込みが進んでいなければ読み直す（定期報告ごとの知らせで重ねて読まない）。
+      reloadIfIdle() { if (!view.loadsInFlight) void load({ idle: true }); },
+      canOpenTermId(termId) { return canOpenTerm({ ...view, supported: supported() }, termId); },
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },
       // ペイン側の状態・表示中の切り替えを、作り直さずに反映する。
@@ -889,5 +921,11 @@
     };
   }
 
-  return { STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  // 隠したペインをカードから開けるか。一覧が読み込み済みでエラーが無く、状態の番号に対応する定義のカードがあるときだけ。
+  function canOpenTerm({ loaded, readError, renderFailed, supported, definitions, states }, termId) {
+    if (!loaded || readError || renderFailed || !supported) return false;
+    return definitions.some(agent => String(states.get(agent.id)?.termId ?? '') === String(termId));
+  }
+
+  return { canOpenTerm, STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

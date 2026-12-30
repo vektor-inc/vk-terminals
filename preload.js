@@ -129,7 +129,7 @@ const ON_CHANNELS = new Set([
   'terminal:title',
   'terminal:set-status',
   'terminal:set-lock',
-  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:pane-unconfirmed', 'resident-agents:handoff-input-held', 'resident-room:open-message', 'resident-room:reply-announcement', 'resident-room:changed', 'resident-room:work-panes-changed',
+  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:adopted', 'resident-agents:close-refused', 'resident-agents:pane-unconfirmed', 'resident-agents:handoff-input-held', 'resident-room:open-message', 'resident-room:reply-announcement', 'resident-room:changed', 'resident-room:work-panes-changed',
   'terminal:auto-input',
   'terminal:agentroom',
   'terminal:show-resident-response', 'terminal:show-work-pane', 'terminal:request-new-pane',

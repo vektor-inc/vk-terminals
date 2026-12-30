@@ -678,7 +678,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 会話を調べる前に、記録したプロセスと同じかを確かめる（alive と同じ照合: プロセス表と、結果ファイルの lstart）。一致したときだけ、ランナーの子プロセスから求める。
   // 求められなければ（照合に通らない・表が取れない・時間切れを含む）、結果ファイルの ID は使わず、今の記録のまま停止を続ける（結果ファイルの ID は alive が反映する）。
   // 失敗・遅れで停止は止めず、失敗にもしない。取り直した ID は、起動結果にあった古い ID の印と一緒に記録へ書き、古い結果ファイルの ID で戻らないようにする。
-  async function refreshCodexConversation(record, owner) {
+  async function refreshCodexConversation(record, owner, onConversation = () => {}) {
     if (record.engine !== 'codex' || !runtime) return;
     try {
       let result = null;
@@ -692,7 +692,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }, conversationLookupMs);
       if (!isValidConversationId(id)) return;
       if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
-      // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
+      onConversation(id, result.conversationId ?? null);
+      // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない（停止の呼び出し元は、上で受け取った ID を控える）。
       runtime.rememberConversation(owner.id, owner.token, id, { staleResultId: result.conversationId ?? null });
     } catch (error) {
       console.warn('Resident conversation refresh:', error.message);
@@ -713,16 +714,21 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
   // termination を渡すと、終了の段階を書く。
-  async function stop(record, { beforeSignal, beforeRelease = () => true, termination } = {}) {
+  async function stop(record, { beforeSignal, beforeRelease = () => true, termination, onConversation } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
-    if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
-    if (termination) termination.stage ||= 'before-signal';
-    if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    // paneEnded は、終了を確かめたあと、会話の保存を待っていたペイン。終了の指示は送らず、起動の情報を消すところから進める。
+    if (record.paneEnded !== true) {
+      if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner, onConversation);
+      if (termination) termination.stage ||= 'before-signal';
+      if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    }
     if (termination) termination.stage = 'confirmed';
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
+    // 手放しの候補の停止。起動票は確定のときに記録と一緒に消し、入口の資格情報はここで失効させる。
+    if (record.keepLaunch === true) { revokeLaunchAccess(owner.file, owner.token); return true; }
     removeLinkedTickets(owner.id, owner.token); // ペインが無くなったので、結び付いた起動票も手がかりにならない。
     removeLaunchFiles(owner.file, owner.token);
     return true;
@@ -749,14 +755,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); }, isPaneHeld, beforeClear);
   }
   // 一覧に無いペインの起動票があれば、起動票が消える前に、通常のペインへ戻す相手として控える。控えられなければ例外。
-  function deferUnlisted(id) {
+  // endedToken は、終了を確かめたペインのトークン（控えない）。
+  function deferUnlisted(id, endedToken) {
     const listed = new Set([...listPtys()].map(([, pane]) => pane?.residentToken));
     const folder = path.join(dataDirectory, 'resident-agents');
     let names;
     try { names = fs.readdirSync(folder); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
     for (const name of names) {
       const [, key, token] = TICKET_NAME.exec(name) || [];
-      if (key !== agentKey(id) || listed.has(token)) continue;
+      if (key !== agentKey(id) || listed.has(token) || token === endedToken) continue;
       let server = null;
       try { server = readPrivateJson(path.join(folder, name))?.holderServer || null; }
       catch (error) { console.warn('Resident launch ticket:', error.message); }
@@ -836,7 +843,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // 記録と違うエンジンの起動の ID は、記録の会話にしない。
     if (ticket && engine && ticket.engine !== engine) return { state: read.state, exitReason, paneGone };
     const conversationId = selectConversationId({ engine: ticket?.engine || engine, token, record, ticket, result: read.value || null });
-    return { state: read.state, conversationId, exitReason, paneGone, cwd: ticket?.cwd };
+    // resultConversationId は、選ぶ前の起動結果にある ID（停止の前の控えと比べる）。
+    return { state: read.state, conversationId, exitReason, paneGone, cwd: ticket?.cwd, resultConversationId: read.value?.conversationId ?? null };
   }
   return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation, findResumeFolder,
     handoffReaders: {

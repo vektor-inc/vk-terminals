@@ -22,8 +22,8 @@ function braceBlock(text, startMarker) {
 }
 // definitions: 今の定義（既定は one だけ）。null は定義を読めない状態。provisional: 作成の途中の保護の印を持つ番号。
 function mainWiring({ ptys, owned, directory, definitions = [{ id: 'one' }], provisional = new Set() }) {
-  const wiring = braceBlock(source, 'function isProtectedResidentPane') + braceBlock(source, 'function currentResidentDefinitionIds');
-  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory,
+  const wiring = braceBlock(source, 'function isProtectedResidentPane') + braceBlock(source, 'function currentResidentDefinitionIds') + braceBlock(source, 'function withUnconfirmedHandOffs');
+  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory, residentRuntime: null, residentReconcile: { recoveryPending: false },
     residentAgents: { read: () => definitions ? { agents: definitions, error: '' } : { agents: [], error: '読めません' } },
     provisionalResidentPanes: { has: id => provisional.has(String(id)) } };
   vm.runInNewContext(wiring, context);
@@ -38,6 +38,7 @@ function endpoint(name, context) {
     win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
     pendingClosePaneCallbacks: new Map(), nextClosePaneRequestId: 1, setTimeout: () => 0, clearTimeout: () => {},
     lastPaneLayout: null, applyPaneStateToLayout: layout => layout, LOG_PREFIX: 'test',
+    acceptedWaitingByTermId: new Map(), cachedStates: {}, writeStateFile() {}, getPublicPaneStates: () => ({}),
   });
   const run = vm.runInNewContext(`(function (req, res, url) { ${block} })`, context);
   return async body => {
@@ -144,12 +145,18 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
     reattach: async () => {}, announce: (ids, cause) => context.announceDemotedResidentPanes(ids, cause), notifyUnconfirmed() {},
   });
   context.residentPaneStop = require('../utils/residentPaneStop').createResidentPaneStop();
-  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function recordResidentDefinitionsRead', 'function reconcileResidents', 'function residentMarks']
+  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function withUnconfirmedHandOffs', 'function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery', 'function reconcileResidents', 'function residentMarks']
     .map(marker => braceBlock(source, marker)).join('\n');
-  vm.runInNewContext('var residentDefinitionsUnreadable = false;', context);
+  context.setImmediate = setImmediate;
+  context.notifyResidentDefinitionsChanged = () => {};
+  vm.runInNewContext('var residentReconcile = { revision: 0, cleanupPending: false };', context);
   vm.runInNewContext(wiring, context);
   return context;
 }
+// 起動時の掃除と同じく、今の定義の一覧を渡して手放す。
+const release = context => context.releaseUnownedResidentPanes(context.currentResidentDefinitionIds());
+// 定義の保存先の代わり。実物と同じく、読み取りのたびに通知する。
+const observedStore = (context, read) => ({ read: () => { const state = read(); context.observeResidentDefinitions(state); return state; } });
 const tokenPane = (cleared = []) => ({ residentToken: TOKEN, setResidentToken(value) { cleared.push(value); this.residentToken = value; } });
 
 test('定義の無い常駐ペインを手放す処理を揃える: 削除の通知のあと、手放した番号をそのまま画面へ送る（判定から作り直さない）。通常の通知は先に流し、手放した番号は通知に混ぜない', t => {
@@ -184,7 +191,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義を読
   const cleared = [];
   const ptys = new Map([['7', tokenPane(cleared)], ['8', {}], ['9', tokenPane()], ['10', tokenPane()], ['11', { residentToken: OTHER, setResidentToken(v) { cleared.push(['11', v]); this.residentToken = v; } }]]);
   const c = handOffWiring({ ptys, owned: new Set(['9']), provisional: new Set(['10']), directory: protectionDirectory(t), definitions: [{ id: 'two' }] });
-  c.releaseUnownedResidentPanes();
+  release(c);
   assert.equal(JSON.stringify(c.handedOff), JSON.stringify([['7', '11']])); // 鍵 one の定義が無い 7、起動票が無い 11
   assert.equal(JSON.stringify(c.sent), JSON.stringify([['resident-agents:demoted', ['7', '11']]]));
   assert.equal(ptys.get('7').residentToken, null);
@@ -192,7 +199,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義を読
   assert.equal(ptys.get('10').residentToken, TOKEN); // 作成の途中
   assert.equal(ptys.size, 5); // 終了しない
   assert.equal(c.isProtectedResidentPane('7'), false);
-  c.releaseUnownedResidentPanes(); // もう一度呼んでも、手放したものは対象にならない
+  release(c); // もう一度呼んでも、手放したものは対象にならない
   assert.equal(c.sent.length, 1);
 });
 
@@ -200,28 +207,28 @@ test('定義の無い常駐ペインを手放す処理を揃える: 手放した
   const ptys = new Map([['7', tokenPane()]]);
   const definitions = [{ id: 'two' }];
   const c = handOffWiring({ ptys, directory: protectionDirectory(t), definitions });
-  c.releaseUnownedResidentPanes();
+  release(c);
   definitions.push({ id: 'one' }); // 起動票は残っているが、定義が戻る
   assert.equal(c.isProtectedResidentPane('7'), false);
   assert.equal(JSON.stringify(c.residentMarks('7')), '{}');
-  c.releaseUnownedResidentPanes();
+  release(c);
   assert.equal(c.sent.length, 1);
 });
 
 test('定義の無い常駐ペインを手放す処理を揃える: 定義か起動票のフォルダを読めないときは何もしない。手放したあとにフォルダが読めなくなっても通常のまま', t => {
   const unreadableDefinitions = handOffWiring({ ptys: new Map([['7', tokenPane()]]), directory: protectionDirectory(t), definitions: null });
-  unreadableDefinitions.releaseUnownedResidentPanes();
+  release(unreadableDefinitions);
   assert.deepEqual(unreadableDefinitions.sent, []);
   const directory = protectionDirectory(t);
   const ptys = new Map([['7', tokenPane()]]);
   const noFolder = handOffWiring({ ptys, directory, definitions: [{ id: 'two' }] });
   fs.rmSync(path.join(directory, 'resident-agents'), { recursive: true });
-  noFolder.releaseUnownedResidentPanes();
+  release(noFolder);
   assert.deepEqual(noFolder.sent, []);
   assert.equal(ptys.get('7').residentToken, TOKEN);
   const handed = new Map([['7', tokenPane()]]);
   const later = handOffWiring({ ptys: handed, directory: protectionDirectory(t), definitions: [{ id: 'two' }] });
-  later.releaseUnownedResidentPanes();
+  release(later);
   fs.rmSync(path.join(later.DATA_DIR, 'resident-agents'), { recursive: true });
   assert.equal(later.isProtectedResidentPane('7'), false); // 読めなくなっても、トークンが無いので通常のまま
 });
@@ -229,7 +236,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義か起
 test('定義の無い常駐ペインを手放す処理を揃える: ランタイムが動いていない起動（アダプターが無い）も同じ経路で手放す', t => {
   const ptys = new Map([['7', tokenPane()]]);
   const c = handOffWiring({ ptys, directory: protectionDirectory(t), definitions: [], adapter: false });
-  c.releaseUnownedResidentPanes();
+  release(c);
   assert.equal(ptys.get('7').residentToken, null);
   assert.equal(JSON.stringify(c.sent), JSON.stringify([['resident-agents:demoted', ['7']]]));
   assert.equal(ptys.has('7'), true); // ペインは終了しない
@@ -241,9 +248,9 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     let state = { agents: [], error: '' };
     const c = handOffWiring({ ptys, directory: protectionDirectory(t), definitions: [] });
     const order = []; let closed = false;
-    c.residentAgents = { read: () => state };
+    c.residentAgents = observedStore(c, () => state);
     c.releaseUnownedResidentPanes = () => order.push('release');
-    c.residentRuntime = withRuntime ? { reconcile: async () => { order.push('reconcile'); }, isClosed: () => closed } : null;
+    c.residentRuntime = withRuntime ? { reconcile: async (value, { onAccept }) => { if (!value.error) onAccept(value.agents); order.push('reconcile'); }, isClosed: () => closed, observeDefinitions() {} } : null;
     const settle = () => new Promise(resolve => setImmediate(resolve));
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []); // 保存などの通常の調停では掃除しない
@@ -253,8 +260,8 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     c.reconcileResidents({ cleanup: true }); await settle();
     order.length = 0;
     state = { agents: [], error: '' };
-    c.reconcileResidents(); await settle();
-    assert.deepEqual(order, withRuntime ? ['reconcile', 'release'] : ['release']); // 読めるようになった
+    c.reconcileResidents(); await settle(); await settle();
+    assert.deepEqual(order, withRuntime ? ['reconcile', 'release'] : ['release']); // 読めるようになった最初の調停が掃除まで行う（予約した回復の調停は何もしない）
     order.length = 0;
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []);
@@ -267,7 +274,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
   }
 });
 
-test('定義の無い常駐ペインを手放す処理を揃える: 「再読み込み」の読み取りも同じ記録を通し、起動のあとに初めて起きた読み取りエラーを記録して、回復したときだけ同じ state で調停と掃除をする', async t => {
+test('定義の無い常駐ペインを手放す処理を揃える: 「再読み込み」の読み取りも同じ記録を通し、起動のあとに初めて起きた読み取りエラーを記録して、回復したときだけ調停と掃除をする', async t => {
   const handlers = new Map();
   let state = { agents: [], error: '' };
   let reads = 0;
@@ -275,7 +282,8 @@ test('定義の無い常駐ペインを手放す処理を揃える: 「再読み
   const calls = [];
   Object.assign(c, { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {},
     residentTemplateApi: require('../utils/residentAgentTemplates'),
-    residentAgents: { read: () => { reads++; return state; } }, reconcileResidents: options => calls.push(options), notifyResidentDefinitionsChanged() {} });
+    residentAgents: observedStore(c, () => { reads++; return state; }), reconcileResidents: options => { calls.push({ ...options, pending: c.residentReconcile.recoveryPending }); c.residentReconcile.recoveryPending = false; }, // 実物と同じく、受け付けたら回復待ちを解除する。
+    notifyResidentDefinitionsChanged() {} });
   const start = source.indexOf("ipcMain.handle('resident-agents:read'");
   vm.runInNewContext(source.slice(start, source.indexOf("ipcMain.handle('resident-agents:save'", start)), c);
   const read = handlers.get('resident-agents:read');
@@ -287,20 +295,24 @@ test('定義の無い常駐ペインを手放す処理を揃える: 「再読み
   state = { agents: [{ id: 'one' }], error: '' }; // 修復して「再読み込み」
   const result = read({});
   assert.equal(result.agents.length, 1);
-  assert.equal(reads, 4); // 二重に読まない
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  assert.equal(reads, 5); // 画面への応答の4回と、回復の調停が読む1回
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].state, state); // 同じ state を渡す
-  assert.equal(calls[0].recovered, true);
-  read({});
+  assert.equal(calls[0].state, state);
+  assert.equal(calls[0].pending, true); // 回復待ちの間に呼ぶ
+  read({}); await settle();
   assert.equal(calls.length, 1); // 回復は1回だけ
-  // 渡された state の回復は、reconcileResidents が自分で読み直さずに掃除まで行う。
+  // 回復待ちの調停は、渡された state を使い、定義を読み直さずに掃除まで行う。
   const ptys = new Map([['7', tokenPane()]]);
   const d = handOffWiring({ ptys, directory: protectionDirectory(t), definitions: [{ id: 'two' }] });
   let ownReads = 0;
   d.residentAgents.read = () => { ownReads++; return { agents: [{ id: 'two' }], error: '' }; };
-  d.reconcileResidents({ state: { agents: [{ id: 'two' }], error: '' }, recovered: true });
+  d.residentReconcile.recoveryPending = true;
+  d.reconcileResidents({ state: { agents: [{ id: 'two' }], error: '' } });
   assert.equal(ptys.get('7').residentToken, null);
   assert.equal(JSON.stringify(d.sent), JSON.stringify([['resident-agents:demoted', ['7']]]));
+  assert.equal(ownReads, 0);
 });
 
 test('定義の無い常駐ペインを手放す処理を揃える: 定義の削除の保存の直後に、調停のあとの掃除を要求し、ランタイムが無い起動ではその定義の運用記録と起動票を片付ける（失敗は警告だけで続ける）', async t => {
@@ -315,11 +327,11 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
     const calls = [];
     const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: runtime, console,
       require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request),
-      residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+      residentAgents: { remove: () => ({ ok: true, agents: [] }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
     const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
     vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
     await handlers.get('resident-agents:remove')({}, 'one');
-    assert.equal(JSON.stringify(calls), JSON.stringify([{ cleanup: true }, 'replies', 'definitions']));
+    assert.equal(JSON.stringify(calls), JSON.stringify([{ state: { agents: [], error: '' }, cleanup: true, removedId: 'one' }, 'replies', 'definitions']));
     assert.equal(fs.existsSync(launch) || fs.existsSync(recordFile), runtime !== null); // ランタイムが無ければ片付ける（あれば、ランタイムの削除処理に任せる）
     if (runtime === null) {
       files.save({ version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' });
@@ -332,7 +344,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
   const warned = [];
   const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: null, console: { warn: (...args) => warned.push(args) },
     require: request => { if (request.endsWith('residentAgentFiles')) throw new Error('EACCES'); return require(request.startsWith('./') ? path.join(__dirname, '..', request) : request); },
-    residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+    residentAgents: { remove: () => ({ ok: true, agents: [] }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
   const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
   vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
   await handlers.get('resident-agents:remove')({}, 'one');

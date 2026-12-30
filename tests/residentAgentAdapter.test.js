@@ -677,3 +677,203 @@ test('起動結果のファイルがまだ無い起動は、ほかのペイン�
   fs.rmSync(f.file + '.result');
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
 });
+
+for (const keepLaunch of [true, false]) {
+  test(`手放しの候補の停止では起動票を残し、ほかの停止では消す（keepLaunch=${keepLaunch}）`, async t => {
+    const f = fixture(t);
+    f.add('9', TOKEN);
+    await f.adapter.restore({ id: 'one' });
+    const tickets = () => fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
+    assert.equal(tickets().length, 1);
+    await f.adapter.stop({ termId: '9', token: TOKEN, keepLaunch });
+    assert.deepEqual(f.stopped, ['9']);
+    assert.equal(tickets().length, keepLaunch ? 1 : 0);
+  });
+}
+
+// A27: 停止の前に取り直した会話の ID は、待つ間に定義が無くなっても、終了した起動の会話として残す。
+const gated = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
+for (const [flow, recoveredFirst] of [['手放しの候補の停止', true], ['停止の途中で候補になった停止', false]]) {
+  for (const [label, returns] of [['終了の確認の前に定義が戻る', 'before'], ['終了の確認のあとに定義が戻る', 'after'], ['定義が戻らない', null]]) {
+    if (returns === 'after' && !recoveredFirst) continue;
+    test(`取り直した Codex の会話 ID: ${flow}・${label}`, async t => {
+      const gate = gated(); const reached = gated();
+      let f;
+      f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { reached.open(); await gate.promise; } });
+      const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+      f.adapter.setRuntime(runtime);
+      await runtime.reconcile({ agents: [codexAgent], error: '' });
+      const dropped = () => runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+      const stopping = runtime.stop('one');
+      let first;
+      if (recoveredFirst) first = dropped();
+      await reached.promise;
+      if (!recoveredFirst) first = dropped();
+      let back;
+      if (returns === 'before') back = runtime.reconcile({ agents: [codexAgent], error: '' });
+      if (returns === 'after') runtime.observeDefinitions({ agents: [], error: '読めません' }); // 確定を止める。
+      gate.open();
+      await Promise.all([stopping, first, back]);
+      if (returns === 'after') {
+        assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION);
+        await runtime.reconcile({ agents: [codexAgent], error: '' });
+      }
+      if (!returns) { assert.equal(f.files.read('one'), null); return; }
+      assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION);
+      assert.equal(f.files.read('one').stopped, true);
+      assert.equal(runtime.states()[0].conversationId, NEW_CONVERSATION);
+    });
+  }
+}
+
+// A27: 定義が抜けた回復の一覧と停止が重なっても、取り直した会話の ID を保存するまで、起動の情報を消さない。
+const NO_DEFINITIONS = { agents: [], error: '' };
+for (const order of ['停止の途中で候補になる', '候補になってから停止する']) {
+  for (const failures of [1, Infinity]) {
+    for (const recovers of failures === Infinity ? [false, true] : [true]) {
+      test(`A27: ${order}・会話の保存の失敗が${failures === 1 ? '1回だけ' : '続く'}${failures === Infinity ? (recovers ? '（終了の前に直る）' : '（直らないまま終了）') : ''}`, async t => {
+        const gate = gated(); const reached = gated();
+        const f = codexStopFixture(t, { findConversation: async () => { reached.open(); if (order === '停止の途中で候補になる') await gate.promise; return NEW_CONVERSATION; } });
+        let remaining = 0;
+        const files = { ...f.files, save: record => {
+          if (record.conversationId === NEW_CONVERSATION && remaining > 0) { remaining--; throw new Error('disk full'); }
+          f.files.save(record);
+        } };
+        const runtime = createResidentRuntime({ files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+        f.adapter.setRuntime(runtime);
+        await runtime.reconcile({ agents: [codexAgent], error: '' });
+        remaining = failures;
+        const stopping = runtime.stop('one');
+        if (order === '停止の途中で候補になる') await reached.promise;
+        const recovering = runtime.reconcile(NO_DEFINITIONS, { recovered: true });
+        runtime.observeDefinitions({ agents: [], error: 'unreadable' }); // 確定させない。
+        gate.open();
+        await Promise.all([stopping, recovering]);
+        if (failures === Infinity) {
+          await runtime.tick(); await runtime.tick();
+          // 保存できない間は、起動票・起動結果・所有を残し、終了の指示を重ねない。
+          assert.deepEqual([f.file, f.file + '.result'].map(file => fs.existsSync(file)), [true, true]);
+          assert.equal(f.adapter.owns('9'), true);
+        }
+        if (recovers) { remaining = 0; await runtime.tick(); await runtime.tick(); }
+        assert.equal(f.order.filter(item => item === 'stop').length, 1);
+        await runtime.close();
+        remaining = 0;
+        const next = createResidentRuntime({ files: f.files, ...createResidentAdapter({ dataDirectory: f.directory, files: f.files, listPtys: () => [], getPty: () => null,
+          restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, createPane: async () => ({ error: 'no pane' }) }), screen: async () => null, canLaunch: () => false });
+        await next.reconcile({ agents: [codexAgent], error: '' });
+        assert.equal(f.files.read('one').stopped, true);
+        // 一度も保存できずに終了した回は、記録に新しい ID を書けていない（ディスクに書けないため）。
+        assert.equal(f.files.read('one').conversationId, recovers ? NEW_CONVERSATION : OTHER);
+      });
+    }
+  }
+}
+
+// A27: 停止の前に取り直した控えと、終了を確かめた時点の起動結果の、新しい方を保存する。
+const NEWER = '55555555-5555-4555-8555-555555555555';
+const RETAKEN = '66666666-6666-4666-8666-666666666666';
+for (const definition of ['定義がある', '手放しの候補']) {
+  for (const timing of ['停止に失敗したあとのやり直し', '停止の終了を待つ間']) {
+    for (const taken of [true, false]) {
+      for (const changed of [true, false]) {
+        test(`A27: ${definition}・${timing}・取り直せ${taken ? 'る' : 'ない'}・起動結果が${changed ? '変わる' : '変わらない'}`, async t => {
+          const retry = timing === '停止に失敗したあとのやり直し';
+          const gate = gated(); const reached = gated();
+          let attempts = 0; let lookups = 0;
+          // やり直しの表の「取り直せる」はやり直しの回の取り直し。待つ間の表は、停止の前の取り直し。
+          const f = codexStopFixture(t, {
+            findConversation: () => (++lookups === 1 && retry ? NEW_CONVERSATION : !taken ? null : retry ? RETAKEN : NEW_CONVERSATION),
+            stopPane: async () => {
+              if (retry && ++attempts === 1) throw new Error('cannot stop');
+              if (!retry) { reached.open(); await gate.promise; }
+            },
+          });
+          const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+          f.adapter.setRuntime(runtime);
+          await runtime.reconcile({ agents: [codexAgent], error: '' });
+          const lose = () => {
+            const recovering = runtime.reconcile(NO_DEFINITIONS, { recovered: true });
+            runtime.observeDefinitions({ agents: [], error: 'unreadable' }); // 確定させない。
+            return recovering;
+          };
+          const update = () => { if (changed) f.writeResult({ conversationId: NEWER }); };
+          if (retry) {
+            await assert.rejects(runtime.stop('one'), /cannot stop/);
+            update();
+            if (definition === '手放しの候補') await lose();
+            await runtime.tick();
+          } else {
+            const stopping = runtime.stop('one');
+            await reached.promise;
+            const recovering = definition === '手放しの候補' ? lose() : null;
+            update();
+            gate.open();
+            await Promise.all([stopping, recovering]);
+          }
+          const expected = retry ? (taken ? RETAKEN : changed ? NEWER : NEW_CONVERSATION)
+            : changed ? NEWER : taken ? NEW_CONVERSATION : OTHER;
+          assert.equal(f.files.read('one').conversationId, expected);
+          assert.equal(f.files.read('one').stopped, true);
+        });
+      }
+    }
+  }
+}
+
+test('A27: 停止に失敗して再開したあと会話が切り替わって戻ったら、停止の前の控えは使わない', async t => {
+  let fail = true;
+  const f = codexStopFixture(t, { findConversation: () => (fail ? NEW_CONVERSATION : null), stopPane: async () => { if (fail) throw new Error('cannot stop'); } });
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  await assert.rejects(runtime.stop('one'), /cannot stop/);
+  await runtime.resume('one');
+  for (const conversationId of [NEWER, OTHER]) { // 周期の確認が、切り替わった会話と、戻した会話を受け取る。
+    f.writeResult({ conversationId });
+    await runtime.tick();
+  }
+  fail = false;
+  await runtime.stop('one');
+  assert.equal(f.files.read('one').conversationId, OTHER);
+});
+
+// A27: 停止の前の控えと同じ会話 ID を起動結果から受け取ったら、控えは役目を終える。そのあと前の会話に戻って停止したら、戻した会話を保存する。
+for (const flow of ['停止が成功する', '停止が一度失敗して周期の処理でやり直す', '終了の待ちに定義が抜けて確定の前に戻る']) {
+  test(`A27: 停止に失敗して再開したあと起動結果が控えの会話に追いつき、前の会話に戻って停止する・${flow}`, async t => {
+    let phase = 'first';
+    const gate = gated(); const reached = gated();
+    let attempts = 0;
+    const f = codexStopFixture(t, {
+      findConversation: () => (phase === 'first' ? NEW_CONVERSATION : null),
+      stopPane: async () => {
+        if (phase === 'first') throw new Error('cannot stop');
+        if (flow === '停止が一度失敗して周期の処理でやり直す' && ++attempts === 1) throw new Error('cannot stop');
+        if (flow === '終了の待ちに定義が抜けて確定の前に戻る') { reached.open(); await gate.promise; }
+      },
+    });
+    const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+    f.adapter.setRuntime(runtime);
+    await runtime.reconcile({ agents: [codexAgent], error: '' });
+    await assert.rejects(runtime.stop('one'), /cannot stop/);
+    await runtime.resume('one');
+    f.writeResult({ conversationId: NEW_CONVERSATION }); // ランナーが控えと同じ会話を書き、周期の確認が受け取る。
+    await runtime.tick();
+    f.writeResult({ conversationId: OTHER }); // 前の会話に戻す。次の周期の確認より先に停止する。
+    phase = 'second';
+    if (flow === '停止が成功する') await runtime.stop('one');
+    else if (flow === '停止が一度失敗して周期の処理でやり直す') {
+      await assert.rejects(runtime.stop('one'), /cannot stop/);
+      await runtime.tick();
+    } else {
+      const stopping = runtime.stop('one');
+      await reached.promise;
+      const dropped = runtime.reconcile(NO_DEFINITIONS, { recovered: true });
+      const back = runtime.reconcile({ agents: [codexAgent], error: '' });
+      gate.open();
+      await Promise.all([stopping, dropped, back]);
+    }
+    assert.equal(f.files.read('one').conversationId, OTHER);
+    assert.equal(f.files.read('one').stopped, true);
+  });
+}

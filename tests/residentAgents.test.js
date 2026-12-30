@@ -21,7 +21,7 @@ test('定義の保存・再読込・更新・削除と破損時の上書き防�
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const store = createStore(directory);
-  assert.deepEqual(store.read(), { agents: [], error: '' });
+  assert.deepEqual(store.read(), { agents: [], error: '', missing: true }); // ファイルが無いことは、0 件のファイルと区別する。
   assert.equal(store.save(agent).ok, true);
   assert.equal(fs.statSync(path.join(directory, 'resident-agents.json')).mode & 0o777, 0o600);
   assert.deepEqual(createStore(directory).read().agents, [agent]);

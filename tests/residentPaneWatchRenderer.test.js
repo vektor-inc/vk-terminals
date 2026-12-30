@@ -136,7 +136,7 @@ test('格納中の遅れた流し直しは到着時から除外し、その後�
 test('復元準備完了前に格納・常駐を含む全ペインへ印を付ける', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const block = source.slice(source.indexOf('async function initApp()')).match(/requestAnimationFrame\(\(\) => \{[^]*?\n      }\);/)[0];
-  const terminals = Object.fromEntries(['grid', 'stash', 'resident'].map(paneId => [paneId, { term: { cols: 80, rows: 24 } }]));
+  const terminals = Object.fromEntries(['grid', 'stash', 'resident'].map((paneId, i) => [paneId, { termId: String(i + 1), term: { cols: 80, rows: 24 } }]));
   let ready = false;
   vm.runInNewContext(block, { terminals, Date, tree: { order: ['grid'], stashOrder: ['stash'] },
     validPanes: Object.keys(terminals).map((paneId, i) => ({ paneId, id: String(i + 1) })),
@@ -250,7 +250,7 @@ test('見守り専用の時刻が見守りに届き、公開状態と状態フ�
     // 実際の状態ファイル作成部分も通し、書き込み先だけを差し替える。
     Object.assign(context, { mergeConditionalScreenIdentifiers: value => value, mergeAgentLifecycleStates: value => value,
       publicPaneStates: require('../renderer/statusState').publicPaneStates,
-      reportedScreenSnapshots: new Map(), conditionalTerminalInput: {},
+      reportedScreenSnapshots: new Map(), conditionalTerminalInput: {}, isProtectedResidentPane: () => false, acceptedWaitingByTermId: new Map(),
       writeStateFile: body => { stateFile = JSON.parse(body); } });
     vm.runInNewContext(main.match(/function getPublicPaneStates\(\) \{[^]*?\n\}/)[0], context);
     vm.runInNewContext(main.match(/  writeStateFile\(JSON.stringify\([^]*?\n/)[0], context);

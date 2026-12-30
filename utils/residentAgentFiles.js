@@ -136,7 +136,7 @@ function validateRecord(value, id) {
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
     error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(isValidConversationId(value.countedOwnerToken) ? { countedOwnerToken: value.countedOwnerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
-    ...sanitizeHandoff(value) };
+    ...sanitizeHandoff(value), ...(value.discarding === true ? { discarding: true } : {}), ...(value.removedInApp === true ? { removedInApp: true } : {}) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -147,6 +147,12 @@ function createResidentFiles(dataDirectory) {
     const key = agentKey(id);
     return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`), pending: path.join(directory, `${key}.pending`) };
   }
+  const removeLaunchNames = id => {
+    const prefix = agentKey(id) + '-';
+    for (const name of fs.readdirSync(directory)) {
+      if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log|\.access)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+    }
+  };
   return {
     list() {
       privateDirectory(directory);
@@ -194,10 +200,16 @@ function createResidentFiles(dataDirectory) {
     remove(id) {
       const paths = files(id);
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
-      const prefix = agentKey(id) + '-';
-      for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log|\.access)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
-      }
+      removeLaunchNames(id);
+    },
+    // 運用記録だけを消す。片付けの印を消す操作を、失敗しうる操作の最後の 1 つにするために使う。
+    removeState(id) { fs.rmSync(files(id).state, { force: true }); },
+    // 運用記録を残して、預かった文・起動票・指示ファイル・要点を消す。確定した手放しの片付けで、印の付いた記録を最後に扱うために使う。
+    removeLeftovers(id) {
+      const paths = files(id);
+      fs.rmSync(paths.pending, { force: true });
+      removeLaunchNames(id);
+      fs.rmSync(paths.instructions, { force: true });
     },
   };
 }

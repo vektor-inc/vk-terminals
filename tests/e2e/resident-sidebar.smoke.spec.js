@@ -203,6 +203,51 @@ test('しまっている間も出力と状態判定が続き、表示すると�
   } finally { await closeApp(running); }
 });
 
+// issue #741: 起動の途中に定義を戻すと、本体は引き継ぐのに画面は通常ペインのままになる。その画面の状態を作って確かめる。
+// @title 本体が引き継いだペインは、画面でも常駐に戻る
+// @check 通常の並びに出ている常駐のペインは、定期報告のあと並びから外れ、ロックは閉じられないと返り、カードから開ける。
+test('本体が引き継いだのに通常の並びに出ているペインは、常駐に戻ってカードから開ける', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const paneId = await win.evaluate(() => {
+      const [id, t] = Object.entries(terminals).find(([, pane]) => pane.resident);
+      t.resident = false;
+      placeNewPane(id);
+      render();
+      return id;
+    });
+    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
+    await expect.poll(() => win.evaluate(id => terminals[id].resident, paneId), { timeout: 15000 }).toBe(true);
+    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toHaveCount(0);
+    await expect(win.locator(`.stash-item[data-id="${paneId}"]`)).toHaveCount(0);
+    const termId = await win.evaluate(id => terminals[id].termId, paneId);
+    await expect.poll(async () => {
+      const body = await (await fetch(`http://127.0.0.1:${running.port}/api/states`)).json();
+      return Object.values(body.terminals).find(state => state.termId === termId)?.lock;
+    }).toEqual({ close: false });
+    await card(win, 'a1').locator('.resident-card-pane').click();
+    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
+    await expect(win.locator(`.pane[data-id="${paneId}"] .btn-resident-hide`)).toBeVisible();
+
+    // 反映の前に閉じた場合。同じ実行の中で閉じるので、定期報告による引き継ぎは先に走らない。
+    await win.locator(`.pane[data-id="${paneId}"] .btn-resident-hide`).click();
+    await win.evaluate(id => {
+      terminals[id].resident = false;
+      placeNewPane(id);
+      render();
+      closePane(id);
+    }, paneId);
+    const restoredPane = () => win.evaluate(id => Object.entries(terminals).find(([, t]) => t.termId === id)?.[0] || null, termId);
+    await expect.poll(restoredPane, { timeout: 15000 }).not.toBeNull();
+    const restoredId = await restoredPane();
+    expect(await win.evaluate(id => terminals[id].resident, restoredId)).toBe(true);
+    await card(win, 'a1').locator('.resident-card-pane').click();
+    await expect(win.locator(`.pane[data-id="${restoredId}"] .btn-resident-hide`)).toBeVisible();
+  } finally { await closeApp(running); }
+});
+
 test = stepsFor('E03');
 
 // @title 状態表示・停止・再開

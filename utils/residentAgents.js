@@ -32,21 +32,36 @@ function copyName(name, agents) {
   while (nameError({ id: '', name: candidate }, agents)) candidate = `${base} ${index++}`;
   return candidate;
 }
-// 画面の一覧が持つ定義の控えを古いままにしないための知らせ。読み取りの結果（定義の内容・読めるかどうか）が前回から変わったときだけ知らせる。
+// 画面の一覧が持つ定義の控えを古いままにしないための知らせ。読めた定義が前回読めたときから変わったか、読めない状態から読めたときに知らせる。
+// 読めなくなったことは知らせない（画面がエラー表示に変わり、動いているペインをカードから開けなくなるため）。
 // 同じ処理の中で重なった知らせは1回にまとめ、読み取りを含む処理が終わってから送る。
 function createDefinitionsNotice(send) {
-  let seen;
+  let seen; // 最後に読めた定義
+  let failed = false; // 直前の読み取りがエラーか
   let pending = false;
-  function request() {
+  let requested = false;
+  function schedule() {
     if (pending) return;
     pending = true;
-    setImmediate(() => { pending = false; send(); });
+    setImmediate(() => {
+      const wanted = requested || !failed; // 送る前に読めなくなった読み取りの知らせは送らない。読めたら改めて知らせる。
+      pending = false;
+      requested = false;
+      if (wanted) send();
+    });
+  }
+  // 保存・削除の知らせ。読み取りの結果によらず送る。
+  function request() {
+    requested = true;
+    schedule();
   }
   function observe(state) {
-    const current = JSON.stringify([state.error, state.agents]);
-    const changed = seen !== undefined && current !== seen;
+    if (state.error) { failed = true; return; }
+    const current = JSON.stringify(state.agents);
+    const changed = failed || (seen !== undefined && current !== seen);
     seen = current;
-    if (changed) request();
+    failed = false;
+    if (changed) schedule();
   }
   return { observe, request };
 }

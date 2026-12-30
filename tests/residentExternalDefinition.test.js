@@ -682,6 +682,7 @@ function connectedSidebar(t, agents) {
   if (agents === null) fs.writeFileSync(w.file, '{ broken');
   else w.write(agents);
   const counts = { notices: 0, reads: 0 };
+  const shown = [];
   const states = [];
   let gate = null;
   const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
@@ -696,7 +697,7 @@ function connectedSidebar(t, agents) {
         return state;
       },
     },
-    getPane: () => null, getShownPaneId: () => null, showPane() {}, focusPane() {}, hideShownPane() {}, confirmStop: async () => true, openEditor() {},
+    getPane: id => (id === '7' ? { paneId: '7' } : null), getShownPaneId: () => null, showPane: id => shown.push(id), focusPane() {}, hideShownPane() {}, confirmStop: async () => true, openEditor() {},
     createHeader: () => ({ header: window.document.createElement('div') }), backgroundReason: '',
   });
   window.document.body.append(sidebar.section);
@@ -708,7 +709,7 @@ function connectedSidebar(t, agents) {
   // setup 時点の送り先を差し替えたので、知らせも同じウィンドウへ送る。
   w.context.residentDefinitionsNotice = require('../utils/residentAgents').createDefinitionsNotice?.(() => w.context.win.webContents.send('resident-agents:definitions-changed'));
   const settle = async () => { for (let i = 0; i < 4; i++) await tick(); await sidebar.whenLoadsSettled(); };
-  return { ...w, window, sidebar, counts, states, settle, hold: () => { let release; gate = new Promise(resolve => { release = resolve; }); return () => { gate = null; release(); }; } };
+  return { ...w, window, sidebar, counts, states, shown, settle, hold: () => { let release; gate = new Promise(resolve => { release = resolve; }); return () => { gate = null; release(); }; } };
 }
 // 常駐の引き継ぎで届く状態。
 const adopt = c => { const state = { id: 'one', status: 'running', termId: '7' }; c.states.push(state); c.sidebar.applyChanged(state); };
@@ -753,6 +754,96 @@ test('定義の内容が変わらない読み取りでは知らせず、保存�
   c.context.residentDefinitionsNotice.request(); // 保存の知らせ
   await c.settle();
   assert.equal(c.counts.notices, 1);
+});
+
+// 外部の編集で定義ファイルが壊れた状態にして、本体の読み取りを1回起こす。
+const breakFile = c => { fs.writeFileSync(c.file, '{ broken'); c.context.isProtectedResidentPane('7'); };
+const openFromCard = c => {
+  const button = c.sidebar.section.querySelector('.resident-card-pane');
+  assert.ok(button, 'カードが残っている');
+  button.click();
+  assert.deepEqual(c.shown.splice(0), ['7']);
+  assert.equal(c.sidebar.canOpenTermId('7'), true);
+};
+
+test('読めていた定義が壊れても知らせず、サイドバーのカードが残ってペインを開ける', async t => {
+  const c = connectedSidebar(t, [agent('one', '一番')]);
+  await c.sidebar.load();
+  adopt(c);
+  breakFile(c);
+  c.context.isProtectedResidentPane('7');
+  await c.settle();
+  assert.equal(c.counts.notices, 0);
+  assert.equal(c.counts.reads, 1);
+  openFromCard(c);
+});
+
+for (const [name, after] of [['同じ内容', '一番'], ['違う内容', '改名']]) {
+  test(`壊れた定義が${name}に直ったら1回知らせ、カードから開ける`, async t => {
+    const c = connectedSidebar(t, [agent('one', '一番')]);
+    await c.sidebar.load();
+    adopt(c);
+    breakFile(c);
+    await c.settle();
+    c.write([agent('one', after)]);
+    for (let i = 0; i < 3; i++) c.context.isProtectedResidentPane('7');
+    await c.settle();
+    assert.equal(c.counts.notices, 1);
+    assert.equal(c.sidebar.section.querySelector('.resident-card-name').textContent, after);
+    openFromCard(c);
+  });
+}
+
+test('知らせの送信を予約したあとに定義が壊れたら送らず、直ったときに送る', async t => {
+  const c = connectedSidebar(t, [agent('one', '一番')]);
+  await c.sidebar.load();
+  adopt(c);
+  c.write([agent('one', '改名')]);
+  c.context.isProtectedResidentPane('7'); // 変更を読んで予約する
+  breakFile(c); // 送る前に壊れる
+  await c.settle();
+  assert.equal(c.counts.notices, 0);
+  openFromCard(c);
+  c.write([agent('one', '改名')]);
+  c.context.isProtectedResidentPane('7');
+  await c.settle();
+  assert.equal(c.counts.notices, 1);
+  assert.equal(c.sidebar.section.querySelector('.resident-card-name').textContent, '改名');
+});
+
+test('保存・削除の知らせは、送る前に定義が読めなくなっても送る', async t => {
+  const c = connectedSidebar(t, [agent('one', '一番')]);
+  await c.sidebar.load();
+  c.context.residentDefinitionsNotice.request();
+  breakFile(c);
+  await c.settle();
+  assert.equal(c.counts.notices, 1);
+});
+
+for (const [name, agents, expected] of [['定義がある', [agent('one', '一番')], 'resident-card-main'], ['定義が0件', [], 'resident-agents-add']]) {
+  test(`自動の読み直しで「再読み込み」が消えても、フォーカスはサイドバーに残る（${name}）`, async t => {
+    const c = connectedSidebar(t, null);
+    await c.sidebar.load();
+    c.sidebar.section.querySelector('.resident-agents-reload').focus();
+    c.write(agents);
+    c.context.isProtectedResidentPane('7');
+    await c.settle();
+    assert.equal(c.counts.notices, 1);
+    assert.equal(c.window.document.activeElement.classList.contains(expected), true);
+  });
+}
+
+test('自動の読み直しでエラー表示が消えても、サイドバーの外で入力中のフォーカスは奪わない', async t => {
+  const c = connectedSidebar(t, null);
+  await c.sidebar.load();
+  const input = c.window.document.createElement('input');
+  c.window.document.body.append(input);
+  input.focus();
+  c.write([agent('one', '一番')]);
+  c.context.isProtectedResidentPane('7');
+  await c.settle();
+  assert.equal(c.sidebar.section.querySelector('.resident-agents-reload'), null);
+  assert.equal(c.window.document.activeElement, input);
 });
 
 test('戻し先を持つ読み込みが知らせの読み込みに置き換わっても、フォーカスを戻す', async t => {

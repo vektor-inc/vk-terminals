@@ -29,9 +29,11 @@
         let untrap = () => {};
         const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed();
           // 戻し先を渡した入口では、閉じたあとに押したボタンへ戻す（囲い込みの解除と画面の削除のあと）。
-          // ボタンが画面に残っていなければ、入口が指定した行き先へ移す。
-          if (returnFocus?.isConnected && returnFocus.getClientRects().length > 0) returnFocus.focus();
-          else fallbackFocus?.();
+          // 開いている間に作り直されるボタンは、閉じる時点のものを返す関数で渡す。
+          // ボタンが画面に残っていない・フォーカスが入らないときは、入口が指定した行き先へ移す。
+          const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
+          if (target?.isConnected && target.getClientRects().length > 0) target.focus();
+          if (!target || document.activeElement !== target) fallbackFocus?.();
         };
         setFailureCleanup(cleanup);
         const dirty = () => draft && (JSON.stringify(draft) !== baseline || customModel !== baselineCustomModel);

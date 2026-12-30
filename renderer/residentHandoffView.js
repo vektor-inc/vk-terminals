@@ -338,7 +338,7 @@
       },
       // 本体が入力を預からなかった出来事の連番を取り込む（取り込み済みの連番）。最初に見た連番は基準にするだけ（画面の読み直しで、古い拒否を新しい拒否と取り違えない）。
       rejectionSeen: null,
-      // 作り直す前の帯と下の欄でフォーカスを持っていた部品（{ name, id?, start?, end? }。新しい帯が引き取る。無ければ null）。
+      // 作り直す前の帯と下の欄でフォーカスを持っていた部品（{ name, id?, start?, end?, direction? }。新しい帯が引き取る。無ければ null）。
       focusHandover: null,
       /** 本体の連番が増えていれば、新しい拒否として 1 回だけ知らせを出す（欄が拒否した入力と同じ tooLong・noticeSerial。表示と解除は acknowledgeInput と 2/2 から抜けたときだけ）。 */
       absorbRejections(seq) {
@@ -642,7 +642,7 @@
         target.focus();
         // 本文はあふれていないとフォーカスできないため、戻せたかを確かめる。
         if (document.activeElement === target) {
-          if (name === 'textarea') textarea.setSelectionRange?.(handover.start, handover.end);
+          if (name === 'textarea') textarea.setSelectionRange?.(handover.start, handover.end, handover.direction);
           return;
         }
       }
@@ -883,7 +883,7 @@
       const active = document.activeElement;
       if (!active) return null;
       const name = partName(bandParts, active) || partName(dockParts, active);
-      if (name === 'textarea') return { name, start: textarea.selectionStart, end: textarea.selectionEnd };
+      if (name === 'textarea') return { name, start: textarea.selectionStart, end: textarea.selectionEnd, direction: textarea.selectionDirection };
       if (name) return { name };
       const row = queueRows.find(item => item.remove === active);
       return row ? { name: 'remove', id: row.id } : null;

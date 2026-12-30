@@ -5188,8 +5188,11 @@ function ensureResidentHandoffBand(paneEl, t) {
     onSendNow: text => VKIpc.invoke('resident-agents:handoff-send-now', agentId, text),
     // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
     onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
-    // 起動し直せなかった帯の「定義を開く」。
-    onOpenDefinition: () => openResidentAgents(agentId, { returnFocus: band.definition, fallbackFocus: () => t.term?.focus() }),
+    // 起動し直せなかった帯の「定義を開く」。開いている間にペインが描き直されるため、戻し先のボタンと端末は閉じる時点のものを引く。
+    onOpenDefinition: () => openResidentAgents(agentId, {
+      returnFocus: () => residentHandoffBands.get(agentId)?.definition,
+      fallbackFocus: () => Object.values(terminals).find(pane => pane.resident === true && residentSidebar?.agentIdForTermId(pane.termId) === agentId)?.term?.focus(),
+    }),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
     onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。
   });

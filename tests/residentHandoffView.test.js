@@ -90,7 +90,7 @@ function fakeDocument() {
     removeAttribute(name) { delete this.attrs[name]; }
     async click() { for (const fn of this.listeners.click || []) await fn(); }
     input(value, event) { this.value = value; this.selectionStart = this.selectionEnd = value.length; for (const fn of this.listeners.input || []) fn(event); }
-    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
     /** ブラウザーの既定の動作で、選択範囲を text で置き換え、input を出す。 */
     insertByDefault(text, start, end) {
       this.value = this.value.slice(0, start) + text + this.value.slice(end);
@@ -1790,4 +1790,95 @@ test('A19: 作り直しの間にフォーカスが別の場所へ移っていれ
   doc.activeElement = elsewhere;
   make().update(restartingState);
   assert.equal(doc.activeElement, elsewhere);
+});
+
+test('A20: 作り直した入力欄は、後ろ向きに選んだ範囲の向きも保つ', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('あいうえお');
+  first.textarea.setSelectionRange(2, 5, 'backward');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  doc.activeElement = null;
+  const second = make();
+  second.update(restartingState);
+  assert.equal(doc.activeElement, second.textarea);
+  assert.deepEqual([second.textarea.selectionStart, second.textarea.selectionEnd, second.textarea.selectionDirection], [2, 5, 'backward']);
+});
+
+// app.js の帯の組み立てと、定義の画面の閉じる処理を、実際のコードのまま画面（jsdom）へ載せて確かめる。
+async function openDefinitionFixture(t) {
+  const { JSDOM } = require('jsdom');
+  const fs = require('node:fs');
+  const { window } = new JSDOM('', { runScripts: 'outside-only' });
+  t.after(() => window.close());
+  window.structuredClone = structuredClone;
+  window.HTMLElement.prototype.getClientRects = function () { return this.isConnected && !this.closest('[hidden]') ? [{}] : []; };
+  for (const file of ['../renderer/residentHandoffView', '../renderer/residentAgents']) window.eval(fs.readFileSync(require.resolve(file), 'utf8'));
+  const agent = { id: 'one', name: '担当', engine: 'claude', model: '', role: '', persona: '', knowledge: [] };
+  const open = window.VKResidentAgents.create({
+    ipc: { async invoke() { return { agents: [agent] }; } },
+    focusTraps: { activate: () => () => {} }, escapeLayers: { register: () => () => {} },
+    createSingleOpenGuard: () => ({ protect: task => task({ release() {}, setFailureCleanup() {} }) }),
+    models: require('../renderer/claudeModel'),
+  });
+  let opened;
+  window.openResidentAgents = (...args) => (opened = open(...args));
+  window.VKIpc = { invoke: async () => ({ ok: true }) };
+  window.residentSidebar = { agentIdForTermId: () => 'one' };
+  window.terminals = {};
+  const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
+  window.eval(source.slice(source.indexOf('const residentHandoffDrafts = new Map();'), source.indexOf('// 常駐ペインの帯と見出しのバッジを')));
+  const doc = window.document;
+  let current;
+  // ペインの描き直しと同じく、新しいペインへ帯を作ってから、古いペインと端末を外す。
+  function renderPane(state, termId = 1) {
+    const element = doc.createElement('textarea');
+    const terminal = { resident: true, termId, element, term: { focus: () => element.focus() } };
+    const pane = doc.createElement('div');
+    const container = doc.createElement('div');
+    container.className = 'term-container';
+    pane.append(container);
+    window.terminals = { 'pane-1': terminal };
+    const band = window.ensureResidentHandoffBand(pane, terminal);
+    band.update(state);
+    container.append(element);
+    doc.body.append(pane);
+    current?.pane.remove();
+    current = { pane, band, terminal };
+    return current;
+  }
+  async function openAndClose(whileOpen) {
+    current.band.definition.focus();
+    current.band.definition.click();
+    await opened;
+    const result = whileOpen?.();
+    doc.querySelector('.resident-close').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(doc.querySelector('.resident-overlay'), null);
+    return result;
+  }
+  return { doc, renderPane, openAndClose };
+}
+
+test('A21: 定義を開いている間に帯が作り直されたら、閉じたあとは新しい帯の「定義を開く」へ戻す', async t => {
+  const f = await openDefinitionFixture(t);
+  f.renderPane(restartFailedState);
+  const next = await f.openAndClose(() => f.renderPane(restartFailedState, 2));
+  assert.equal(f.doc.activeElement, next.band.definition);
+});
+
+test('A21: 定義を開いている間に作り直され、ボタンが消えていたら、閉じる時点の端末へ移す', async t => {
+  const f = await openDefinitionFixture(t);
+  f.renderPane(restartFailedState);
+  const next = await f.openAndClose(() => f.renderPane(restartingState, 2));
+  assert.equal(f.doc.activeElement, next.terminal.element);
+});
+
+test('A21: 作り直しが無ければ、押した「定義を開く」へ戻す', async t => {
+  const f = await openDefinitionFixture(t);
+  const first = f.renderPane(restartFailedState);
+  await f.openAndClose();
+  assert.equal(f.doc.activeElement, first.band.definition);
 });

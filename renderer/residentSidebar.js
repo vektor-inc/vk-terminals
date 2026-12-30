@@ -198,7 +198,7 @@
       // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
       pendingStop: new Set(),
       // 進行中の定義の読み込みの数と、それが全部終わるのを待つ呼び出し。停止・再開の完了の読み上げは、読み込みが終わるまで待ってから名前を引き直す。
-      loadsInFlight: 0, loadWaiters: [], renderFailed: false, focusRequest: null,
+      loadsInFlight: 0, loadWaiters: [], renderFailed: false, focusRequest: null, errorWanted: false,
       // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
@@ -794,7 +794,9 @@
     }
 
     // ---- 読み込み ----
-    async function load({ focus = null } = {}) {
+    // auto はアプリが自分で始めた読み込み（'notice': 定義の変更の知らせ / 'idle': 開けないペインがあるときの読み直し）。指定が無ければ、利用者の操作か初回。
+    async function load({ focus = null, auto = null } = {}) {
+      if (!auto) view.errorWanted = true; // 後の自動の読み込みに置き換わっても、エラーは表示する。
       // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
       // 戻し先は読み込みをまたいで持ち、後から始まった読み込み（定義の変更の知らせ）に置き換わっても、最後の読み込みが戻す。
       if (focus) {
@@ -803,7 +805,7 @@
       }
       view.loadsInFlight++;
       try {
-        await loadAndRender();
+        await loadAndRender(auto);
       } finally {
         // 全部の読み込みが終わったら、完了の読み上げを待っていた呼び出しを再開する（あとから始まった読み込みがあれば、その終わりまで待たせる）。
         if (--view.loadsInFlight === 0) {
@@ -814,7 +816,7 @@
       }
     }
 
-    async function loadAndRender() {
+    async function loadAndRender(auto) {
       const token = ++view.loadToken;
       let read = null;
       let availability = { supported: true, reason: null };
@@ -824,10 +826,20 @@
       try { availability = await ipc.invoke('resident-agents:availability'); } catch (error) { availability = { supported: true, reason: null }; }
       try { states = await ipc.invoke('resident-agents:states'); } catch (error) { states = null; }
       if (token !== view.loadToken) return;
-      view.readError = typeof read?.error === 'string' && read.error ? read.error : '';
+      const error = typeof read?.error === 'string' && read.error ? read.error : '';
+      const drawn = view.loaded && !view.readError && view.definitions.length > 0;
+      // 自動の読み直しで読めなかったときは、描けているカードを残す（消すと、動いているペインを開けなくなる）。
+      if (!error || !auto || view.errorWanted || !drawn) view.readError = error;
+      view.errorWanted = false;
       // 読み取りに失敗したときは、定義が「0 件になった」のではなく「読めなかった」。前の一覧を残し、再開の待ちを消さない。
       // （画面はエラー文と「再読み込み」だけにする。）
-      if (!view.readError) view.definitions = Array.isArray(read?.agents) ? read.agents : [];
+      if (!error) {
+        const fresh = Array.isArray(read?.agents) ? read.agents : [];
+        // 'idle' は足りないカードを足すための読み直し。本体が調停していない定義の削除で、描いてあるカードを減らさない。
+        view.definitions = auto === 'idle' && drawn
+          ? [...view.definitions.map(old => fresh.find(agent => agent.id === old.id) || old), ...fresh.filter(agent => !view.definitions.some(old => old.id === agent.id))]
+          : fresh;
+      }
       view.availability = availability && typeof availability.supported === 'boolean' ? availability : { supported: true, reason: null };
       if (Array.isArray(states)) {
         const known = new Map();
@@ -873,7 +885,7 @@
       // 進行中の読み込みが全部終わるまで待つ。読み込みが失敗・例外で終わっても解決する。
       async whenLoadsSettled() { while (view.loadsInFlight > 0) await new Promise(resolve => view.loadWaiters.push(resolve)); },
       // 読み込みが進んでいなければ読み直す（定期報告ごとの知らせで重ねて読まない）。
-      reloadIfIdle() { if (!view.loadsInFlight) void load(); },
+      reloadIfIdle() { if (!view.loadsInFlight) void load({ auto: 'idle' }); },
       canOpenTermId(termId) { return canOpenTerm({ ...view, supported: supported() }, termId); },
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },

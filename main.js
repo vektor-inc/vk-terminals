@@ -563,9 +563,6 @@ let residentDefinitionsUnreadable = false;
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
 const residentReconcile = { revision: 0, cleanupPending: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
-const residentDefinitionsNotice = require('./utils/residentAgents').createDefinitionsNotice(() => {
-  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
-});
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
 // 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
 function recordResidentDefinitionsRead(state) {
@@ -576,14 +573,13 @@ function recordResidentDefinitionsRead(state) {
 }
 function observeResidentDefinitions(state) {
   if (recordResidentDefinitionsRead(state)) scheduleResidentRecovery(); // ランタイムより先に記録する（起動の途中はランタイムの参照が例外になる）。
-  residentDefinitionsNotice.observe(state); // 外で直した・戻した定義を、サイドバーの一覧にも読み直させる。
   residentRuntime?.observeDefinitions(state);
 }
 // 読み取りは保存や保護の判定の途中でも起きるため、回復の調停はその処理が終わってから、その時点の定義で行う。
 function scheduleResidentRecovery() {
   setImmediate(() => {
     const state = residentAgents.read();
-    if (!state.error) reconcileResidents({ state, recovered: true }); // また読めなければ記録に残り、次の回復で行う。
+    if (!state.error) reconcileResidents({ state, recovered: true, announce: true }); // また読めなければ記録に残り、次の回復で行う。
   });
 }
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
@@ -621,7 +617,7 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
 function notifyResidentDefinitionsChanged() {
-  residentDefinitionsNotice.request();
+  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
 }
 ipcMain.handle('resident-agents:availability', event => {
   assertResidentDefinitionSender(event);
@@ -4522,7 +4518,7 @@ function resetCompositionState() {
 }
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
-  if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
+  if (globalPlainMode) { reconcileResidents({ cleanup: true, announce: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
   const { createResidentFiles } = require('./utils/residentAgentFiles');
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
@@ -4631,7 +4627,7 @@ function startResidents() {
     handoff: createResidentHandoffDeps(),
   });
   residentAdapter.setRuntime(residentRuntime);
-  reconcileResidents({ cleanup: true });
+  reconcileResidents({ cleanup: true, announce: true });
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
     void residentPaneHandover.settle();
@@ -4642,6 +4638,7 @@ function startResidents() {
 }
 // 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
 // options.state を渡すと、その読み取りの結果を使う。回復の調停は recovered: true を渡す。
+// announce: true（起動時・回復の調停）は、手放しのあとにサイドバーへ一覧を読み直させる。画面の一覧は、本体が定義を調停したときだけ変える。
 function reconcileResidents(options) {
   const cleanup = options?.cleanup === true;
   const state = options?.state || residentAgents.read();
@@ -4657,6 +4654,7 @@ function reconcileResidents(options) {
     try {
       releaseUnownedResidentPanes(state.agents.map(agent => agent.id));
       residentReconcile.cleanupPending = false;
+      if (options?.announce === true) notifyResidentDefinitionsChanged();
     } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
   if (!residentRuntime) { done(); return; }

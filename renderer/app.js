@@ -6793,6 +6793,47 @@ async function demoteResidentPanes(termIds, cause) {
   schedulePaneLayoutSave();
 }
 
+// 本体が常駐エージェントとして引き継いだペインを、通常の並び・格納から外して常駐にする（demoteResidentPanes の逆）。
+// ここで反映できなければ何もしない。本体が、定期報告を見て知らせ直す。
+function adoptResidentPanes(termIds) {
+  if (!tree || !initialRenderDone || !Array.isArray(termIds)) return;
+  // 変換の途中は、どのペインの変換でも描き直さない。
+  if (workPaneCompositionActive || Object.values(terminals).some(t => t.composing)) return;
+  for (const termId of termIds.map(String)) {
+    const paneId = Object.keys(terminals).find(id => String(terminals[id]?.termId) === termId);
+    if (!paneId || terminals[paneId].resident || handingOverResidentPanes.has(termId)) continue;
+    adoptResidentPane(paneId);
+  }
+}
+
+// 入力中・拡大表示中のペインは、常駐の全面表示に切り替えて見せ続ける（打つ文字を別のペインへ届けない）。
+// 相談ルームの横に出しているペインは、その場所のまま常駐にする。
+function adoptResidentPane(paneId) {
+  flushPendingLayoutUpdate();
+  const t = terminals[paneId];
+  const typing = terminalPaneIdOfFocus() === paneId;
+  const inRoom = paneFocusMode?.room === true && paneFocusMode.selectedId === paneId;
+  const expanded = !!paneFocusMode && !paneFocusMode.resident && paneFocusMode.selectedId === paneId;
+  const focusedBefore = typing ? null : captureRenderFocus();
+  if (expanded) releaseNormalPaneFocusMode();
+  t.resident = true;
+  if (!inRoom) {
+    const inGrid = tree.order.includes(paneId);
+    removeFromPaneLayout(paneId);
+    if (inGrid && !paneFocusMode) resetGridSizing();
+  }
+  render();
+  updatePaneCloseLock(paneId);
+  residentSidebar?.sync();
+  if (!inRoom && (typing || expanded)) showResidentPane(paneId, { focus: typing, preserveSidebar: true });
+  else if (typing) focusPane(paneId);
+  else {
+    restoreRenderFocus(focusedBefore);
+    if (focusedBefore && isFocusLost()) focusAfterResidentHidden(residentSidebar?.agentIdForTermId(t.termId) || null);
+  }
+  requestAnimationFrame(() => fitAll());
+}
+
 // 並び・格納・表示モードの控えから、ペインの番号を取り除く。
 function removeFromPaneLayout(paneId) {
   const without = ids => (Array.isArray(ids) ? ids.filter(id => id !== paneId) : ids);
@@ -7194,7 +7235,7 @@ function fitAll() {
 // ウィンドウを閉じて作り直したときにも同じ並びで戻す（issue #649）。
 let paneLayoutSaveTimer = null;
 let initialRestorePending = true;
-let restoreWaitingUpdates = null; // 復元中に届いた入力待ちの指定（termId → 指定された項目）。
+let restoreWaitingUpdates = null; // 復元中に届いた入力待ち・ロックの指定（termId → 指定された項目）。
 function savePaneLayout() {
   if (!tree || !Array.isArray(tree.order)) return;
   const panes = Object.entries(terminals).map(([paneId, t]) => ({
@@ -11142,8 +11183,10 @@ setInterval(() => {
       // stashed: サイドバーへ格納中かどうか（issue #89）。外部監視ツール向けの新規フィールド。
       stashed: !!(tree && Array.isArray(tree.stashOrder) && tree.stashOrder.includes(paneId)),
       // lock: HTTP API POST /api/set-lock 由来の操作ロック状態。未設定は null（全許可）。
-      // 常駐の保護は、lock を持たなくても閉じられない状態として返す（以前と同じ値）。
-      lock: (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : (t.resident === true ? { close: false } : null),
+      // 常駐のペインは、lock が無くても、引き継ぐ前に付いた値があっても、閉じられないと返す。
+      lock: t.resident === true ? { close: false } : (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : null,
+      // 本体が引き継ぎの反映を確かめるための値。本体は外部へ公開しない。
+      resident: t.resident === true,
       // agentRoom（issue #58）: 解決済みのルーム状態 { name: state }。
       // agentroom 有効時のみ出力（モバイルページ等の将来連携用）。
       ...(agentRoomEnabled ? { agentRoom: resolveRoomAgents(t) } : {}),
@@ -11378,11 +11421,14 @@ VKIpc.on('terminal:set-status', (termId, waiting, suppressWaiting) => {
 // ─── Lock update from main (HTTP API POST /api/set-lock) ────────────────────
 // lock.close === false のときだけ閉じる操作を保護する。未設定/null は全許可。
 VKIpc.on('terminal:set-lock', (termId, lock) => {
+  const next = (lock && typeof lock.close === 'boolean') ? { close: lock.close } : null;
+  // 復元中はペインがまだ無いか、このあと保存値を戻すため、控えておいて作成時に適用する。
+  restoreWaitingUpdates?.set(termId, { ...restoreWaitingUpdates.get(termId), lock: next });
   const paneId = Object.keys(terminals).find(k => String(terminals[k]?.termId) === String(termId));
   if (!paneId) return;
   const t = terminals[paneId];
   if (!t) return;
-  t.lock = (lock && typeof lock.close === 'boolean') ? { close: lock.close } : null;
+  t.lock = next;
   updatePaneCloseLock(paneId);
   schedulePaneLayoutSave();
 });
@@ -11424,6 +11470,7 @@ const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTra
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
 VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
 VKIpc.on('resident-agents:demoted', (termIds, cause) => demoteResidentPanes(termIds, cause));
+VKIpc.on('resident-agents:adopted', termIds => adoptResidentPanes(termIds));
 VKIpc.on('resident-agents:pane-unconfirmed', count => showUnconfirmedResidentPanes(count));
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。

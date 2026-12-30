@@ -6,6 +6,8 @@
 - [ 不具合修正 ] 常駐エージェントの AI を起動し直している間に文字を打つと、コマンドとして実行されたり、新しい AI が起動しなかったりする問題を修正。打った文はペインの下の欄で預かります（[#840](https://github.com/vektor-inc/vk-terminals/issues/840)）
 - [ 不具合修正 ] 常駐エージェントの引き継ぎの間の端末への貼り付けと自動の返事の扱いを、起動し直しの間とそろえるように修正（[#840](https://github.com/vektor-inc/vk-terminals/issues/840)）
 - [ 不具合修正 ] 常駐エージェントのペインの案内や下の欄でボタン・入力欄を選んでいるときに、表示が切り替わると、キー入力がどこにも入らなくなる問題を修正（[#840](https://github.com/vektor-inc/vk-terminals/issues/840)）
+- [ 不具合修正 ] 常駐エージェントの定義ファイルを直接直したり戻したりすると、AI のペインが画面に出てこなかったり、閉じたあとも動き続けたりする問題を修正（[#741](https://github.com/vektor-inc/vk-terminals/issues/741)）
+- [ 不具合修正 ] ウィンドウを開き直している間に、API（`POST /api/set-lock`）で付けたペインのロックが反映されないことがある問題を修正（[#741](https://github.com/vektor-inc/vk-terminals/issues/741)）
 
 ## 1.122.0
 

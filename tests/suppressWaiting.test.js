@@ -25,7 +25,7 @@ function statusApi(body, windowOpen = true, overrides = {}) {
     reportedScreenSnapshots: new Map(), conditionalTerminalInput: { isCurrent: () => true },
     mergeAgentLifecycleStates: require('../utils/agentLifecycle').mergeAgentLifecycleStates,
     mergeConditionalScreenIdentifiers: require('../utils/conditionalTerminalInput').mergeConditionalScreenIdentifiers,
-    writeStateFile: () => {}, cachedStates: {}, acceptedWaitingByTermId: new Map(), publicPaneStates: status.publicPaneStates, ptys: new Map([['1', {}]]), win: windowOpen ? { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } } : null,
+    writeStateFile: () => {}, cachedStates: {}, acceptedWaitingByTermId: new Map(), isProtectedResidentPane: () => false, publicPaneStates: status.publicPaneStates, ptys: new Map([['1', {}]]), win: windowOpen ? { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } } : null,
     lastPaneLayout: { panes: [{ paneId: 'pane-1', termId: '1', suppressWaiting: true }] },
     applyPaneStateToLayout: require('../utils/windowLifecycle').applyPaneStateToLayout, saveHolderLayout: () => {} };
   const route = main.slice(main.indexOf("    if (req.method === 'POST' && url.pathname === '/api/set-status')"), main.indexOf('    // POST /api/set-lock'));

@@ -122,7 +122,6 @@ const PUBLIC_FILE_VALUES = [
   },
   // pk. で始まる値は公開用と決まっているため、パスを問わない。
   { host: /^api\.mapbox\.com$/, path: /^\//, name: 'access_token', value: /^pk\.[\w.-]+$/ },
-  { host: /^raw\.githubusercontent\.com$/, path: /^\/[^/]+\/[^/]+\/[^/]+\/./, name: 'token', value: /^[A-Z0-9]{20,}$/ },
   { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
   // 再生リスト、静的配信の動画と音声、字幕と文字起こし。
   { host: /^stream\.mux\.com$/, path: /^\/[^/]+(?:\.m3u8|\/[\w-]+\.(?:mp4|m4a)|\/text\/[^/]+\.(?:vtt|txt))$/, name: 'token', value: JWT_VALUE },

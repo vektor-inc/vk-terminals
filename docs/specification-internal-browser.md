@@ -229,7 +229,6 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
      - 次の値は、配信や公開のための値として残す。残すのは、公式の資料で配信用と確認でき、ホスト・パス・値の形からログイン用と見分けられる値だけで、見分けられない値は除く。そのため、独自のドメインで配信しているファイルなどを直接開いていたタブは、消した後に開けないことがある（元のページのリンクから開けば見られる）。いずれも、ホスト・パス・値の形がすべて合うクエリに限る。
        - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` で `alt=media` があるときの、UUID の形の `token`
        - `api.mapbox.com` の、`pk.` で始まる公開用の `access_token`（パスは問わない）
-       - `raw.githubusercontent.com` のファイルの、20 文字以上の英大文字と数字の `token`
        - `image.mux.com` の画像（`thumbnail`・`animated`・`storyboard`）と、`stream.mux.com` の `.m3u8`・`/<再生 ID>/<ファイル名>.mp4`・`.m4a`・`/<再生 ID>/text/<トラック ID>.vtt`・`.txt` の、JWT の形の `token`
        - `*.supabase.co` と `*.storage.supabase.co` の `/storage/v1/object/sign/…` と `/storage/v1/render/image/sign/…` の、JWT の形の `token`
    - 開き直す HTTP(S) の URL のパスからは、各区切りの `;jsessionid=…` の項目と、区切り全体が ASP.NET の Cookie を使わない形式（`(S(…))`・`(A(…))`・`(F(…))` とその組み合わせ）のものを除く。大文字と小文字は区別しない。`%3B` で符号化された `;` は項目の区切りとして扱わない。項目を除くと `.`・`..` になる区切りは `;` を残す。ほかの区切りの並びと符号化は変えない。

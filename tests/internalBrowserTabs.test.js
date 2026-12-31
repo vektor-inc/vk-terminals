@@ -1398,13 +1398,12 @@ const REOPEN_URL_TABLE = {
       [{ ...AWS_V2_TEMPORARY, Expires: 'never' }, 'X-Amz-Security-Token=1'],
     ].map(([params, extra]) => [`${SITE}/a?${joinParams(params)}&${extra}`, `${SITE}/a?${joinParams(params)}`]),
   ],
-  // 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
+  // 配信や公開のための値で、ログインの状態を持たないもの。
   '公開のファイルを開く値は残す': [
     [`${STORAGE_OBJECT}?alt=media&token=${UUID}`],
     [`${STORAGE_OBJECT}?alt=media&token=${UUID}&access_token=1`, `${STORAGE_OBJECT}?alt=media&token=${UUID}`],
     [`${MAP_IMAGE}?access_token=${MAP_TOKEN}`],
     [`${MAP_IMAGE}?access_token=${MAP_TOKEN}&token=1&logo=false`, `${MAP_IMAGE}?access_token=${MAP_TOKEN}&logo=false`],
-    [`${RAW_FILE}?token=${RAW_TOKEN}`],
     [`${MEDIA_IMAGE}?token=${JWT}`],
     [`https://image.mux.com/synthetic/animated.gif?token=${JWT}`],
     [`https://stream.mux.com/synthetic.m3u8?token=${JWT}`],
@@ -1436,10 +1435,7 @@ const REOPEN_URL_TABLE = {
     [`${MAP_IMAGE}?access_token=tk.synthetic`, MAP_IMAGE],
     [`${MAP_IMAGE}?access_token=synthetic`, MAP_IMAGE],
     [`${MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')}?access_token=${MAP_TOKEN}`, MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')],
-    [`${RAW_FILE}?token=ghp_synthetic`, RAW_FILE],
-    [`${RAW_FILE}?token=${HEX_KEY}`, RAW_FILE],
-    [`${RAW_FILE}?access_token=${RAW_TOKEN}`, RAW_FILE],
-    [`https://raw.githubusercontent.com/owner?token=${RAW_TOKEN}`, 'https://raw.githubusercontent.com/owner'],
+    [`${RAW_FILE}?token=${RAW_TOKEN}`, RAW_FILE],
     [`https://github.com/owner/repo/raw/main/a.png?token=${RAW_TOKEN}`, 'https://github.com/owner/repo/raw/main/a.png'],
     // 添付ファイル用の値は、通常どおり除く。
     [`${ATTACHMENT}?jwt=${JWT}`, ATTACHMENT],

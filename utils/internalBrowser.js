@@ -110,7 +110,9 @@ const SIGNED_QUERY_FORMS = [
   { fields: { 'key-pair-id': CDN_KEY_ID, policy: { test: isCdnPolicy }, signature: CDN_SIGNATURE } },
 ];
 
-// 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
+// 配信や公開のための値で、ログインの状態を持たないもの。
+// 足してよいのは、公式の資料で配信用と確認でき、ホスト・パス・値の形からログイン用と見分けられる値だけ。
+// 見分けられない値は足さない（独自のドメインの配信や、アカウント用と配信用が同じ形の値を含む）。
 // ホスト・パス・値の形がすべて合う場合に限り、name の項目を残す。
 const JWT_VALUE = /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/;
 const PUBLIC_FILE_VALUES = [
@@ -118,14 +120,8 @@ const PUBLIC_FILE_VALUES = [
     host: /^firebasestorage\.googleapis\.com$/, path: /^\/v0\/b\/[^/]+\/o\/[^/]+$/,
     name: 'token', value: UUID_VALUE, requires: ['alt', 'media'],
   },
-  // 地図の画像・タイル・スプライト・フォント。
-  ...[
-    /^\/styles\/v1\/[^/]+\/[^/]+\/static\//,
-    /^\/styles\/v1\/[^/]+\/[^/]+\/tiles\/(?:\d+\/)?\d+\/\d+\/\d+(?:@2x)?(?:\.\w+)?$/,
-    /^\/v4\/[^/]+\/\d+\/\d+\/\d+(?:@2x)?\.(?:grid\.json|vector\.pbf|mvt|webp|png(?:32|64|128|256)?|jpg(?:70|80|90)?)$/,
-    /^\/styles\/v1\/[^/]+\/[^/]+\/(?:[^/]+\/)?sprite(?:@[\d.]+x)?(?:\.(?:png|json))?$/,
-    /^\/fonts\/v1\/[^/]+\/[^/]+\/\d+-\d+\.pbf$/,
-  ].map(path => ({ host: /^api\.mapbox\.com$/, path, name: 'access_token', value: /^pk\.[\w.-]+$/ })),
+  // pk. で始まる値は公開用と決まっているため、パスを問わない。
+  { host: /^api\.mapbox\.com$/, path: /^\//, name: 'access_token', value: /^pk\.[\w.-]+$/ },
   { host: /^raw\.githubusercontent\.com$/, path: /^\/[^/]+\/[^/]+\/[^/]+\/./, name: 'token', value: /^[A-Z0-9]{20,}$/ },
   { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
   // 再生リスト、静的配信の動画と音声、字幕と文字起こし。

@@ -226,9 +226,9 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
      - `token`・`access_token`・`id_token`・`refresh_token`・`auth_token`・`oauth_token`・`id_token_hint`・`jwt`・`private_token`・`job_token`・`feed_token`・`jsessionid`・`PHPSESSID`・`CGISESSID`・`CFTOKEN`・`wstoken`・`X-Amz-Security-Token`・`zenid`・`osCsid`
      - `CFID` は、値が UUID の形（8-4-4-4-12 桁の 16 進数）のものがあるか、同じ並びに `CFTOKEN` がある場合に除く。それ以外は残す。
      - クエリの `sid` は、値が 32 桁の 16 進数の場合に除く。パスが `/secur/frontdoor.jsp` で終わる URL では、値の形を問わず除く。ほかの `sid` は残す。
-     - 次の値は、1 つのファイルや画像を開くための値として残す。いずれも、ホスト・パス・値の形がすべて合うクエリに限る。
+     - 次の値は、配信や公開のための値として残す。残すのは、公式の資料で配信用と確認でき、ホスト・パス・値の形からログイン用と見分けられる値だけで、見分けられない値は除く。そのため、独自のドメインで配信しているファイルなどを直接開いていたタブは、消した後に開けないことがある（元のページのリンクから開けば見られる）。いずれも、ホスト・パス・値の形がすべて合うクエリに限る。
        - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` で `alt=media` があるときの、UUID の形の `token`
-       - `api.mapbox.com` の地図の画像（`/styles/v1/…/…/static/…`）、タイル（`/styles/v1/…/…/tiles/…`、`/v4/<タイルセット>/<z>/<x>/<y>.<形式>`）、スプライト（`/styles/v1/…/…/sprite`）、フォント（`/fonts/v1/…/…/<範囲>.pbf`）の、`pk.` で始まる `access_token`
+       - `api.mapbox.com` の、`pk.` で始まる公開用の `access_token`（パスは問わない）
        - `raw.githubusercontent.com` のファイルの、20 文字以上の英大文字と数字の `token`
        - `image.mux.com` の画像（`thumbnail`・`animated`・`storyboard`）と、`stream.mux.com` の `.m3u8`・`/<再生 ID>/<ファイル名>.mp4`・`.m4a`・`/<再生 ID>/text/<トラック ID>.vtt`・`.txt` の、JWT の形の `token`
        - `*.supabase.co` と `*.storage.supabase.co` の `/storage/v1/object/sign/…` と `/storage/v1/render/image/sign/…` の、JWT の形の `token`

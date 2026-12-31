@@ -1419,6 +1419,13 @@ const REOPEN_URL_TABLE = {
     [`https://image.mux.com/synthetic/storyboard.vtt?format=webp&token=${JWT}`],
     [`https://image.mux.com/synthetic/storyboard.json?token=${JWT}`],
     ...MAP_FILES.map(file => [`${file}?access_token=${MAP_TOKEN}`]),
+    // 公開用のトークンは、パスを問わず残す。
+    ...[
+      '/v4/mapbox.terrain-rgb/1/0/0.pngraw', '/rasterarrays/v1/user.tileset/1/0/0.mrt', '/styles/v1/user/style.html',
+      '/styles/v1/user/style/wmts', '/styles/v1/user/style', '/v4/user.tileset.json', '/v4/user.tileset/tilequery/0,0.json',
+      '/v4/user.tileset/1/0/0', '/fonts/v1/user/Font/a.pbf', '/tokens/v2',
+    ].map(path => [`${MAPBOX}${path}?access_token=${MAP_TOKEN}`]),
+    [`${MAPBOX}/styles/v1/user/style.html?title=false&access_token=${MAP_TOKEN}#2/0/0`],
   ],
   '公開のファイルを開く値の条件に合わなければ除く': [
     [`${STORAGE_OBJECT}?token=${UUID}`, STORAGE_OBJECT],
@@ -1428,8 +1435,6 @@ const REOPEN_URL_TABLE = {
     [`${MAP_IMAGE}?access_token=sk.synthetic`, MAP_IMAGE],
     [`${MAP_IMAGE}?access_token=tk.synthetic`, MAP_IMAGE],
     [`${MAP_IMAGE}?access_token=synthetic`, MAP_IMAGE],
-    [`https://api.mapbox.com/styles/v1/user/style?access_token=${MAP_TOKEN}`, 'https://api.mapbox.com/styles/v1/user/style'],
-    [`https://api.mapbox.com/tokens/v2?access_token=${MAP_TOKEN}`, 'https://api.mapbox.com/tokens/v2'],
     [`${MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')}?access_token=${MAP_TOKEN}`, MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')],
     [`${RAW_FILE}?token=ghp_synthetic`, RAW_FILE],
     [`${RAW_FILE}?token=${HEX_KEY}`, RAW_FILE],
@@ -1451,9 +1456,23 @@ const REOPEN_URL_TABLE = {
     ]),
     [`${STREAM}/highest.mp4?token=synthetic`, `${STREAM}/highest.mp4`],
     ...MAP_FILES.map(file => [`${file}?access_token=sk.synthetic`, file]),
-    ...['/v4/user.tileset.json', '/v4/user.tileset/1/0/0', '/styles/v1/user/style/wmts', '/fonts/v1/user/Font/a.pbf']
-      .map(path => [`${MAPBOX}${path}?access_token=${MAP_TOKEN}`, MAPBOX + path]),
+    ...['/v4/user.tileset.json', '/styles/v1/user/style/wmts'].flatMap(path => [
+      // 公開用でない値と、同じ名前に公開用でない値が混じる形。
+      ...['sk.synthetic', 'tk.synthetic', 'synthetic'].map(value => [`${MAPBOX}${path}?access_token=${value}`, MAPBOX + path]),
+      [`${MAPBOX}${path}?access_token=${MAP_TOKEN}&access_token=sk.synthetic`, MAPBOX + path],
+    ]),
+    // ホストが違えば、公開用の形でも除く。
+    ...['https://events.mapbox.com', 'https://a.tiles.mapbox.com', SITE].map(origin => [
+      `${origin}/v4/user.tileset.json?access_token=${MAP_TOKEN}`, `${origin}/v4/user.tileset.json`,
+    ]),
     [`${STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')}?token=${JWT}`, STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')],
+  ],
+  // 独自のドメインの配信と、一覧に無い配信サービスの値は除く。
+  '一覧に無いホストの配信の値は除く': [
+    ...['/synthetic.m3u8', '/synthetic/thumbnail.png', '/storage/v1/object/sign/bucket/a.png', '/storage/v1/render/image/sign/bucket/a.png']
+      .map(path => [`${SITE}${path}?token=${JWT}`, `${SITE}${path}`]),
+    ...['https://static-map-tiles-api.arcgis.com/arcgis/rest/services/static-basemap-tiles-service/v1/arcgis/streets/static/tile/1/0/0']
+      .map(file => [`${file}?token=synthetic`, file]),
   ],
   '除かない形': siteRows([
     ['/a?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token'],

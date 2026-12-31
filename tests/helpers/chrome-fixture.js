@@ -6,7 +6,9 @@ const path = require('node:path');
 
 const PASSWORD = 'synthetic-chrome-password';
 const EPOCH_OFFSET = 11_644_473_600;
-const chromeTime = seconds => BigInt(Math.floor(seconds) + EPOCH_OFFSET) * 1_000_000n;
+// 秒の小数部は、マイクロ秒として残す。
+const chromeTime = seconds => BigInt(Math.floor(seconds) + EPOCH_OFFSET) * 1_000_000n
+  + BigInt(Math.round((seconds - Math.floor(seconds)) * 1e6));
 const future = () => Math.floor(Date.now() / 1000) + 86400;
 
 // macOS の Chrome と同じ方式で、合成した値を暗号化する。

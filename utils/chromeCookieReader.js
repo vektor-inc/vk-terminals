@@ -16,6 +16,7 @@ const VERSIONS = { 23: { hostHash: false }, 24: { hostHash: true } };
 const ENCRYPTION_PREFIX = 'v10';
 // Chromium の時刻（1601 年からのマイクロ秒）と UNIX 時刻の差（秒）。
 const CHROMIUM_EPOCH_OFFSET_SECONDS = 11_644_473_600;
+const CHROMIUM_EPOCH_OFFSET_MICROSECONDS = BigInt(CHROMIUM_EPOCH_OFFSET_SECONDS) * 1_000_000n;
 const PRIORITIES = { 0: 'Low', 1: 'Medium', 2: 'High' };
 // -1 と 3（廃止）は指定なし。
 const SAME_SITES = { '-1': undefined, 0: 'None', 1: 'Lax', 2: 'Strict', 3: undefined };
@@ -162,10 +163,13 @@ function createChromeCookieReader({ chromeDir }) {
     const file = cookieFile(profileId);
     if (!file) return { hostHash: false, sites: result };
     return withDatabase(file, (database, format) => {
+      // 更新時刻は、同じ秒の中の前後も分かるようにマイクロ秒で取り出す。Chromium の値のままでは
+      // 安全な整数の範囲を超えるため、UNIX 起点にする（記録の無い 0 は 0 のまま）。
       const select = database.prepare(`SELECT host_key AS host, name, path, value, encrypted_value AS encrypted,
         has_expires AS hasExpires, expires_utc / 1000000 - ${CHROMIUM_EPOCH_OFFSET_SECONDS} AS expires,
         is_secure AS secure, is_httponly AS httpOnly, priority, samesite, source_scheme AS sourceScheme,
-        source_port AS sourcePort, last_update_utc / 1000000 AS updated FROM cookies WHERE rowid = ?`);
+        source_port AS sourcePort, MAX(last_update_utc - ${CHROMIUM_EPOCH_OFFSET_MICROSECONDS}, 0) AS updated
+        FROM cookies WHERE rowid = ?`);
       for (const row of classify(database)) {
         const entry = result.get(row.site);
         if (!entry) continue;

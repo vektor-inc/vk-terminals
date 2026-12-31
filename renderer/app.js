@@ -850,7 +850,8 @@ const openInternalBrowserClearData = window.VKInternalBrowserClearData.createCle
 const openInternalBrowserImport = window.VKInternalBrowserImport.createImportDialog({
   document, focusTraps, escapeLayers,
   invoke: (...args) => VKIpc.invoke(...args),
-  openUrl: url => VKIpc.invoke('internal-browser:open-tab', url),
+  // 取り込んだログイン状態で表示するため、同じページのタブがあっても読み込む。
+  openUrl: url => VKIpc.invoke('internal-browser:open-tab', url, { reload: true }),
   maxTabs: () => internalBrowserMaxTabs,
   canRestoreFocus: element => canRestoreModalFocus(element),
 });

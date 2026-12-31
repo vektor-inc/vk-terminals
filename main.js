@@ -148,9 +148,10 @@ ipcMain.handle('internal-browser:tab-close', (event, tabId) => {
   return internalBrowser.closeTab(tabId);
 });
 // ペインの URL・issue タイトル・PR ボタンの「アプリ内で開く」。同じページのタブがあればそこへ切り替える。
-ipcMain.handle('internal-browser:open-tab', (event, url) => {
+// Chrome から取り込んだ結果の「開く」は、切り替えた先も読み込む（{ reload: true } だけを受け付ける）。
+ipcMain.handle('internal-browser:open-tab', (event, url, options) => {
   if (!isInternalBrowserSender(event) || !internalBrowser) return false;
-  return internalBrowser.openUrl(url);
+  return internalBrowser.openUrl(url, { reload: options?.reload === true });
 });
 // 新しいタブに「ホームを開く」を出すかどうか。押したときに開くページがあるかで決める。
 ipcMain.handle('internal-browser:home-available', (event) => {

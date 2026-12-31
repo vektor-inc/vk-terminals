@@ -671,9 +671,9 @@ for (const [title, site, cookies, expected] of [
   ['bot 対策の Cookie はホストの手がかりにしない', 'example.com',
     [httpOnly('.example.com', { name: '__cf_bm' }), httpOnly('.example.com', { name: '_cfuvid' }),
       httpOnly('app.example.com')], 'https://app.example.com/'],
-  ['bot 対策の Cookie は方式とポートの手がかりにしない', 'example.com',
+  ['方式は bot 対策の Cookie も含めて決め、手がかりに無い方式のポートは全体から選ぶ', 'example.com',
     [httpOnly('app.example.com', http(8080)), httpOnly('app.example.com', { name: '__cf_bm', sourcePort: 8443, updated: 2 })],
-    'http://app.example.com:8080/'],
+    'https://app.example.com:8443/'],
   ['HttpOnly が bot 対策の Cookie だけなら、ほかの Cookie を手がかりにする', 'example.com',
     [httpOnly('.example.com', { name: '__cf_bm' }), script('app.example.com')], 'https://app.example.com/'],
   ['bot 対策の Cookie だけならそれで決める', 'example.com',
@@ -688,11 +688,29 @@ for (const [title, site, cookies, expected] of [
   ['最後に更新した Cookie が既定のポートなら付けない', 'localhost',
     [httpOnly('localhost', http(3000)), httpOnly('localhost', { ...http(80), updated: 2 })], 'http://localhost/'],
   ['ポートが分からなければ付けない', 'localhost', [httpOnly('localhost', http(-1))], 'http://localhost/'],
-  ['手がかりでない Cookie のポートと方式は使わない', 'example.com',
+  ['手がかりに方式が一致するポートがあれば、ほかの Cookie のポートは使わない', 'example.com',
     [httpOnly('app.example.com'), script('app.example.com', { sourcePort: 8443, updated: 2 })], 'https://app.example.com/'],
   ['ほかのホストの方式は使わない', 'example.com',
     [httpOnly('app.example.com', http()), httpOnly('app.example.com', http()), httpOnly('admin.example.com')],
     'http://app.example.com/'],
+  ['方式は手がかりでない Cookie の保存元 https も含めて決める', 'example.com',
+    [httpOnly('app.example.com', http(8080)), script('app.example.com', { secure: false, sourcePort: 443 })],
+    'https://app.example.com/'],
+  ['方式は手がかりでない Cookie の Secure も含めて決める', 'example.com',
+    [httpOnly('app.example.com', http(8080)), script('app.example.com', { ...http(8080), secure: true })],
+    'https://app.example.com/'],
+  ['方式は選んだホストへ送られる親ドメインの Cookie も含めて決める', 'example.com',
+    [httpOnly('app.example.com', http()), script('.example.com')], 'https://app.example.com/'],
+  ['ほかのホストだけへ送られる Cookie は方式に使わない', 'example.com',
+    [httpOnly('app.example.com', http(8080)), script('www.example.com')], 'http://app.example.com:8080/'],
+  ['全体に Secure も保存元 https も無ければ http', 'example.com',
+    [httpOnly('app.example.com', unknown), script('app.example.com', http(8080))], 'http://app.example.com:8080/'],
+  ['手がかりの方式にポートが無ければ全体から選ぶ', 'example.com',
+    [httpOnly('app.example.com', { sourcePort: -1 }), script('app.example.com', { sourcePort: 8443 })],
+    'https://app.example.com:8443/'],
+  ['ループバックの方式は手がかりで決める', 'localhost',
+    [httpOnly('localhost', { ...http(3000), secure: true }), script('localhost', { sourcePort: 8443, updated: 2 })],
+    'http://localhost:3000/'],
   ['IPv4 アドレス', '192.168.0.10', [httpOnly('192.168.0.10', http(8080))], 'http://192.168.0.10:8080/'],
   ['IPv6 の http', '[::1]', [httpOnly('[::1]', http(3000))], 'http://[::1]:3000/'],
   ['IPv6 の https', '[::1]', [httpOnly('[::1]')], 'https://[::1]/'],
@@ -725,3 +743,62 @@ test('「開く」は取り込んだ Cookie に合うアドレスを返し、取
   // 画面へ渡すのはアドレスだけで、Cookie の属性は渡さない。
   for (const item of result.results) assert.deepEqual(Object.keys(item).sort(), ['excluded', 'site', 'status', 'url']);
 });
+
+// 取り込めたと確かめたサイトだけ、取り込んだ Cookie からアドレスを決める。
+const rejectToken = params => (params.name === 'token' ? { success: false } : null);
+const failFlush = async () => { throw new Error('synthetic flush'); };
+const SITE = 'https://example.com/';
+for (const [title, options, status, url] of [
+  ['取り込めた', {}, 'imported', 'https://app.example.com:8443/'],
+  ['登録に失敗して元に戻した', { hooks: { 'Network.setCookie': rejectToken } }, 'failed', SITE],
+  ['元に戻せたと確かめられない', { hooks: { 'Network.setCookie': () => ({ success: false }) } }, 'restore-failed', SITE],
+  ['有効な Cookie が無い', { expired: true }, 'no-cookies', SITE],
+  ['復号できない', { row: { encrypted: encrypt('chrome-secret', 'app.example.com', { hashedHost: 'other.com' }) } }, 'failed', SITE],
+  ['取り込みの保存を確認できない', { flushStore: failFlush }, 'save-unconfirmed', SITE],
+  ['元に戻した内容の保存を確認できない',
+    { hooks: { 'Network.setCookie': rejectToken }, flushStore: failFlush }, 'restore-unconfirmed', SITE],
+]) {
+  test(`結果の「開く」のアドレス: ${title}`, async t => {
+    const { row, expired, ...rest } = options;
+    const chrome = [{ host: 'app.example.com', name: 'token', sourcePort: 8443,
+      expires: Math.floor(Date.now() / 1000) + 60, ...row }];
+    // 確認の後に時計を進め、登録の予定が空になる状況を作る。
+    const { run } = setup(t, { chrome, ...rest,
+      ...(expired ? { confirm: async () => { advance(t, 120); return true; } } : {}) });
+    const [item] = (await run(['example.com'])).results;
+    assert.deepEqual([item.status, item.url], [status, url]);
+  });
+}
+
+test('未着手のサイトの「開く」は、サイト名のホストを開く', async t => {
+  const chrome = [{ host: 'app.example.com', name: 'token' }, { host: 'accounts.google.com', name: 'login', sourcePort: 8443 }];
+  const { run } = setup(t, { chrome, hooks: { 'Network.setCookie': () => ({ success: false }) } });
+  const result = await run(['example.com', 'google.com']);
+  assert.deepEqual(Object.fromEntries(result.results.map(item => [item.site, [item.status, item.url]])), {
+    'example.com': ['restore-failed', SITE], 'google.com': ['failed', 'https://google.com/'],
+  });
+});
+
+// 同じ秒の中の更新も、1 秒より細かい更新時刻で前後を決める。
+const SAME_SECOND = [{ updated: 100.000001 }, { updated: 100.000002 }];
+for (const [title, order] of [['古い行が先', [0, 1]], ['新しい行が先', [1, 0]]]) {
+  test(`同じ秒の更新は、ポートの選択で新しい方を使う: ${title}`, async t => {
+    const rows = [
+      { host: 'localhost', name: 'a', secure: false, sourceScheme: 1, sourcePort: 3000, ...SAME_SECOND[0] },
+      { host: 'localhost', name: 'b', secure: false, sourceScheme: 1, sourcePort: 5173, ...SAME_SECOND[1] },
+    ];
+    const { run } = setup(t, { chrome: order.map(index => rows[index]) });
+    const [item] = (await run(['localhost'])).results;
+    assert.equal(item.url, 'http://localhost:5173/');
+  });
+
+  test(`同じ秒の更新は、重複の整理で新しい方を使う: ${title}`, async t => {
+    const rows = [
+      { host: 'example.com', name: 'token', value: 'chrome-secret-older', ...SAME_SECOND[0] },
+      { host: 'example.com', name: 'token', value: 'chrome-secret-newer', sourceScheme: 1, ...SAME_SECOND[1] },
+    ];
+    const { run, jar } = setup(t, { chrome: order.map(index => rows[index]) });
+    assert.equal((await run(['example.com'])).results[0].status, 'imported');
+    assert.equal(jar.all().find(cookie => cookie.name === 'token').value, 'chrome-secret-newer');
+  });
+}

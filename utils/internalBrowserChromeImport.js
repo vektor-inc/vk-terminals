@@ -55,11 +55,12 @@ function isRestored(current, saved) {
  * @param {string} site
  * @param {object[]} cookies 取り込む Cookie（同じ名前・ドメイン・パスは 1 件）
  * @param {Function} flush 保存ファイルへの書き込み。拒否か時間切れなら reject する
+ * @param {Function} [onImported] imported を返すときに、登録した予定の一覧を渡す
  * @returns {Promise<'imported'|'no-cookies'|'failed'|'restore-failed'|'save-unconfirmed'|'restore-unconfirmed'>}
  *   no-cookies と failed は元のまま、restore-failed は元に戻せたと確かめられない。
  *   save-unconfirmed は取り込んだ内容、restore-unconfirmed は元の内容と一致したが、保存を確認できない
  */
-async function replaceSiteCookies(send, site, cookies, flush) {
+async function replaceSiteCookies(send, site, cookies, flush, onImported) {
   let saved;
   try { saved = await siteCookies(send, site); }
   catch (_) { return 'failed'; }
@@ -90,7 +91,9 @@ async function replaceSiteCookies(send, site, cookies, flush) {
     const matched = current.length === planned.length
       && planned.every(cookie => current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
     if (!matched) throw new Error('cookie mismatch');
-    return persisted ? 'imported' : 'save-unconfirmed';
+    if (!persisted) return 'save-unconfirmed';
+    onImported?.(planned);
+    return 'imported';
   } catch (_) {
     try {
       await removeCookies(write, await siteCookies(send, site));
@@ -164,37 +167,42 @@ const isLoopback = host => host === 'localhost' || host.endsWith('.localhost') |
  * 結果の「開く」が開くアドレス。取り込んだ Cookie が使われるホストの先頭のページにする。
  *
  * @param {string} site
- * @param {object[]} cookies 取り込む Cookie。無ければサイト名から決める
+ * @param {object[]} cookies 取り込んだ Cookie。無ければサイト名から決める
  * @returns {string}
  */
 function siteUrl(site, cookies = []) {
-  // ログインに使われることが多い HttpOnly を手がかりにする。解析用の Cookie に引かれないようにする。
+  // ホストは、ログインに使われることが多い HttpOnly を手がかりにする。解析用の Cookie に引かれないようにする。
   const others = cookies.filter(cookie => !BOT_COOKIE_NAMES.includes(cookie.name));
   const usable = others.length ? others : cookies;
   const httpOnly = usable.filter(cookie => cookie.httpOnly);
   const clues = httpOnly.length ? httpOnly : usable;
-  const sentTo = host => clues.filter(cookie => isSentTo(cookie.domain, host));
+  const sentTo = (list, host) => list.filter(cookie => isSentTo(cookie.domain, host));
   let host = site;
-  if (clues.length && !sentTo(site).length) {
+  if (clues.length && !sentTo(clues, site).length) {
     // 送られる Cookie が多いホスト、同数なら短いホスト名、それも同じなら名前順。
     [{ name: host }] = [...new Set(clues.map(cookie => cookie.domain.replace(/^\./, '')))]
-      .map(name => ({ name, count: sentTo(name).length }))
+      .map(name => ({ name, count: sentTo(clues, name).length }))
       .sort((a, b) => b.count - a.count || a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
   }
-  const sent = sentTo(host);
+  // 通信方式は、選んだホストで使う取り込み済みの Cookie 全体で決める。
+  // ループバックは、開発サーバーを http で開けるように、手がかりで決める。
+  const sent = sentTo(cookies, host);
+  const sentClues = sentTo(clues, host);
+  const judged = isLoopback(host) ? sentClues : sent;
   // IP アドレスや 1 語のホスト名は、方式の手がかりが無ければ http で開く。
   const local = !host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host);
-  const hasSource = scheme => sent.some(cookie => cookie.sourceScheme === scheme);
-  let secure = hasSource('Secure') || sent.some(cookie => cookie.secure);
+  const hasSource = scheme => judged.some(cookie => cookie.sourceScheme === scheme);
+  let secure = hasSource('Secure') || judged.some(cookie => cookie.secure);
   if (!hasSource('Secure')) {
     // ループバックは、Secure の有無より保存元の http を優先する。
     if (hasSource('NonSecure')) secure = secure && !isLoopback(host);
     else secure = secure || !local;
   }
-  // ポートは、開く方式と同じ保存元のうち、最後に更新した Cookie のものを使う。
-  const [latest] = sent
-    .filter(cookie => cookie.sourceScheme === (secure ? 'Secure' : 'NonSecure') && cookie.sourcePort > 0)
-    .sort((a, b) => b.updated - a.updated);
+  // ポートは、開く方式と同じ保存元のうち、最後に更新した Cookie のものを使う。手がかりに無ければ全体から選ぶ。
+  const source = secure ? 'Secure' : 'NonSecure';
+  const withPort = list => list.filter(cookie => cookie.sourceScheme === source && cookie.sourcePort > 0);
+  const fromClues = withPort(sentClues);
+  const [latest] = (fromClues.length ? fromClues : withPort(sent)).sort((a, b) => b.updated - a.updated);
   const port = latest && latest.sourcePort !== (secure ? 443 : 80) ? `:${latest.sourcePort}` : '';
   return `${secure ? 'https' : 'http'}://${host}${port}/`;
 }
@@ -254,6 +262,8 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
       const results = [];
       for (const plan of plans) {
         let { status } = plan;
+        // 「開く」のアドレスに使うのは、取り込めたと確かめたサイトの、登録した Cookie だけ。
+        let importedCookies = [];
         // 中止は、サイトの区切りで行う（書き換え中のサイトは最後まで進める）。
         if (!status && (stopped || job.signal.aborted)) {
           status = 'failed';
@@ -268,11 +278,11 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
               stopped = true;
               throw error;
             }
-          });
+          }, registered => { importedCookies = registered; });
           // 元に戻せなかったときは、残りのサイトを書き換えない。
           if (status === 'restore-failed' || writeUnknown()) stopped = true;
         }
-        const url = siteUrl(plan.site, plan.cookies?.filter(isAlive));
+        const url = siteUrl(plan.site, importedCookies);
         results.push({ site: plan.site, status, excluded: plan.excluded, url });
       }
       // 書き込みの結果が分からないときは、アプリの再起動まで通信が止まる。

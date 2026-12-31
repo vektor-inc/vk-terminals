@@ -43,8 +43,12 @@ async function start({ extra = 0 } = {}) {
     // 専用セッションの https はアプリ内で応答し、OS 標準のメニューは最初の項目、確認は「取り込む」を選んだことにする。
     await launched.app.evaluate(async ({ session, Menu, dialog }, partition) => {
       const target = session.fromPartition(partition);
-      target.protocol.handle('https', () => new Response('<!doctype html><title>取り込み先</title>',
-        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+      global.__pageRequests = 0;
+      target.protocol.handle('https', request => {
+        if (request.url === 'https://example.com/') global.__pageRequests++;
+        return new Response('<!doctype html><title>取り込み先</title>',
+          { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      });
       await target.cookies.set({ url: 'https://example.com/', name: 'previous', value: 'synthetic',
         expirationDate: Math.floor(Date.now() / 1000) + 3600 });
       Menu.prototype.popup = function popup() {
@@ -70,8 +74,8 @@ const cookieKeys = app => app.evaluate(async ({ session }, partition) => (
 
 // モーダルの名前は段階の見出しで変わるため、段階をまたいで同じ要素を指す Locator を返し、段階は見出しで確かめる。
 const heading = (dialog, name) => dialog.getByRole('heading', { name, exact: true });
-async function openImport(win) {
-  await win.locator('#internal-browser-toggle').click();
+async function openImport(win, { sidebarOpen = false } = {}) {
+  if (!sidebarOpen) await win.locator('#internal-browser-toggle').click();
   await win.getByRole('button', { name: MENU_NAME }).click();
   const dialog = win.locator('.chrome-import-modal');
   await expect(heading(dialog, IMPORT_TITLE)).toBeVisible();
@@ -106,8 +110,14 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
   try {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
     expect(await chips(app, true)).toEqual(['example.com previous=synthetic-chip']);
+    // @step アプリ内ブラウザで、取り込むサイトのページを開いておく
+    await win.locator('#internal-browser-toggle').click();
+    const address = win.getByRole('textbox', { name: 'URL または検索語を入力' });
+    await address.fill('https://example.com/#/login');
+    await address.press('Enter');
+    await expect.poll(() => app.evaluate(() => global.__pageRequests)).toBe(1);
     // @step アプリ内ブラウザの「⋯」から取り込む画面を開く
-    const dialog = await openImport(win);
+    const dialog = await openImport(win, { sidebarOpen: true });
     // @check メニューは「取り込む」「消す」の順で、どのサイトも選ばれていない
     expect(await app.evaluate(() => global.__menuLabels))
       .toEqual(['Chrome のログイン状態を取り込む…', 'アプリ内ブラウザのログイン情報を消す…']);
@@ -137,10 +147,11 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
 
     // @step 「開く」を押す
     await dialog.getByRole('button', { name: 'example.com を開く' }).click();
-    // @check 画面が閉じ、そのサイトがアプリ内ブラウザで開く
+    // @check 画面が閉じ、開いていたタブで、そのサイトが読み直される
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
       .some(contents => contents.getURL() === 'https://example.com/'))).toBe(true);
+    await expect.poll(() => app.evaluate(() => global.__pageRequests)).toBe(2);
   } finally {
     await close();
   }

@@ -121,6 +121,18 @@ test('復号して属性を引き継ぐ。版 24 はホスト名の一致を確�
   assert.throws(() => toCookie(row, deriveCookieKey('wrong'), hostHash), failed);
 });
 
+test('更新時刻はマイクロ秒で読み、記録の無い行は 0 にする', async t => {
+  const { reader, file } = setup(t, one([
+    { host: 'a.example', name: 'a', updated: 100.000001 }, { host: 'a.example', name: 'b' },
+  ]));
+  const { DatabaseSync } = require('node:sqlite');
+  const database = new DatabaseSync(file);
+  database.exec("UPDATE cookies SET last_update_utc = 0 WHERE name = 'b'");
+  database.close();
+  const { sites } = await reader.readCookies('Default', ['a.example']);
+  assert.deepEqual(sites.get('a.example').rows.map(row => row.updated), [100000001, 0]);
+});
+
 test('版 23 はハッシュの無い値を読み、知らない版は読まない', async t => {
   const { reader } = setup(t, one([{ host: 'a.example', name: 'id', value: 'synthetic-23' }], { version: 23 }));
   const { hostHash, sites } = await reader.readCookies('Default', ['a.example']);

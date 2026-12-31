@@ -25,6 +25,19 @@ const isSameDocumentUrl = (left, right) => {
   }
 };
 
+// URL に書かれたユーザー名とパスワードを除く。どちらも無い URL と HTTP(S) 以外は、文字列を変えずに返す。
+function removeUrlUserInfo(url) {
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol) || (!parsed.username && !parsed.password)) return url;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href;
+  } catch (_error) {
+    return url;
+  }
+}
+
 /**
  * タブ 1 つ分のページ（WebContentsView 1 つ）と、その表示状態・遷移の追跡を作る。
  * 表示位置・表示可否・セッション単位の検査はタブ全体の管理層（createInternalBrowser）が持つ。
@@ -827,8 +840,11 @@ function createBrowserTab(id, host) {
     const requestId = pending ? navigationRequestId ?? undefined : undefined;
     // 消す直前に表示していたページを開き直す。表示が切り替わる前の URL 指定の読み込みは、その指定先にする。
     // 表示したページがまだ無いタブは、読み込み先を開き直す。
-    const url = (isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
-      || getTabUrl() || (pending ? activeLoad.url : '');
+    const url = removeUrlUserInfo((isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
+      || getTabUrl() || (pending ? activeLoad.url : ''));
+    // 使い方ガイドの戻る・進むの行き先は、開き直すページへ持ち越さない。
+    helpReturnUrl = '';
+    helpForwardUrl = '';
     destroy();
     navigationReady = null;
     navigationInitialized = false;

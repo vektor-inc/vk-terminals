@@ -1056,3 +1056,68 @@ test('共有の取得待ちのタブを閉じたら読み込まず、残った�
   assert.equal(states().slice(sent).every(state => state.tabId === other), true);
   assert.deepEqual(endings(states(), 6), ['completed']);
 });
+
+test('開き直す URL からユーザー名とパスワードを除く（自動の開き直しと手動の再読み込み）', async () => {
+  const withUserInfo = 'https://user:secret@example.com/a?mail=a@example.com#top';
+  const expected = 'https://example.com/a?mail=a@example.com#top';
+  const cases = {
+    表示したページ: async ({ browser, page }) => {
+      browser.navigate(withUserInfo, false, 5);
+      await page().complete(withUserInfo);
+    },
+    読み込み中のページ: async ({ browser }) => {
+      browser.navigate(withUserInfo, false, 5);
+      await flushBrowserLoads();
+    },
+    表示できなかったページ: async ({ browser, page }) => {
+      browser.navigate(withUserInfo, false, 5);
+      await page().fail(-105, withUserInfo);
+    },
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    for (const reload of [false, true]) {
+      const context = suspendable();
+      const { browser, states, suspend, resume, page } = context;
+      await prepare(context);
+      const sent = states().length;
+      suspend();
+      // 閉じている間の手動の再読み込みでも、同じ URL を使う。
+      if (reload) assert.equal(browser.action('reload'), true, name);
+      await resume();
+      assert.equal(page().requestedUrl, expected, name);
+      assert.equal(browser.getTabsState().tabs[0].url, expected, name);
+      assert.equal(states().slice(sent).some(state => [state.url, state.pendingUrl, state.failedUrl]
+        .some(url => url.includes('secret'))), false, name);
+    }
+  }
+});
+
+test('ユーザー名もパスワードも無い URL は、文字列を変えずに開き直す', async () => {
+  for (const url of ['https://EXAMPLE.com', 'https://example.com:443/a b?mail=a@example.com']) {
+    const context = suspendable();
+    context.browser.navigate(url, false, 5);
+    await flushBrowserLoads();
+    assert.equal(await reopenedUrl(context), url);
+  }
+});
+
+test('使い方ガイドの戻り先と進み先は、開き直したページへ持ち越さない', async () => {
+  for (const reload of [false, true]) {
+    const { browser, states, suspend, resume, page } = await opened();
+    const loadURL = page().loadURL;
+    page().loadURL = async url => {
+      if (url === 'about:blank') return loadURL(url);
+      page().setDocumentUrl(url);
+      page().emit('did-finish-load');
+    };
+    await browser.openHelp();
+    assert.equal(states().at(-1).canGoBack, true);
+    suspend();
+    if (reload) assert.equal(browser.action('reload'), true);
+    await resume();
+    assert.deepEqual([states().at(-1).canGoBack, states().at(-1).canGoForward], [false, false]);
+    assert.equal(browser.action('back'), false);
+    assert.equal(browser.action('forward'), false);
+    browser.destroy();
+  }
+});

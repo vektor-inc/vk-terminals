@@ -43,21 +43,27 @@ async function start(prefix) {
 
 const inPage = (app, code) => app.evaluate(({ webContents }, script) => webContents.getAllWebContents()
   .find(contents => contents.getURL().startsWith('https://login.example/')).executeJavaScript(script), code);
-// ページの要素の中央を実際にクリックして、文字を打つ。
+// ページの入力欄の中央を実際にクリックして、文字を打つ。
+// 負荷が高いと打った文字が入力欄に届かないことがあるため、届くまで空にしてから打ち直す。
 async function typeInPage(app, selector, text) {
+  const input = `document.querySelector(${JSON.stringify(selector)})`;
   const point = await inPage(app, `(() => {
-    const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    const box = ${input}.getBoundingClientRect();
     return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
   })()`);
-  await app.evaluate(({ webContents }, { x, y, characters }) => {
+  const send = (events) => app.evaluate(({ webContents }, list) => {
     const contents = webContents.getAllWebContents()
       .find(candidate => candidate.getURL().startsWith('https://login.example/'));
     contents.focus();
-    for (const type of ['mouseDown', 'mouseUp']) contents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1 });
-    for (const keyCode of characters) {
-      for (const type of ['keyDown', 'char', 'keyUp']) contents.sendInputEvent({ type, keyCode });
-    }
-  }, { ...point, characters: [...text] });
+    for (const event of list) contents.sendInputEvent(event);
+  }, events);
+  await expect(async () => {
+    await inPage(app, `${input}.value = ''; true`);
+    await send(['mouseDown', 'mouseUp'].map(type => ({ type, ...point, button: 'left', clickCount: 1 })));
+    await expect.poll(() => inPage(app, `document.activeElement === ${input}`), { timeout: 1000 }).toBe(true);
+    await send([...text].flatMap(keyCode => ['keyDown', 'char', 'keyUp'].map(type => ({ type, keyCode }))));
+    await expect.poll(() => inPage(app, `${input}.value`), { timeout: 1000 }).toBe(text);
+  }).toPass({ timeout: 15_000 });
 }
 
 const cookieNames = app => app.evaluate(async ({ session }, partition) => (
@@ -136,7 +142,6 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
     // 離脱確認は、利用者がページを操作した後にだけ出る。入力欄を実際にクリックして文字を打つ。
     await typeInPage(app, 'input', 'draft');
     await expect.poll(() => inPage(app, 'navigator.userActivation.hasBeenActive')).toBe(true);
-    await expect.poll(() => inPage(app, 'document.querySelector("input").value')).toBe('draft');
 
     // @step タブの行の「⋯」を押す
     await win.getByRole('button', { name: MENU_NAME }).click();

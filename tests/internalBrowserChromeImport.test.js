@@ -204,6 +204,7 @@ test('元に戻せないときは、そのことを返し、残りのサイト�
   const { run, jar } = setup(t, { hooks: { 'Network.setCookie': () => ({ success: false }) } });
   const result = await run(['example.com', 'google.com']);
   assert.deepEqual(statuses(result), { 'example.com': 'restore-failed', 'google.com': 'failed' });
+  assert.equal(result.interrupted, true);
   assert.equal(jar.writes.filter(([method, params]) => method === 'Network.setCookie' && hostOf(params).includes('google')).length, 0);
 });
 
@@ -214,6 +215,8 @@ test('書き込みが返らないときは、再起動まで通信を待たせ�
   const result = await run(['example.com']);
   assert.deepEqual(statuses(result), { 'example.com': 'restore-failed' });
   assert.equal(result.restart, true);
+  // 残りのサイトが無ければ、中断とは返さない。
+  assert.equal(result.interrupted, undefined);
   assert.equal(data.requestGuard.stalled(), 'restart');
   assert.ok(data.requestGuard.pending());
   assert.deepEqual(await run(['google.com']), { ok: false, reason: 'restart' });
@@ -372,7 +375,8 @@ test('名前・ドメイン・パスが同じで区切りだけが違う Cookie 
 // 合成した Cookie で、1 サイトの置き換えだけを呼ぶ。
 const planned = (name, expires = future()) => appCookie('example.com', name, { value: `chrome-secret-${name}`, expires });
 const unpartitioned = jar => sorted(jar.all().filter(cookie => !cookie.partitionKey && cookie.domain.endsWith('example.com')));
-const replace = (jar, cookies) => replaceSiteCookies((method, params) => jar.send(method, params), 'example.com', cookies);
+const replace = (jar, cookies, flush = async () => {}) => (
+  replaceSiteCookies((method, params) => jar.send(method, params), 'example.com', cookies, flush));
 // 時計を進める。期限切れの判定が、途中で変わる状況を作る。
 const advance = (t, seconds) => {
   const later = Date.now() + seconds * 1000;
@@ -484,7 +488,9 @@ test('書き換えの命令が返らなくても、打ち切りで終了の待�
   const done = run(['example.com', 'google.com']);
   await started.promise;
   await data.stopImport();
-  assert.deepEqual(statuses(await done), { 'example.com': 'restore-failed', 'google.com': 'failed' });
+  const result = await done;
+  assert.deepEqual(statuses(result), { 'example.com': 'restore-failed', 'google.com': 'failed' });
+  assert.equal(result.interrupted, true);
 });
 
 // 開いているページの document.cookie のように、通信を通らずに 1 件が足される状況を作る。
@@ -524,6 +530,7 @@ for (const [title, flushStore] of [
       const { run, jar } = setup(t, { hooks, flushStore, importCommandTimeoutMs: 30 });
       const result = await run(['example.com', 'google.com']);
       assert.deepEqual(statuses(result), { 'example.com': expected, 'google.com': 'failed' }, expected);
+      assert.equal(result.interrupted, true);
       assert.equal(jar.writes.some(([method, params]) => method === 'Network.setCookie' && hostOf(params).includes('google')), false);
     }
   });
@@ -540,4 +547,72 @@ test('何も書き換えていないサイトは、保存の確認をせず、�
   const result = await run(['example.com', 'google.com']);
   assert.deepEqual(statuses(result), { 'example.com': 'failed', 'google.com': 'imported' });
   assert.equal(flushes, 1);
+});
+
+// 保存の書き込みを待つ間に、開いているページが 1 件を足す。reject が true なら、その後に書き込みを拒否する。
+const injectingFlush = (jar, plan) => {
+  let flushes = 0;
+  const flush = async () => {
+    const { add, reject } = plan[flushes++] ?? {};
+    if (add) await inject(jar);
+    if (reject) throw new Error('synthetic flush');
+  };
+  return { flush, count: () => flushes };
+};
+
+test('登録後の保存を待つ間に Cookie が足されたら、取り込んだことにせず元に戻す', async () => {
+  for (const [plan, expected] of [
+    [[{ add: true }], 'failed'],
+    // 登録後の保存を確認できなくても、混ざっていれば元に戻す。戻した内容の保存の結果で返し分ける。
+    [[{ add: true, reject: true }], 'failed'],
+    [[{ add: true, reject: true }, { reject: true }], 'restore-unconfirmed'],
+  ]) {
+    const jar = createJar(APP, {});
+    const before = unpartitioned(jar);
+    const { flush, count } = injectingFlush(jar, plan);
+    assert.equal(await replace(jar, [planned('token')], flush), expected);
+    assert.deepEqual(unpartitioned(jar), before);
+    assert.equal(count(), 2);
+  }
+});
+
+test('元に戻した後の保存を待つ間に Cookie が足されたら、元に戻せたことにしない', async () => {
+  for (const reject of [false, true]) {
+    const jar = createJar(APP, { 'Network.setCookie': params => (params.name === 'token' ? { success: false } : null) });
+    const { flush, count } = injectingFlush(jar, [{ add: true, reject }]);
+    assert.equal(await replace(jar, [planned('token')], flush), 'restore-failed');
+    assert.equal(count(), 1);
+  }
+});
+
+test('保存を終えた後の読み戻しを最後の照合にし、保存は 1 回だけ行う', async () => {
+  const order = [];
+  const jar = createJar(APP, { 'Network.getAllCookies': () => { order.push('read'); } });
+  assert.equal(await replace(jar, [planned('token')], async () => { order.push('flush'); }), 'imported');
+  assert.deepEqual(order.slice(-2), ['flush', 'read']);
+  assert.equal(order.filter(step => step === 'flush').length, 1);
+});
+
+test('取り込みの前に Cookie の暗号化を使えることを確かめ、使えなければ何も書き換えない', async t => {
+  for (const isEncryptionAvailable of [
+    async () => false,
+    () => false,
+    async () => { throw new Error('synthetic probe'); },
+    () => { throw new Error('synthetic probe'); },
+  ]) {
+    const { run, jar, confirms, keys } = setup(t, { isEncryptionAvailable });
+    assert.deepEqual(await run(['example.com']), { ok: false, reason: 'encryption-unavailable' });
+    assert.deepEqual([jar.writes, confirms.length, keys.length], [[], 0, 0]);
+  }
+});
+
+test('暗号化の確認中に終了すると、確認を出さずに中止する', async t => {
+  const gate = deferred();
+  const { run, data, confirms, jar } = setup(t, { isEncryptionAvailable: () => gate.promise });
+  const done = run(['example.com']);
+  await tick();
+  await data.stopImport();
+  gate.resolve(true);
+  assert.deepEqual(await done, { ok: false, reason: 'cancelled' });
+  assert.deepEqual([confirms.length, jar.writes], [0, []]);
 });

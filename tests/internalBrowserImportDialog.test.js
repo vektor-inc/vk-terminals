@@ -13,7 +13,7 @@ const SITES = { ok: true, sites: [
   { site: 'example.com', caution: null, inApp: true, open: false },
   { site: 'google.com', caution: 'sso', inApp: false, open: false },
 ] };
-const result = statuses => ({ ok: true, results: Object.entries(statuses)
+const result = (statuses, extra = {}) => ({ ok: true, ...extra, results: Object.entries(statuses)
   .map(([site, status]) => ({ site, status, url: `https://${site}/` })) });
 
 function setup({ profiles = PROFILES, sites = [SITES], imports = [], opened = [{ result: 'opened' }] } = {}) {
@@ -312,11 +312,14 @@ test('一覧が古くなった失敗では、取り込み直さずに読み直�
 });
 
 test('押し直しても直らない失敗では、主ボタンも macOS の確認の手順も出さない', async () => {
-  for (const reason of ['unsupported', 'restart', 'storage']) {
+  for (const reason of ['unsupported', 'restart', 'storage', 'encryption-unavailable']) {
     const { $, button, text } = await failImport(reason);
     assert.deepEqual(primaries($), [], reason);
     assert.ok(button('戻る'));
     assert.doesNotMatch(text(), /このあと macOS の確認が出ます/);
+    if (reason === 'encryption-unavailable') {
+      assert.match(text(), /Cookie の暗号化を使えないため、取り込みを中止しました。アプリを再起動してから、もう一度お試しください。/);
+    }
   }
 });
 
@@ -400,18 +403,54 @@ test('確認のサイト一覧は、名前を持ち、キーボードでスク�
   assert.equal($('.chrome-import-confirm-list'), null);
 });
 
-test('保存を確認できなかった結果は、取り込んだ件数に数えず、何が起きたかと次の行動を出す', async () => {
-  const { check, click, text } = setup({
+test('保存を確認できなかった結果は、明細・要約・読み上げのどれも言い切らず、再起動してから確かめてもらう', async () => {
+  const { check, click, text, $, document } = setup({
     imports: [result({ 'example.com': 'save-unconfirmed', 'google.com': 'restore-unconfirmed' })],
   });
   await settle();
   await check('example.com', 'google.com');
   await click('次へ（2 サイト）');
   await click('取り込む');
-  assert.match(text(), /1 サイトは保存を確認できませんでした。1 サイトは取り込めませんでした。/);
-  assert.doesNotMatch(text(), /サイトを取り込みました/);
-  assert.match(text(), /取り込みましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ/);
-  assert.match(text(), /元の Cookie に戻しましたが、保存できたか確認できませんでした/);
+  assert.equal(spoken($), '取り込みの結果。2 サイトは保存を確認できませんでした。');
+  assert.doesNotMatch(text(), /サイトを取り込みました|サイトは取り込めませんでした|取り込みましたが|戻しましたが|元の Cookie に戻しました/);
+  const rows = [...document.querySelectorAll('.chrome-import-failed')].map(node => node.textContent);
+  assert.deepEqual(rows.map(row => row.split('。').slice(0, -1).join('。')), [
+    '取り込んだ Cookie の保存を確認できませんでした',
+    '取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした',
+  ]);
+  for (const row of rows) assert.match(row, /アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ/);
+});
+
+test('途中で中断した結果は、残りのサイトを取り込んでいないことを一覧の下に出して読み上げる', async () => {
+  const interruptedText = '途中で問題が起きたため、残りのサイトは取り込んでいません。';
+  for (const interrupted of [true, false]) {
+    const { check, click, text, $ } = setup({
+      imports: [result({ 'example.com': 'restore-failed', 'google.com': 'failed' }, interrupted ? { interrupted } : {})],
+    });
+    await settle();
+    await check('example.com', 'google.com');
+    await click('次へ（2 サイト）');
+    await click('取り込む');
+    assert.equal(text().includes(interruptedText), interrupted);
+    assert.equal(spoken($).includes(interruptedText), interrupted);
+    if (interrupted) {
+      const list = $('.chrome-import-rows');
+      const note = [...list.parentNode.children].find(node => node.textContent === interruptedText);
+      assert.ok(list.compareDocumentPosition(note) & 4);
+      assert.match(note.nextElementSibling.textContent, /^取り込めなかったサイトは/);
+    }
+  }
+});
+
+test('確認の一覧は注意の印が付くサイトを先頭に並べ、取り込む順は変えない', async () => {
+  const { check, click, calls, $ } = setup({ imports: [result({ 'example.com': 'imported' })] });
+  await settle();
+  await check('wiki.test', 'example.com', 'google.com');
+  await click('次へ（3 サイト）');
+  assert.deepEqual([...$('.chrome-import-confirm-list').querySelectorAll('.chrome-import-site-name')].map(node => node.textContent),
+    ['google.com', 'example.com', 'wiki.test']);
+  await click('取り込む');
+  assert.deepEqual(calls.at(-1)[1].sites, ['example.com', 'google.com', 'wiki.test']);
 });
 
 test('一覧に無い理由は、もう一度試す案内にする', async () => {

@@ -35,9 +35,10 @@ const MESSAGES = {
   cancelled: `取り込みを中止しました。${RETRY}`,
   restart: RESTART,
   storage: RESTART,
+  'encryption-unavailable': `Cookie の暗号化を使えないため、取り込みを中止しました。${RESTART}`,
 };
 // 同じ画面で押し直しても直らない理由（アプリの更新や再起動が要る）。
-const NO_RETRY = new Set(['unsupported', 'restart', 'storage']);
+const NO_RETRY = new Set(['unsupported', 'restart', 'storage', 'encryption-unavailable']);
 // macOS の確認の操作が原因の理由。理由の文面に、次に押すボタンを書いている。
 const KEY_REASONS = new Set(['key-denied', 'key-timeout']);
 const STATUSES = {
@@ -45,8 +46,9 @@ const STATUSES = {
   failed: '取り込めませんでした。アプリ内の Cookie は変えていません',
   'no-cookies': '取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません',
   'restore-failed': '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。このサイトではログインし直してください',
-  'save-unconfirmed': '取り込みましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ、ログインできていなければ、この画面を開き直して取り込んでください',
-  'restore-unconfirmed': '取り込めませんでした。元の Cookie に戻しましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ、ログインできていなければログインし直してください',
+  // 保存できていなくても再起動の前はログインできて見えるため、再起動してから確かめてもらう。
+  'save-unconfirmed': '取り込んだ Cookie の保存を確認できませんでした。アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ、この画面を開き直して取り込んでください',
+  'restore-unconfirmed': '取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした。アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければログインし直してください',
 };
 const FALLBACK = 'うまく処理できませんでした。もう一度お試しください。直らない場合は、アプリを再起動してください。';
 const messageFor = reason => MESSAGES[reason] || FALLBACK;
@@ -339,7 +341,9 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
     const showConfirm = problem => {
       const profile = profiles.find(item => item.id === profileSelect.value);
       const chosen = sites.filter(item => selected.has(item.site)).sort((a, b) => (a.site < b.site ? -1 : 1));
-      const list = siteRows(chosen.map(item => {
+      // 表示は OS 標準の確認と同じく、注意の印が付くサイトを先頭にする（取り込む順は名前順のまま）。
+      const listed = [...chosen].sort((a, b) => Boolean(b.caution) - Boolean(a.caution));
+      const list = siteRows(listed.map(item => {
         const row = element('li', 'chrome-import-row');
         const text = element('div', 'chrome-import-site-text');
         text.append(element('span', 'chrome-import-site-name', item.site));
@@ -408,10 +412,10 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
     };
 
     // ─── 結果 ────────────────────────────────────────────────────────────
-    const showResult = ({ results, restart }) => {
+    const showResult = ({ results, interrupted, restart }) => {
       const countOf = (...statuses) => results.filter(item => statuses.includes(item.status)).length;
       const imported = countOf('imported');
-      const unsaved = countOf('save-unconfirmed');
+      const unsaved = countOf('save-unconfirmed', 'restore-unconfirmed');
       const rest = results.length - imported - unsaved;
       // Cookie が無いだけのサイトは、取り込み直しても変わらないため、案内の対象にしない。
       const failed = countOf('failed', 'restore-failed', 'restore-unconfirmed');
@@ -445,8 +449,10 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         row.append(text, openButton);
         return row;
       }));
+      const interruptedText = interrupted ? '途中で問題が起きたため、残りのサイトは取り込んでいません。' : '';
       const summaryBlock = element('div', 'chrome-import-field');
       summaryBlock.append(element('h3', 'chrome-import-heading', summary), list, limit,
+        ...(interrupted ? [element('p', 'chrome-import-sub', interruptedText)] : []),
         ...(failed ? [element('p', 'chrome-import-sub', '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。')] : []),
         element('p', 'chrome-import-sub', '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。'));
       const logout = notice('補足', [
@@ -456,7 +462,8 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       const content = [summaryBlock, logout];
       const restartText = 'アプリ内ブラウザのページを開くには、アプリを再起動してください。';
       if (restart) content.unshift(notice('注意', [restartText], 'is-warning'));
-      render('取り込みの結果', content, [done], done, `取り込みの結果。${summary}${restart ? restartText : ''}`);
+      render('取り込みの結果', content, [done], done,
+        `取り込みの結果。${summary}${interruptedText}${restart ? restartText : ''}`);
     };
 
     overlay.addEventListener('mousedown', event => {

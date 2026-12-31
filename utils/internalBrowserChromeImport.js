@@ -48,43 +48,64 @@ function isRestored(current, saved) {
 }
 
 /**
- * 1 サイトの Cookie を置き換える。登録した後に読み戻し、そろっていなければ元に戻す。
+ * 1 サイトの Cookie を置き換える。登録して保存を終えた後に読み戻し、そろっていなければ元に戻す。
+ * 保存を終えた後の読み戻しを最後の照合とし、その後に開いているページが書く Cookie は判定の対象にしない。
  *
  * @param {Function} send CDP の呼び出し
  * @param {string} site
  * @param {object[]} cookies 取り込む Cookie（同じ名前・ドメイン・パスは 1 件）
- * @returns {Promise<'imported'|'no-cookies'|'failed'|'restore-failed'>} no-cookies と failed は元のまま、
- *   restore-failed は元に戻せたと確かめられない
+ * @param {Function} flush 保存ファイルへの書き込み。拒否か時間切れなら reject する
+ * @returns {Promise<'imported'|'no-cookies'|'failed'|'restore-failed'|'save-unconfirmed'|'restore-unconfirmed'>}
+ *   no-cookies と failed は元のまま、restore-failed は元に戻せたと確かめられない。
+ *   save-unconfirmed は取り込んだ内容、restore-unconfirmed は元の内容と一致したが、保存を確認できない
  */
-async function replaceSiteCookies(send, site, cookies) {
+async function replaceSiteCookies(send, site, cookies, flush) {
   let saved;
   try { saved = await siteCookies(send, site); }
   catch (_) { return 'failed'; }
   // 登録する予定は削除の直前に確定する。有効なものが無ければ、今の Cookie に触れない。
   const planned = cookies.filter(isAlive);
   if (!planned.length) return 'no-cookies';
+  let written = false;
+  const write = (method, params) => {
+    written = true;
+    return send(method, params);
+  };
+  // 書き換えた内容を保存し、保存できたかを返す。何も書き換えていなければ、保存の確認は要らない。
+  const persist = async () => {
+    if (!written) return true;
+    try { await flush(); return true; }
+    catch (_) { return false; }
+  };
   try {
-    await removeCookies(send, saved);
+    await removeCookies(write, saved);
     // 消し残すと、別のアカウントの Cookie が混ざる。
     if ((await siteCookies(send, site)).length) throw new Error('cookie not removed');
-    await addCookies(send, planned);
+    await addCookies(write, planned);
+    // 保存を待つ間に開いているページが Cookie を足すことがあるため、読み戻しは保存の後にする。
+    const persisted = await persist();
     const current = await siteCookies(send, site);
     // 登録は成功を返しても保存されないことがある。読み戻して、予定の全件とちょうど一致することを確かめる。
     // 途中で期限が切れて欠けた場合や、開いているページが Cookie を足した場合も、元に戻す。
     const matched = current.length === planned.length
       && planned.every(cookie => current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
     if (!matched) throw new Error('cookie mismatch');
-    return 'imported';
+    return persisted ? 'imported' : 'save-unconfirmed';
   } catch (_) {
     try {
-      await removeCookies(send, await siteCookies(send, site));
-      await addCookies(send, saved.filter(isAlive));
+      await removeCookies(write, await siteCookies(send, site));
+      await addCookies(write, saved.filter(isAlive));
+      const persisted = await persist();
       // 件数もそろえる。取り込み途中の Cookie が残っていれば、元に戻せたことにしない。
       const restored = (await siteCookies(send, site)).filter(isAlive);
       const originals = saved.filter(isAlive);
-      return restored.length === originals.length && originals.every(cookie => isRestored(restored, cookie))
-        ? 'failed' : 'restore-failed';
+      if (restored.length !== originals.length || !originals.every(cookie => isRestored(restored, cookie))) {
+        return 'restore-failed';
+      }
+      return persisted ? 'failed' : 'restore-unconfirmed';
     } catch (_error) {
+      // 途中まで書き換えた内容も保存しておく。
+      await persist();
       return 'restore-failed';
     }
   }
@@ -102,9 +123,6 @@ function buildConfirmDetail(sites) {
     .map(({ site, kind }) => (kind ? `${site}（${CAUTION_LABELS[kind]}）` : site));
   return [...listed, '', 'アプリ内ブラウザにある同じサイトの Cookie は置き換わります。'].join('\n');
 }
-
-// 保存を確認できなかったときの結果。restore-failed は、そのままにする。
-const UNCONFIRMED = { imported: 'save-unconfirmed', failed: 'restore-unconfirmed' };
 
 // 選んだサイトの行を復号する。復号できない Cookie があるサイトは、何も書き換えずに失敗にする。
 function decryptSites({ hostHash, sites }, key) {
@@ -185,34 +203,33 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
   async function replaceAll(job, plans) {
     return job.replace(async ({ send, flush, writeUnknown }) => {
       let stopped = false;
+      // 途中で問題が起きて、取り込まずに残したサイトがあるか。
+      let interrupted = false;
       const results = [];
       for (const plan of plans) {
         let { status } = plan;
         // 中止は、サイトの区切りで行う（書き換え中のサイトは最後まで進める）。
-        if (!status && (stopped || job.signal.aborted)) status = 'failed';
+        if (!status && (stopped || job.signal.aborted)) {
+          status = 'failed';
+          if (stopped) interrupted = true;
+        }
         if (!status) {
-          let written = false;
-          status = await replaceSiteCookies((method, params) => {
-            if (method !== 'Network.getAllCookies') written = true;
-            return send(method, params);
-          }, plan.site, plan.cookies);
-          // 何も書き換えていないサイトは、保存の確認が要らない。
-          if (written) {
+          status = await replaceSiteCookies(send, plan.site, plan.cookies, async () => {
             try { await flush(); }
-            catch (_) {
+            catch (error) {
               log.warn('[vk-terminals] chrome import could not flush cookies');
-              // 保存を確認できないものは、取り込んだとも元に戻したとも表示せず、残りのサイトを書き換えない。
-              status = UNCONFIRMED[status] || status;
+              // 保存を確認できないときは、残りのサイトを書き換えない。
               stopped = true;
+              throw error;
             }
-          }
+          });
           // 元に戻せなかったときは、残りのサイトを書き換えない。
           if (status === 'restore-failed' || writeUnknown()) stopped = true;
         }
         results.push({ site: plan.site, status, excluded: plan.excluded, url: siteUrl(plan.site, plan.cookies) });
       }
       // 書き込みの結果が分からないときは、アプリの再起動まで通信が止まる。
-      return { results, ...(writeUnknown() ? { restart: true } : {}) };
+      return { results, ...(interrupted ? { interrupted } : {}), ...(writeUnknown() ? { restart: true } : {}) };
     });
   }
 
@@ -220,7 +237,7 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
    * 選んだサイトを取り込む。
    *
    * @param {{profileId: string, sites: string[]}} request 画面からの値（信用しない）
-   * @returns {Promise<object>} { ok: true, results, restart? } か { ok: false, reason }
+   * @returns {Promise<object>} { ok: true, results, interrupted?, restart? } か { ok: false, reason }
    */
   async function run(request) {
     if (!available) return unavailable;
@@ -239,6 +256,9 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
       // 画面からの名前は、確認の文面に出す前に Chrome 側の一覧と照合する。
       const known = new Set(await reader.listSites(profileId));
       if (!selected.every(site => known.has(site))) return { ok: false, reason: 'sites-changed' };
+      // 取り込みの前に、Cookie の暗号化が使えることを確かめる。
+      if (!await job.encryptionReady()) return { ok: false, reason: 'encryption-unavailable' };
+      if (job.signal.aborted) return { ok: false, reason: 'cancelled' };
       if (await confirm({ profileName: profile.name, sites: [...selected] }) !== true) {
         return { ok: false, reason: 'declined' };
       }
@@ -247,12 +267,12 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
       const plans = decryptSites(await reader.readCookies(profileId, selected), deriveCookieKey(password));
       const replaced = await replaceAll(job, plans);
       if (replaced.reason) return { ok: false, reason: replaced.reason };
-      const { results, restart } = replaced.value;
+      const { results, ...state } = replaced.value;
       results.sort((a, b) => (a.status === 'imported') - (b.status === 'imported')
         || (a.site < b.site ? -1 : 1));
       const count = status => results.filter(result => result.status === status).length;
       log.warn(`[vk-terminals] chrome import finished (imported ${count('imported')}, of ${results.length})`);
-      return { ok: true, results, ...(restart ? { restart } : {}) };
+      return { ok: true, results, ...state };
     } catch (error) {
       log.warn(`[vk-terminals] chrome import failed (${error?.reason || 'unexpected'})`);
       return failure(error);

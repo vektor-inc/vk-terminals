@@ -643,8 +643,9 @@ function createInternalBrowserData({
    * Chrome からの取り込みを 1 件だけ受け付ける。
    * 消去を始めたときと終了するときは signal で中止を知らせる。
    *
-   * @returns {{reason: string}|{signal: AbortSignal, replace: Function, end: Function}}
-   *   受け付けないときは reason。replace(work) は、通信とページの読み込みを待たせ、占有を取ってから
+   * @returns {{reason: string}|{signal: AbortSignal, encryptionReady: Function, replace: Function, end: Function}}
+   *   受け付けないときは reason。encryptionReady() は Cookie の暗号化が使えるかを返す。
+   *   replace(work) は、通信とページの読み込みを待たせ、占有を取ってから
    *   work({ send, flush, writeUnknown }) を呼んで { value } を返す（呼べなければ { reason }）。
    *   end() は必ず呼ぶ。
    */
@@ -658,6 +659,11 @@ function createInternalBrowserData({
       controller,
       signal: controller.signal,
       writing: null,
+      // 取り込みの前に、Cookie の暗号化が使えることを確かめる。
+      async encryptionReady() {
+        try { return await isEncryptionAvailable() === true; }
+        catch (_) { return false; }
+      },
       replace(work) { return replaceCookies(job, work); },
       end() { if (importJob === job) importJob = null; },
     };

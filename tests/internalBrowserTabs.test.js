@@ -840,6 +840,99 @@ test('閉じたページを読み込み直す前に別の操作をしたら、�
   }
 });
 
+const PAGE_A = 'https://example.com/a';
+const PAGE_B = 'https://example.com/b';
+const PAGE_C = 'https://example.com/c';
+
+// ページ内のリンクやスクリプトによる移動を始める。commit を呼ぶまで表示は切り替わらない。
+function startFromPage(page, url, loaderId) {
+  page.emit('will-navigate', { url, preventDefault() {} });
+  page.startNative(url, loaderId);
+}
+
+// 表示中のページを閉じて読み込み直し、開き直した URL を返す。
+async function reopenedUrl({ suspend, resume, page }) {
+  suspend();
+  await resume();
+  return page().requestedUrl;
+}
+
+async function opened() {
+  const context = suspendable();
+  context.browser.navigate(PAGE_A, false, 1);
+  await context.page().complete(PAGE_A);
+  return context;
+}
+
+test('リンクの移動先は、表示が切り替わる前なら移動元を、切り替わった後なら読み込み完了前でも移動先を開き直す', async () => {
+  for (const [committed, expected] of [[false, PAGE_A], [true, PAGE_B]]) {
+    const context = await opened();
+    startFromPage(context.page(), PAGE_B, 'link');
+    if (committed) context.page().commitDocument(PAGE_B, 'link');
+    assert.equal(await reopenedUrl(context), expected);
+  }
+});
+
+test('URL 欄からのリダイレクトは、表示が切り替わった後なら読み込み完了前でもリダイレクト先を開き直し、要求番号を引き継ぐ', async () => {
+  // コマンドの応答と、表示の切り替えの通知は、どちらが先でもよい。
+  for (const [committed, responded, expected] of [[false, false, PAGE_B], [true, false, PAGE_C], [true, true, PAGE_C]]) {
+    const context = await opened();
+    const toolbar = toolbarWaitingFor(5);
+    context.browser.navigate(PAGE_B, false, 5);
+    await flushBrowserLoads();
+    const pending = context.page().loads.at(-1);
+    if (committed) context.page().commitDocument(PAGE_C, pending.loaderId);
+    if (responded) pending.resolve({ frameId: 'main', loaderId: pending.loaderId });
+    await flushBrowserLoads();
+    assert.equal(await reopenedUrl(context), expected);
+    await context.page().complete(expected);
+    toolbar.receive(context.states());
+    assert.equal(toolbar.active(), false);
+    assert.deepEqual(endings(context.states(), 5), ['completed']);
+  }
+});
+
+test('表示が切り替わったページの読み込み中に次の移動が始まったら、表示中のページを開き直す', async () => {
+  const context = await opened();
+  startFromPage(context.page(), PAGE_B, 'first');
+  context.page().commitDocument(PAGE_B, 'first');
+  startFromPage(context.page(), PAGE_C, 'second');
+  assert.equal(await reopenedUrl(context), PAGE_B);
+});
+
+test('次のページを待つ間に表示中の URL が書き換わったら、書き換わった URL を開き直す', async () => {
+  const context = await opened();
+  startFromPage(context.page(), PAGE_B, 'link');
+  context.page().commitInPage(`${PAGE_A}#section`);
+  assert.equal(await reopenedUrl(context), `${PAGE_A}#section`);
+});
+
+test('失敗したページを再読み込みしている間は、そのページを開き直す', async () => {
+  const context = await opened();
+  context.browser.navigate(PAGE_B, false, 5);
+  await context.page().fail(-105, PAGE_B);
+  context.page().setDocumentUrl(PAGE_B);
+  assert.equal(context.browser.action('reload'), true);
+  await flushBrowserLoads();
+  assert.equal(await reopenedUrl(context), PAGE_B);
+});
+
+test('表示中の URL が開けない形式なら、読み込みで追跡している URL を開き直す', async () => {
+  for (const url of ['', 'about:blank', 'chrome-error://chromewebdata/']) {
+    const context = await opened();
+    startFromPage(context.page(), PAGE_B, 'link');
+    context.page().commitDocument(PAGE_B, 'link');
+    context.page().getURL = () => url;
+    assert.equal(await reopenedUrl(context), PAGE_A, url);
+  }
+  // URL 欄の読み込みとして開き直せない長さのリダイレクト先は、指定した URL を開き直す。
+  const context = await opened();
+  context.browser.navigate(PAGE_B, false, 5);
+  await flushBrowserLoads();
+  context.page().commitDocument(`${PAGE_C}?${'x'.repeat(2048)}`, context.page().loads.at(-1).loaderId);
+  assert.equal(await reopenedUrl(context), PAGE_B);
+});
+
 // 保存領域の共有を待っている状態。ready() で共有を取れたことにする。
 function waitingStorage() {
   let run = null;

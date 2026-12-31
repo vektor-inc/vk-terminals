@@ -353,8 +353,8 @@ function createInternalBrowserData({
 
   // 専用のセッションを作る処理は、ここへ渡す。共有を持っていればすぐ呼び、無ければ取れた後に登録の順で呼ぶ。
   function onStorageReady(ready) {
-    if (acquire() === 'ok') ready();
-    else readyQueue.push(ready);
+    readyQueue.push(ready);
+    acquire();
   }
 
   // 保存し直しと消去の前に占有を取る。共有を持っていないときは、占有を試みない。

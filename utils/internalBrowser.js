@@ -53,6 +53,8 @@ function createBrowserTab(id, host) {
   let pendingUrl = '';
   let failedUrl = '';
   let github404Url = '';
+  // 進行中の遷移が表示を切り替えるまで、画面に出ている文書の URL。
+  let shownUrl = '';
   let navigationResult = null;
   let navigationRequestId = null;
   let navigationOperationId = 0;
@@ -104,7 +106,25 @@ function createBrowserTab(id, host) {
     });
   }
 
+  // 開き直せる形式の URL だけを返す（空の文書などは使わない）。
+  function getDocumentUrl(accepts = isNavigationUrl) {
+    const contents = view?.webContents;
+    if (!contents || contents.isDestroyed?.()) return '';
+    const url = contents.getURL();
+    return accepts(url) ? url : '';
+  }
+
+  // 遷移が終わったか、遷移先のメイン文書が確定して表示が切り替わったか。
+  function isDocumentSettled() {
+    const load = activeLoad;
+    if (!load || load.done) return true;
+    // URL を指定した読み込みは、コマンドの応答より先に確定の通知が届くことがある。
+    return load.started && (load.loaderId ? load.commits.has(load.loaderId) : load.commits.size > 0);
+  }
+
   function supersedeNavigation(nextUrl) {
+    // 次の遷移が始まる前に、画面に出ている文書の URL を覚える。
+    if (isDocumentSettled()) shownUrl = failedUrl || getDocumentUrl();
     activeLoad?.cancelHelp?.(nextUrl);
     // 旧操作の終了だけを通知し、既に始まったページ起点の新遷移は止めない。
     if (activeLoad && !activeLoad.done && navigationResult === null) {
@@ -146,6 +166,8 @@ function createBrowserTab(id, host) {
         if (!load || (load.done && navigationResult !== 'completed')) return;
         if (method === 'Page.frameStartedNavigating' && load.native && !load.done
           && params.frameId === mainFrameId) {
+          // ページ起点の移動は同じ操作のまま次の文書へ進むため、ここでも表示中の URL を覚える。
+          if (isDocumentSettled()) shownUrl = getDocumentUrl();
           load.loaderId = params.loaderId;
           load.frameId = params.frameId;
           load.url = params.url;
@@ -569,7 +591,11 @@ function createBrowserTab(id, host) {
       // 両イベントの二重配送は、確定済み URL との比較で抑止する。
       beginLoad(url, true, undefined, { native: true });
       activeLoad.finish(null, url);
-    } else if (clearedHelpForward) publish();
+    } else {
+      // 次の文書を待つ間に、表示中の文書の URL が書き換わった場合。
+      if (!load.done) shownUrl = url;
+      if (clearedHelpForward) publish();
+    }
   }
 
   function beginLoad(url, fromPage, requestId, {
@@ -795,10 +821,13 @@ function createBrowserTab(id, host) {
    */
   function suspend() {
     if (!view) return false;
-    const url = getTabUrl();
     // 応答を待っている読み込みは、要求番号を残して読み込み直す。
     const pending = !!activeLoad && !activeLoad.done;
     const requestId = pending ? navigationRequestId ?? undefined : undefined;
+    // 消す直前に表示していたページを開き直す。表示が切り替わる前の URL 指定の読み込みは、その指定先にする。
+    const url = (isDocumentSettled()
+      ? failedUrl || getDocumentUrl(requestId === undefined ? isNavigationUrl : isBrowserUrl)
+      : pendingUrl || shownUrl) || getTabUrl();
     destroy();
     navigationReady = null;
     navigationInitialized = false;

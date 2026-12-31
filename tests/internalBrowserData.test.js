@@ -860,24 +860,39 @@ test('共有を取り直せるまで、切り替え用のロックを放さな�
 });
 
 test('準備の途中で共有を失ったら、残りの準備は取り直すまで待つ', async t => {
-  const { data, other } = setup(t, { hold: false });
-  assert.equal(other.occupy(), 'ok');
+  // 先に両方を登録して取り直しで進める場合と、次の登録をきっかけに進める場合。
+  for (const onRegister of [false, true]) {
+    const { data, other } = setup(t, { hold: false });
+    assert.equal(other.occupy(), 'ok');
+    const order = [];
+    let restore;
+    data.onStorageReady(() => {
+      order.push('first');
+      restore = failSharing(t);
+      data.startCookieResave();
+    });
+    const second = () => data.onStorageReady(() => order.push('second'));
+    if (!onRegister) second();
+    // 相手は共有を持ったまま残るため、準備の中の占有は成り立たず、共有へ戻るところで失う。
+    other.unoccupy();
+    if (onRegister) second();
+    await sleep(30);
+    assert.deepEqual(order, ['first'], String(onRegister));
+    assert.equal(data.requestGuard.storageReady(), false);
+    restore();
+    await sleep(30);
+    assert.deepEqual(order, ['first', 'second'], String(onRegister));
+  }
+});
+
+test('共有をすぐ取れる通常の起動では、準備を登録した順にその場で呼ぶ', t => {
+  const { data } = setup(t, { hold: false });
   const order = [];
-  let restore;
-  data.onStorageReady(() => {
-    order.push('first');
-    restore = failSharing(t);
-    data.startCookieResave();
-  });
-  data.onStorageReady(() => order.push('second'));
-  // 相手は共有を持ったまま残るため、準備の中の占有は成り立たず、共有へ戻るところで失う。
-  other.unoccupy();
-  await sleep(30);
-  assert.deepEqual(order, ['first']);
-  assert.equal(data.requestGuard.storageReady(), false);
-  restore();
-  await sleep(30);
-  assert.deepEqual(order, ['first', 'second']);
+  data.onStorageReady(() => order.push('help'));
+  assert.deepEqual(order, ['help']);
+  data.onStorageReady(() => order.push('resave'));
+  data.onStorageReady(() => order.push('browser'));
+  assert.deepEqual(order, ['help', 'resave', 'browser']);
 });
 
 test('実際の 2 つのプロセスで、共有は両立して占有は取れず、強制終了で解放される', async t => {

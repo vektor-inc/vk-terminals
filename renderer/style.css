@@ -5106,8 +5106,8 @@ body.pane-dragging * {
 .internal-browser-address-error[hidden] { display: none; }
 .internal-browser-progress { height: 2px; width: 50%; background: #58a6ff; animation: internal-browser-loading 1.4s ease-in-out infinite alternate; }
 .internal-browser-navigation-status, .internal-browser-tab-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-/* 準備が終わらない案内は、ほかの案内の箱と同じ見た目で画面に出す。 */
-.internal-browser-navigation-status[data-stalled] { position: static; width: auto; height: auto; margin: 0; padding: 12px; overflow: visible; clip: auto; white-space: normal; font-size: 12px; line-height: 1.5; background: #161b22; line-break: strict; word-break: auto-phrase; }
+/* 待たせている理由の案内は、ほかの案内の箱と同じ見た目で画面に出し、下に続く箱と線で区切る。 */
+.internal-browser-navigation-status[data-stalled] { position: static; width: auto; height: auto; margin: 0; padding: 12px; overflow: visible; clip: auto; white-space: normal; font-size: 12px; line-height: 1.5; background: #161b22; border-bottom: 1px solid #30363d; line-break: strict; word-break: auto-phrase; }
 @keyframes internal-browser-loading { from { transform: translateX(0); } to { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .internal-browser-progress { animation: none; } }
 .internal-browser-page { flex: 1 1 auto; min-height: 0; }

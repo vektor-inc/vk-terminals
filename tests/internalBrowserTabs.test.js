@@ -492,7 +492,8 @@ test('同一文書の URL 更新と読み込み停止は再検索せず、文書
 
 // ─── ログイン情報と Cookie の保存し直し（issue #847）───────────────────────
 const guard = (overrides = {}) => ({
-  pending: () => null, pageLoad: () => null, blocked: () => false, stalled: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
+  pending: () => null, pageLoad: () => null, blocked: () => false, stalled: () => null, sent() {}, finished() {}, stripsCookies: () => false,
+  storageReady: () => true, onStorageReady: ready => ready(), ...overrides,
 });
 
 test('Cookie の保存し直しの間は通信の判定を待たせ、終わったら通常どおり判定する', async () => {
@@ -699,15 +700,46 @@ test('停止中の戻る・進むと別のタブへの切り替えでは待機�
   assert.deepEqual(closed.loads(), []);
 });
 
-test('準備が終わらない状態は、タブの一覧に載せて画面へ送る', () => {
-  let stalled = false;
-  const { browser, tabLists } = setup({ requestGuard: guard({ stalled: () => stalled }) });
+test('画面の案内の種類は、タブの一覧に載せて画面へ送る', () => {
+  let notice = null;
+  const { browser, tabLists } = setup({ requestGuard: guard({ stalled: () => notice }) });
   assert.equal('stalled' in browser.getTabsState(), false);
-  stalled = true;
-  browser.refreshTabs();
-  assert.equal(tabLists().at(-1).stalled, true);
-  assert.equal(browser.getTabsState().stalled, true);
-  stalled = false;
+  for (const kind of ['waiting', 'restart']) {
+    notice = kind;
+    browser.refreshTabs();
+    assert.equal(tabLists().at(-1).stalled, kind);
+    assert.equal(browser.getTabsState().stalled, kind);
+  }
+  notice = null;
   browser.refreshTabs();
   assert.equal('stalled' in tabLists().at(-1), false);
+});
+
+test('保存領域の共有を取るまではセッションもページも作らず、取れたら待っていた読み込みを同じ要求番号で始める', async () => {
+  let ready = null;
+  let sessions = 0;
+  const session = new EventEmitter();
+  session.setPermissionRequestHandler = () => {};
+  session.setPermissionCheckHandler = () => {};
+  session.webRequest = { onBeforeRequest() {}, onHeadersReceived() {}, onCompleted() {}, onErrorOccurred() {} };
+  const context = setup({
+    session: { fromPartition: () => { sessions++; return session; } },
+    requestGuard: guard({ storageReady: () => sessions > 0 || ready === 'done', onStorageReady: run => { ready = run; } }),
+  });
+  const { browser, views, states } = context;
+  assert.equal(browser.navigate('https://example.com/a', false, 7), true);
+  assert.equal(browser.action('reload'), true);
+  browser.resumeTabs();
+  assert.equal(await browser.openHelp({ tabId: browser.addTab() }), true);
+  assert.deepEqual([sessions, views.length], [0, 0]);
+  const held = states().filter(state => state.tabId === 1).at(-1);
+  assert.deepEqual([held.pendingUrl, held.navigationRequestId, held.loading], ['https://example.com/a', 7, true]);
+  const run = ready;
+  ready = 'done';
+  run();
+  await flushBrowserLoads();
+  assert.equal(sessions, 1);
+  assert.deepEqual(views[0].webContents.loads.map(load => load.url), ['https://example.com/a']);
+  assert.equal(states().filter(state => state.tabId === 1).at(-1).navigationRequestId, 7);
+  browser.destroy();
 });

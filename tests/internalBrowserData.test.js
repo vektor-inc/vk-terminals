@@ -35,7 +35,7 @@ const store = (names = ['id'], { plain = 0, valid = 0 } = {}) => ({ valid, plain
 // pages は保存領域を使っているページの URL。stuck の URL は閉じても残る。running は稼働中の Service Worker の数。
 function setup(t, {
   cookies = [cookie()], setResult = () => ({ success: true }), flush = async () => {}, failing = [], hanging = {},
-  stored = [store(cookies.map(item => item.name))], left = [], pages = [], stuck = [], running = 0, openTabs = 0, ...options
+  stored = [store(cookies.map(item => item.name))], left = [], pages = [], stuck = [], running = 0, openTabs = 0, hold = true, ...options
 } = {}) {
   const storagePath = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-browser-data-'));
   t.after(() => fs.rmSync(storagePath, { recursive: true, force: true }));
@@ -49,6 +49,7 @@ function setup(t, {
   };
   let inspected = 0;
   let verified = 0;
+  let touched = 0;
   const session = {
     storagePath,
     cookies: {
@@ -89,7 +90,7 @@ function setup(t, {
     }
   }
   const data = createInternalBrowserData({
-    getSession: () => session, WebContentsView: View, partition: 'persist:test',
+    getSession: () => { touched++; return session; }, WebContentsView: View, partition: 'persist:test',
     getLockPath: () => path.join(storagePath, STORAGE_LOCK_FILE), storageWaitMs: 5,
     isEncryptionAvailable: async () => true,
     inspectStore: () => stored[Math.min(inspected++, stored.length - 1)],
@@ -106,7 +107,9 @@ function setup(t, {
   // 同じ保存領域を使う、別のプロセスの代わり。
   const other = createStorageLock(() => path.join(storagePath, STORAGE_LOCK_FILE));
   t.after(() => other.close());
-  return { data, calls, warnings, views, marker, sets, named, storagePath, other };
+  // 通常の起動と同じく、先に共有を取る。別のプロセスが先に動いている状況は hold: false にして作る。
+  if (hold) data.onStorageReady(() => {});
+  return { data, calls, warnings, views, marker, sets, named, storagePath, other, touched: () => touched };
 }
 const cleared = { ok: true, tabs: 0 };
 
@@ -206,18 +209,27 @@ test('書き込みが返らないまま期限が来たら、通信を待たせ�
   assert.deepEqual(await data.clear(), cleared);
 });
 
-test('書き込みの結果を確かめられなければ、登録を打ち切り、その後の消去はページを閉じず何も消さない', async t => {
+test('書き込みの結果を確かめられなければ、占有とページと通信の停止を保ち、再起動を案内する', async t => {
+  const seen = [];
   const context = setup(t, {
     cookies: [cookie(), cookie({ name: 'second' })], pages: ['https://a.example/'],
     setResult: () => { context.views[0].webContents.close(); throw new Error('target closed while handling command'); },
+    onStalledChange: () => seen.push(context.data.requestGuard.stalled()),
   });
-  const { data, calls, sets, marker } = context;
+  const { data, calls, sets, marker, other, views } = context;
   await data.startCookieResave();
-  assert.equal(sets().length, 1);
-  assert.equal(fs.existsSync(marker), false);
+  let released = 0;
+  data.requestGuard.pageLoad().then(() => { released++; });
+  data.requestGuard.pending().then(() => { released++; });
   const before = calls.length;
   for (let count = 0; count < 2; count++) assert.deepEqual(await data.clear(), { ok: false, restart: true, tabs: 0 });
+  await data.startCookieResave();
+  await sleep(30);
+  // 登録の追加、完了の記録、占有の解放、ページと通信の再開のどれも起きない
+  assert.deepEqual([sets().length, views.length, fs.existsSync(marker), released], [1, 1, false, 0]);
+  assert.equal(other.share(), 'busy');
   assert.deepEqual(calls.slice(before).map(call => call[0]), ['resumeTabs', 'resumeTabs']);
+  assert.deepEqual(seen, ['restart']);
 });
 
 test('消すときは発行済みの書き込みが返るまで消去も読み戻しもせず、返った後に消してから読み戻す', async t => {
@@ -309,6 +321,20 @@ test('書き換える前に保存ファイルを読めないときは、書き�
     assert.equal(sets().length, 0);
     assert.equal(fs.existsSync(marker), false);
     assert.doesNotMatch(warnings.join('\n'), /synthetic-secret/);
+  }
+});
+
+test('保存ファイルに永続 Cookie の行が無ければ記録せず、後から保存された Cookie を次の起動で処理する', async t => {
+  for (const empty of [null, store([])]) {
+    const cookies = [];
+    const stored = [empty];
+    const { data, sets, marker } = setup(t, { cookies, stored });
+    await data.startCookieResave();
+    assert.equal(fs.existsSync(marker), false);
+    cookies.push(cookie());
+    stored[0] = store();
+    await data.startCookieResave();
+    assert.deepEqual([sets().length, fs.existsSync(marker)], [1, true]);
   }
 });
 
@@ -516,10 +542,11 @@ test('メニュー・消す・再読み込みの IPC は、どれも送信元を
 // 状態と出来事の表。状態ごとに、ページを開く・通信・「すべて消す」・遅れた応答の扱いを確かめる。
 //   open    ページの読み込み（now: すぐ始める / wait: 待たせる）
 //   network 通信（pass: 通す / wait: 待たせる / cancel: 取り消す）
-//   notice  準備が終わらない案内を出すか
+//   notice  画面に出す案内（waiting: 別のアプリの処理待ち / restart: 再起動 / 省略: 出さない）
 //   clear   「すべて消す」の結果（proceed は、遅れた応答が返ってから結果が決まる）
-//   after   保留中の応答が返った後の open
+//   after   保留の原因が解けた後の open と network と notice（held は、終了まで待たせ続けて再起動を案内する）
 //   steps   保存データを消す工程を実行する回数
+//   untouched 専用のセッションに一度も触れない
 const ok = { ok: true, tabs: 0 };
 const restart = { ok: false, restart: true, tabs: 0 };
 const inUse = { ok: false, inUse: true, tabs: 0 };
@@ -537,10 +564,19 @@ const clearHeld = async (t, options, wait) => {
   await sleep(wait);
   return { ...context, respond: () => held.resolve() };
 };
+// 別のプロセスが占有している間に起動した状態。
+const startedWhileOccupied = async (t, options, wait = 0) => {
+  const context = setup(t, { hold: false, ...options });
+  assert.equal(context.other.occupy(), 'ok');
+  context.data.onStorageReady(() => {});
+  await context.data.startCookieResave();
+  await sleep(wait);
+  return { ...context, respond: () => context.other.close() };
+};
 const STATES = [
   { name: '待機', make: async t => setup(t), open: 'now', network: 'pass', clear: ok, steps: 1 },
   { name: '保存し直し中（書き込みの応答待ち）', make: t => writeHeld(t, 2000, 5), open: 'wait', network: 'wait', clear: 'proceed', steps: 1 },
-  { name: '書き込みの応答待ちのまま期限超過', make: t => writeHeld(t, 20, 40), open: 'wait', network: 'wait', notice: true, clear: restart, steps: 0 },
+  { name: '書き込みの応答待ちのまま期限超過', make: t => writeHeld(t, 20, 40), open: 'wait', network: 'wait', notice: 'restart', clear: restart, steps: 0 },
   {
     name: '書き込みの結果が不明',
     make: async t => {
@@ -550,7 +586,7 @@ const STATES = [
       await context.data.startCookieResave();
       return context;
     },
-    open: 'now', network: 'pass', clear: restart, steps: 0,
+    open: 'wait', network: 'wait', notice: 'restart', clear: restart, after: 'held', steps: 0,
   },
   {
     name: '次の起動でのやり直し待ち',
@@ -571,22 +607,25 @@ const STATES = [
     make: async t => {
       const context = setup(t);
       assert.equal(context.other.share(), 'ok');
-      context.data.holdStorage();
       await context.data.startCookieResave();
       return context;
     },
     open: 'now', network: 'pass', clear: inUse, steps: 0,
   },
+  { name: '別のプロセスが保存し直しか消去を実行中', make: t => startedWhileOccupied(t, {}), open: 'wait', network: 'wait', clear: inUse, steps: 0, untouched: true },
+  { name: '別のプロセスの処理が長引いている', make: t => startedWhileOccupied(t, { storageNoticeMs: 10 }, 30), open: 'wait', network: 'wait',
+    notice: 'waiting', clear: inUse, steps: 0, untouched: true },
   {
-    name: '別のプロセスが保存し直しか消去を実行中',
+    name: 'ロックのファイルを開けない',
     make: async t => {
-      const context = setup(t);
-      assert.equal(context.other.occupy(), 'ok');
-      context.data.holdStorage();
+      const context = setup(t, { hold: false });
+      const file = path.join(context.storagePath, STORAGE_LOCK_FILE);
+      fs.mkdirSync(file);
+      context.data.onStorageReady(() => {});
       await context.data.startCookieResave();
-      return { ...context, respond: () => context.other.close() };
+      return { ...context, respond: () => fs.rmdirSync(file) };
     },
-    open: 'wait', network: 'wait', clear: inUse, steps: 0,
+    open: 'wait', network: 'wait', notice: 'restart', clear: restart, steps: 0, untouched: true,
   },
 ];
 const opening = data => (data.requestGuard.pageLoad() ? 'wait' : 'now');
@@ -594,10 +633,10 @@ const network = data => (data.requestGuard.blocked() ? 'cancel' : data.requestGu
 
 for (const state of STATES) {
   test(`状態と出来事: ${state.name}`, async t => {
-    const { data, sets, named, respond } = await state.make(t);
+    const { data, sets, named, respond, touched } = await state.make(t);
     assert.equal(opening(data), state.open, 'ページを開く');
     assert.equal(network(data), state.network, '通信');
-    assert.equal(data.requestGuard.stalled(), !!state.notice, '案内');
+    assert.equal(data.requestGuard.stalled(), state.notice || null, '案内');
     // 時間が経っても、アプリが自分から書き込みを始めることはない。
     const writes = sets().length;
     await sleep(20);
@@ -612,15 +651,98 @@ for (const state of STATES) {
       assert.deepEqual(await result, ok);
     } else {
       assert.deepEqual(await result, state.clear, '「すべて消す」');
+      if (state.untouched) assert.equal(touched(), 0, '専用のセッション');
       respond?.();
     }
     await sleep(20);
-    assert.equal(opening(data), 'now', '応答が返った後にページを開く');
-    assert.equal(data.requestGuard.stalled(), false, '応答が返った後の案内');
+    const held = state.after === 'held';
+    assert.equal(opening(data), held ? 'wait' : 'now', '解けた後にページを開く');
+    assert.equal(network(data), held ? 'wait' : 'pass', '解けた後の通信');
+    assert.equal(data.requestGuard.stalled(), held ? 'restart' : null, '解けた後の案内');
     assert.equal(named('clearStorageData').length, state.steps, '消去の回数');
     assert.equal(sets().length, writes, '消した後の書き込みの追加');
   });
 }
+
+// 2 つのプロセスの組み合わせ。切り替えの途中は、ロックのファイルへの命令に割り込んで作る。
+const lockPair = t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-storage-pair-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, STORAGE_LOCK_FILE);
+  const locks = [createStorageLock(() => file), createStorageLock(() => file)];
+  t.after(() => locks.forEach(lock => lock.close()));
+  return { file, first: locks[0], second: locks[1] };
+};
+// statement を実行する直前に、1 回だけ interrupt を呼ぶ。
+const interruptBefore = (t, statement, skip, interrupt) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const exec = DatabaseSync.prototype.exec;
+  let seen = 0;
+  const mock = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql === statement && seen++ === skip) interrupt();
+    return exec.call(this, sql);
+  });
+  return () => mock.mock.restore();
+};
+
+test('2 つのプロセスが同時に占有へ切り替えようとしても、どちらも占有できず共有を保つ', t => {
+  const { first, second } = lockPair(t);
+  assert.deepEqual([first.share(), second.share()], ['ok', 'ok']);
+  let answer;
+  // 先の側が共有を手放し、占有を取る直前（BEGIN EXCLUSIVE は切り替え用、共有の順で 2 回目）。
+  const restore = interruptBefore(t, 'BEGIN EXCLUSIVE', 1, () => { answer = [second.occupy(), second.held()]; });
+  assert.equal(first.occupy(), 'busy');
+  restore();
+  assert.deepEqual(answer, ['busy', 'shared']);
+  assert.deepEqual([first.held(), second.held()], ['shared', 'shared']);
+});
+
+test('占有している間に起動した側は共有を取れず、占有へも切り替えられない', t => {
+  const { first, second } = lockPair(t);
+  first.share();
+  assert.equal(first.occupy(), 'ok');
+  assert.deepEqual([second.share(), second.occupy(), second.held()], ['busy', 'busy', null]);
+});
+
+test('占有から共有へ戻る途中で別のプロセスが割り込んでも、占有を取れない', t => {
+  const { first, second } = lockPair(t);
+  first.share();
+  assert.equal(first.occupy(), 'ok');
+  let answer;
+  // 占有を手放した後、共有を取り直す直前。
+  const restore = interruptBefore(t, 'BEGIN', 0, () => { answer = [second.share(), second.occupy(), second.held()]; });
+  assert.equal(first.unoccupy(), 'ok');
+  restore();
+  assert.deepEqual(answer, ['ok', 'busy', 'shared']);
+  assert.equal(second.occupy(), 'busy');
+  first.close();
+  assert.equal(second.occupy(), 'ok');
+});
+
+test('ロックのファイルを開けなければ error を返し、開けるようになれば取れる', t => {
+  const { file, first } = lockPair(t);
+  fs.mkdirSync(file);
+  assert.deepEqual([first.share(), first.occupy(), first.held()], ['error', 'error', null]);
+  fs.rmdirSync(file);
+  assert.equal(first.share(), 'ok');
+});
+
+test('共有を取れるまで専用のセッションの準備を呼ばず、取れたら登録の順に呼ぶ', async t => {
+  const { data, other } = setup(t, { hold: false });
+  assert.equal(other.occupy(), 'ok');
+  const order = [];
+  data.onStorageReady(() => order.push('help'));
+  data.onStorageReady(() => order.push('browser'));
+  assert.equal(data.requestGuard.storageReady(), false);
+  await sleep(20);
+  assert.deepEqual(order, []);
+  other.unoccupy();
+  await sleep(20);
+  assert.deepEqual(order, ['help', 'browser']);
+  assert.equal(data.requestGuard.storageReady(), true);
+  data.onStorageReady(() => order.push('reopened'));
+  assert.deepEqual(order, ['help', 'browser', 'reopened']);
+});
 
 test('保存し直しの保留中に始めた読み込みは、続けて消去が始まっても、消去が終わるまで待つ', async t => {
   const write = deferred();
@@ -671,10 +793,10 @@ test('通知の先は、案内を出すときと消すときに呼ぶ', async t 
   });
   context.data.startCookieResave();
   await sleep(40);
-  assert.deepEqual(seen, [true]);
+  assert.deepEqual(seen, ['restart']);
   held.resolve({ success: true });
   await sleep(5);
-  assert.deepEqual(seen, [true, false]);
+  assert.deepEqual(seen, ['restart', null]);
 });
 
 test('鍵の準備は、暗号化して戻した文字列が一致したときだけ使えるとする', async () => {

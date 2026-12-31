@@ -2448,16 +2448,20 @@ app.whenReady().then(async () => {
   appendCommonBinDirectories();
   // セットアップ状況の確認は、ウィンドウの用意と並行して先に始めておく（最初のペインの判断で待つため）。
   if (setupStatusChecker) startupSetupCheck = setupStatusChecker.check();
-  // アプリ内ブラウザの保存領域を使う前（専用のセッションを作る前）に、共有を取る。
-  internalBrowserData.holdStorage();
+  // アプリ内ブラウザの専用のセッションは、保存領域の共有を取ってから使う。画面の表示は待たせない。
+  // 下の 2 つは、ウィンドウ（アプリ内ブラウザ）の準備より先に登録する。
   if (HELP_FEATURE) {
-    session.fromPartition(PARTITION).protocol.handle('vk-terminals-help', (request) => handleHelpRequest(request, HELP_FEATURE.documentPath));
+    internalBrowserData.onStorageReady(() => {
+      session.fromPartition(PARTITION).protocol.handle('vk-terminals-help', (request) => handleHelpRequest(request, HELP_FEATURE.documentPath));
+    });
+  }
+  // 保存済み Cookie の保存し直しは、終わるまでアプリ内ブラウザのページの読み込みと通信だけを止める。
+  if (EMBEDDED_OPTIONS?.internalBrowserCookieEncryption) {
+    internalBrowserData.onStorageReady(() => internalBrowserData.startCookieResave());
   }
   initialWindowCreated = true;
   createWindow();
   startWidgetWatcher();
-  // 保存済み Cookie の保存し直しは画面の表示を待たせず進め、終わるまでアプリ内ブラウザのページの読み込みと通信だけを止める。
-  if (EMBEDDED_OPTIONS?.internalBrowserCookieEncryption) internalBrowserData.startCookieResave();
   // issue #546: 更新確認の通信中も起動直後から HTTP API を受け付ける。
   startHttpApi();
   // 使用量スナップショットを起動時に温めておく（初回ポーリングで null が返るのを避ける）。

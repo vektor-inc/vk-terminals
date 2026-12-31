@@ -2279,16 +2279,19 @@ test('準備が終わらない案内は、状態欄に出したまま読み込�
     internalBrowserOpen: true,
     syncInternalBrowserLayout: () => { layouts++; },
   };
-  vm.runInNewContext(`${extract('setInternalBrowserNavigationStatus')}${extract('setInternalBrowserStalled')}`, context);
-  context.setInternalBrowserStalled(true);
+  const messages = source.match(/const INTERNAL_BROWSER_STALLED_MESSAGES = \{[\s\S]*?\n};\n/)[0].replace('const ', 'var ');
+  vm.runInNewContext(`${messages}${extract('setInternalBrowserNavigationStatus')}${extract('setInternalBrowserStalled')}`, context);
+  context.setInternalBrowserStalled('waiting');
+  assert.equal(status.textContent, '別に起動しているアプリの処理を待っています。進まない場合は、そちらを終了してください。');
+  context.setInternalBrowserStalled('restart');
   context.setInternalBrowserNavigationStatus('ページを読み込み中');
-  context.setInternalBrowserStalled(true);
+  context.setInternalBrowserStalled('restart');
   assert.equal(status.textContent, 'ページを開く準備が終わりません。アプリを再起動してください。');
-  assert.equal(status.dataset.stalled, 'true');
-  context.setInternalBrowserStalled(false);
+  assert.equal(status.dataset.stalled, 'restart');
+  context.setInternalBrowserStalled(null);
   assert.equal(status.textContent, '');
   assert.equal('stalled' in status.dataset, false);
-  assert.equal(layouts, 2);
+  assert.equal(layouts, 3);
   // 画面を開いた時点のタブの一覧と、後から届く一覧の両方を同じ入口で反映する。
-  assert.match(extract('applyInternalBrowserTabs'), /setInternalBrowserStalled\(payload\.stalled === true\)/);
+  assert.match(extract('applyInternalBrowserTabs'), /setInternalBrowserStalled\(payload\.stalled\)/);
 });

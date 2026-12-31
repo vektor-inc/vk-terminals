@@ -72,8 +72,8 @@ function createBrowserTab(id, host) {
   let activeLoad = null;
   let navigationReady = null;
   let navigationInitialized = false;
-  // ログイン情報を消すためにページを閉じたときの、読み込み直す URL。
-  let suspendedUrl = '';
+  // 後で読み込むページ（ログイン情報を消すために閉じたページと、保存領域の共有を待っているページ）。
+  let suspended = null;
   function syncBounds() {
     host.syncBounds();
   }
@@ -97,7 +97,7 @@ function createBrowserTab(id, host) {
       navigationRequestId,
       navigationOperationId,
       // 保存し直しや消去の終了を待っている読み込みも、読み込み中として表示する。
-      loading: !!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done)),
+      loading: isWaitingStorage() || (!!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done))),
       canGoBack: !!available && (canUseHelpReturn() || canMoveHistory(history, -1, 'canGoBack')),
       canGoForward: !!available && (canUseHelpForward() || canMoveHistory(history, 1, 'canGoForward')),
       ...(selected === true ? { selected: true } : {}),
@@ -375,6 +375,7 @@ function createBrowserTab(id, host) {
     if (!(fromPage ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
     if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0)) return false;
     if (isHelpUrl(url)) { loadHelp(url).catch(() => {}); return true; }
+    if (!view && !host.storageReady()) return holdLoad(url, fromPage, requestId);
     if (!syntheticHelpBack) helpForwardUrl = '';
     ensureView();
     initializeNavigation();
@@ -441,6 +442,7 @@ function createBrowserTab(id, host) {
     if (!isHelpUrl(url)) return false;
     if (isNavigationUrl(currentUrl) && !isHelpUrl(currentUrl)) helpReturnUrl = currentUrl;
     helpForwardUrl = '';
+    if (!view && !host.storageReady()) return Promise.resolve(holdLoad(url, true));
     ensureView();
     const load = beginLoad(url, false, undefined, { help: true });
     const contents = view.webContents;
@@ -504,6 +506,22 @@ function createBrowserTab(id, host) {
     syncBounds();
     publish();
     return completed;
+  }
+
+  // 保存領域の共有を取るまではページを作らず、読み込む内容を覚えて resume() で始める。
+  function holdLoad(url, fromPage, requestId) {
+    suspended = { url, fromPage, requestId };
+    failedUrl = '';
+    pendingUrl = url;
+    navigationResult = null;
+    navigationRequestId = fromPage ? null : requestId ?? null;
+    navigationOperationId = host.nextOperationId();
+    publish();
+    return true;
+  }
+
+  function isWaitingStorage() {
+    return !!suspended && !view && !host.storageReady();
   }
 
   function syncCurrentDocumentUrl(contents) {
@@ -633,9 +651,10 @@ function createBrowserTab(id, host) {
     // 停止の解除を待っている読み込みがあれば、再読み込みで置き換えずに待ち続ける。
     if (name === 'reload' && activeLoad?.waiting && !activeLoad.done) return true;
     // ページを閉じている間の再読み込みは、同じページを開き直す（消去が終わってから読み込む）。
-    if (name === 'reload' && !view && suspendedUrl) {
-      if (!isHelpUrl(suspendedUrl)) return navigate(suspendedUrl, true);
-      loadHelp(suspendedUrl).catch(() => {});
+    if (name === 'reload' && !view && suspended) {
+      if (isWaitingStorage()) return true;
+      if (!isHelpUrl(suspended.url)) return navigate(suspended.url, true);
+      loadHelp(suspended.url).catch(() => {});
       return true;
     }
     if (!view || view.webContents.isDestroyed?.()) return false;
@@ -776,18 +795,18 @@ function createBrowserTab(id, host) {
     navigationResult = null;
     navigationRequestId = null;
     currentUrl = url;
-    suspendedUrl = url;
+    suspended = { url, fromPage: true };
     publish();
     return !!url;
   }
 
   function resume() {
-    const url = suspendedUrl;
-    suspendedUrl = '';
     // 閉じている間に別のページを開いた場合は、そのページを残す。
-    if (!url || view) return;
+    if (!suspended || view || !host.storageReady()) return;
+    const { url, fromPage, requestId } = suspended;
+    suspended = null;
     if (isHelpUrl(url)) loadHelp(url).catch(() => {});
-    else navigate(url, true);
+    else navigate(url, fromPage, requestId);
   }
 
   const tab = {
@@ -812,7 +831,7 @@ function createBrowserTab(id, host) {
       return {
         id, title, favicon,
         url: getTabUrl(),
-        loading: !!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done)),
+        loading: isWaitingStorage() || (!!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done))),
         empty: isEmpty(),
       };
     },
@@ -862,31 +881,8 @@ function createBrowserTab(id, host) {
  * @returns {object} アプリ内ブラウザの操作
  */
 function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine, requestGuard = null } = electron) {
-  const browserSession = session.fromPartition(PARTITION);
-  browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
-  browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
-  browserSession.webRequest.onBeforeRequest((details, callback) => {
-    const decide = () => {
-      // ログイン情報を消している間（issue #847）は、新しい通信を止める。
-      if (requestGuard?.blocked()) return callback({ cancel: true });
-      requestGuard?.sent(details.id);
-      return callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
-    };
-    // Cookie の保存し直しの間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
-    const pending = requestGuard?.pending();
-    if (pending) pending.then(decide);
-    else decide();
-  });
-  if (requestGuard) {
-    // 消す前に送った通信の応答からは、Set-Cookie を取り除く。
-    browserSession.webRequest.onHeadersReceived((details, callback) => {
-      if (!requestGuard.stripsCookies(details.id)) return callback({});
-      return callback({ responseHeaders: Object.fromEntries(Object.entries(details.responseHeaders || {})
-        .filter(([name]) => name.toLowerCase() !== 'set-cookie')) });
-    });
-    browserSession.webRequest.onCompleted(details => requestGuard.finished(details.id));
-    browserSession.webRequest.onErrorOccurred(details => requestGuard.finished(details.id));
-  }
+  // 専用のセッション。保存領域の共有を取ってから用意する（issue #847）。
+  let browserSession = null;
   const tabs = new Map();
   // 画面のタブの行と同じ並び（左から）。
   const tabOrder = [];
@@ -913,6 +909,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     nextOperationId: () => ++navigationOperationId,
     // Cookie の保存し直しと消去が終わるまで、ページの読み込みを始めない。
     pendingPageLoad: () => requestGuard?.pageLoad() || null,
+    storageReady: () => !requestGuard || requestGuard.storageReady(),
     sendFind(tab, payload) {
       if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
     },
@@ -987,8 +984,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       tabs: tabOrder.map(id => tabs.get(id).getSummary()),
       activeTabId: activeTab?.id ?? null,
       maxTabs: MAX_TABS,
-      // 保存し直しの準備が終わらないことを画面へ知らせる。
-      ...(requestGuard?.stalled() ? { stalled: true } : {}),
+      // ページを開くのを待たせている理由を画面へ知らせる。
+      ...(requestGuard?.stalled() ? { stalled: requestGuard.stalled() } : {}),
     };
   }
 
@@ -1088,7 +1085,34 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       }
     });
   };
-  browserSession.on('will-download', saveDownload);
+  function setupSession() {
+    browserSession = session.fromPartition(PARTITION);
+    browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
+    browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
+    browserSession.webRequest.onBeforeRequest((details, callback) => {
+      const decide = () => {
+        // ログイン情報を消している間（issue #847）は、新しい通信を止める。
+        if (requestGuard?.blocked()) return callback({ cancel: true });
+        requestGuard?.sent(details.id);
+        return callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
+      };
+      // Cookie の保存し直しの間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
+      const pending = requestGuard?.pending();
+      if (pending) pending.then(decide);
+      else decide();
+    });
+    if (requestGuard) {
+      // 消す前に送った通信の応答からは、Set-Cookie を取り除く。
+      browserSession.webRequest.onHeadersReceived((details, callback) => {
+        if (!requestGuard.stripsCookies(details.id)) return callback({});
+        return callback({ responseHeaders: Object.fromEntries(Object.entries(details.responseHeaders || {})
+          .filter(([name]) => name.toLowerCase() !== 'set-cookie')) });
+      });
+      browserSession.webRequest.onCompleted(details => requestGuard.finished(details.id));
+      browserSession.webRequest.onErrorOccurred(details => requestGuard.finished(details.id));
+    }
+    browserSession.on('will-download', saveDownload);
+  }
 
   /**
    * タブを 1 つ作って一覧に足す（選びはしない）。上限に達しているときは作らない。
@@ -1240,12 +1264,29 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    browserSession.removeListener('will-download', saveDownload);
+    browserSession?.removeListener('will-download', saveDownload);
     cancelActiveDownloads();
     for (const tab of tabs.values()) tab.destroy();
   }
 
   activeTab = tabs.get(addTab());
+
+  function resumeTabs() {
+    if (destroyed) return;
+    for (const id of tabOrder) tabs.get(id).resume();
+    syncBounds();
+    sendTabs();
+  }
+
+  if (!requestGuard) setupSession();
+  else {
+    requestGuard.onStorageReady(() => {
+      if (destroyed) return;
+      setupSession();
+      // 共有を待っている間に開こうとしたページを読み込む。
+      resumeTabs();
+    });
+  }
 
   return {
     navigate(url, fromPage = false, requestId, { tabId } = {}) {
@@ -1288,12 +1329,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     suspendTabs() {
       return tabOrder.filter(id => tabs.get(id).suspend()).length;
     },
-    resumeTabs() {
-      if (destroyed) return;
-      for (const id of tabOrder) tabs.get(id).resume();
-      syncBounds();
-      sendTabs();
-    },
+    resumeTabs,
     getActiveTabId() { return activeTab?.id ?? null; },
     destroy,
     showDownload(id) {

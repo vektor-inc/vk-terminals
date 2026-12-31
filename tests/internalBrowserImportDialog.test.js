@@ -421,6 +421,57 @@ test('保存を確認できなかった結果は、明細・要約・読み上�
   for (const row of rows) assert.match(row, /アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ/);
 });
 
+test('保存を確認できないサイトは「開く」を押せず、取り込んだサイトは開ける', async () => {
+  for (const status of ['save-unconfirmed', 'restore-unconfirmed']) {
+    const { check, click, urls, $, document } = setup({
+      imports: [result({ 'example.com': status, 'google.com': 'imported' })],
+    });
+    await settle();
+    await check('example.com', 'google.com');
+    await click('次へ（2 サイト）');
+    await click('取り込む');
+    const open = site => document.querySelector(`[aria-label="${site} を開く"]`);
+    assert.equal(open('example.com').disabled, true, status);
+    open('example.com').click();
+    await settle();
+    assert.deepEqual(urls, [], status);
+    assert.ok($('.confirm-overlay'));
+    assert.equal(open('google.com').disabled, false);
+    open('google.com').click();
+    await settle();
+    assert.deepEqual(urls, ['https://google.com/'], status);
+  }
+});
+
+test('結果の下の案内は、行の案内や再起動の案内と食い違わないものだけを出す', async () => {
+  const retry = '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。';
+  const retryAfterRestart = '取り込めなかったサイトは、アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください。';
+  const openedHint = '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
+  for (const [statuses, extra, expected] of [
+    [['imported'], {}, [openedHint]],
+    [['failed'], {}, [retry, openedHint]],
+    [['restore-failed'], {}, [retry, openedHint]],
+    [['no-cookies'], {}, [openedHint]],
+    [['save-unconfirmed'], {}, []],
+    [['restore-unconfirmed'], {}, []],
+    [['save-unconfirmed', 'failed'], {}, [retry]],
+    [['restore-unconfirmed', 'imported'], {}, [openedHint]],
+    [['restore-failed'], { restart: true }, [retryAfterRestart, openedHint]],
+  ]) {
+    const sites = ['example.com', 'google.com'].slice(0, statuses.length);
+    const { check, click, document } = setup({
+      imports: [result(Object.fromEntries(sites.map((site, index) => [site, statuses[index]])), extra)],
+    });
+    await settle();
+    await check(...sites);
+    await click(`次へ（${sites.length} サイト）`);
+    await click('取り込む');
+    const shown = [...document.querySelectorAll('p.chrome-import-sub')].map(node => node.textContent)
+      .filter(value => [retry, retryAfterRestart, openedHint].includes(value));
+    assert.deepEqual(shown, expected, `${statuses} ${JSON.stringify(extra)}`);
+  }
+});
+
 test('途中で中断した結果は、残りのサイトを取り込んでいないことを一覧の下に出して読み上げる', async () => {
   const interruptedText = '途中で問題が起きたため、残りのサイトは取り込んでいません。';
   for (const interrupted of [true, false]) {

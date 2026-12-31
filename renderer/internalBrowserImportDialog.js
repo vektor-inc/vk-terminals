@@ -50,6 +50,8 @@ const STATUSES = {
   'save-unconfirmed': '取り込んだ Cookie の保存を確認できませんでした。アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ、この画面を開き直して取り込んでください',
   'restore-unconfirmed': '取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした。アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければログインし直してください',
 };
+// 保存を確認できなかった結果。再起動の前に開くとログインできて見えるため、「開く」を押せなくする。
+const UNCONFIRMED = ['save-unconfirmed', 'restore-unconfirmed'];
 const FALLBACK = 'うまく処理できませんでした。もう一度お試しください。直らない場合は、アプリを再起動してください。';
 const messageFor = reason => MESSAGES[reason] || FALLBACK;
 
@@ -415,10 +417,14 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
     const showResult = ({ results, interrupted, restart }) => {
       const countOf = (...statuses) => results.filter(item => statuses.includes(item.status)).length;
       const imported = countOf('imported');
-      const unsaved = countOf('save-unconfirmed', 'restore-unconfirmed');
+      const unsaved = countOf(...UNCONFIRMED);
       const rest = results.length - imported - unsaved;
       // Cookie が無いだけのサイトは、取り込み直しても変わらないため、案内の対象にしない。
-      const failed = countOf('failed', 'restore-failed', 'restore-unconfirmed');
+      // 保存を確認できないサイトは、行に再起動してからの行動を書いているため、含めない。
+      const failed = countOf('failed', 'restore-failed');
+      const retryText = restart
+        ? '取り込めなかったサイトは、アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください。'
+        : '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。';
       const summary = [
         imported ? `${imported} サイトを取り込みました。` : '',
         unsaved ? `${unsaved} サイトは保存を確認できませんでした。` : '',
@@ -444,8 +450,8 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
           limit.scrollIntoView?.({ block: 'nearest' });
         });
         openButton.setAttribute('aria-label', `${item.site} を開く`);
-        // 再起動するまでページを読み込めないため、押せない状態で残す。
-        openButton.disabled = Boolean(restart);
+        // 再起動するまでページを読み込めない場合と、保存を確認できない場合は、押せない状態で残す。
+        openButton.disabled = Boolean(restart) || UNCONFIRMED.includes(item.status);
         row.append(text, openButton);
         return row;
       }));
@@ -453,8 +459,10 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       const summaryBlock = element('div', 'chrome-import-field');
       summaryBlock.append(element('h3', 'chrome-import-heading', summary), list, limit,
         ...(interrupted ? [element('p', 'chrome-import-sub', interruptedText)] : []),
-        ...(failed ? [element('p', 'chrome-import-sub', '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。')] : []),
-        element('p', 'chrome-import-sub', '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。'));
+        ...(failed ? [element('p', 'chrome-import-sub', retryText)] : []),
+        // 保存を確認できないサイトだけの結果では、行の案内と食い違うため出さない。
+        ...(imported || !unsaved
+          ? [element('p', 'chrome-import-sub', '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。')] : []));
       const logout = notice('補足', [
         'サイトのログアウトを使うと、Chrome もログアウトすることがあります。アプリ内だけログアウトするには、タブの行の「⋯」から「アプリ内ブラウザのログイン情報を消す」を選んでください。',
       ]);

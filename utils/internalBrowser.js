@@ -25,17 +25,48 @@ const isSameDocumentUrl = (left, right) => {
   }
 };
 
-// URL に書かれたユーザー名とパスワードを除く。どちらも無い URL と HTTP(S) 以外は、文字列を変えずに返す。
-function removeUrlUserInfo(url) {
-  try {
-    const parsed = new URL(url);
-    if (!['http:', 'https:'].includes(parsed.protocol) || (!parsed.username && !parsed.password)) return url;
+// 開き直す URL から除く項目の名前。名前全体で判定し、大文字と小文字は区別しない。
+const LOGIN_PARAM_NAMES = new Set(['token', 'access_token', 'id_token', 'refresh_token', 'auth_token']);
+
+// & でつないだ項目から対象の名前の項目だけを抜く。残る項目の並びと符号化は変えない。
+// 対象が無ければ null を返す。requireValue は「名前=値」の形の項目だけを対象にする指定。
+function removeLoginParams(params, { requireValue = false } = {}) {
+  const items = params.split('&');
+  const kept = items.filter(item => {
+    if (requireValue && !item.includes('=')) return true;
+    // 先頭の & は、項目の先頭の ? を URLSearchParams が読み飛ばさないために付ける。
+    const [name] = new URLSearchParams(`&${item}`).keys();
+    return !LOGIN_PARAM_NAMES.has(name?.toLowerCase());
+  });
+  return kept.length === items.length ? null : kept.join('&');
+}
+
+// URL に書かれたユーザー名・パスワードと、クエリとフラグメントの対象の項目を除く。
+// 除くものが無い URL と HTTP(S) 以外は、文字列を変えずに返す。
+function removeUrlCredentials(url) {
+  let parsed;
+  try { parsed = new URL(url); }
+  catch (_error) { return url; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return url;
+  let result = url;
+  if (parsed.username || parsed.password) {
     parsed.username = '';
     parsed.password = '';
-    return parsed.href;
-  } catch (_error) {
-    return url;
+    result = parsed.href;
   }
+  const [, base, query, fragment] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(result);
+  const keptQuery = query === undefined ? null : removeLoginParams(query.slice(1));
+  // フラグメントは、#/path?名前=値 のようなパスを除いた残りを項目の並びとして扱う。
+  const [, path = '', params] = /^([^=&]*[?#]|!?\/)?(.*)$/s.exec(fragment?.slice(1) ?? '');
+  const keptParams = removeLoginParams(params, { requireValue: true });
+  if (keptQuery === null && keptParams === null) return result;
+  const nextQuery = keptQuery === null ? query ?? '' : keptQuery && `?${keptQuery}`;
+  let nextFragment = fragment ?? '';
+  if (keptParams !== null) {
+    const body = keptParams ? path + keptParams : path.replace(/[?#]$/, '');
+    nextFragment = body && `#${body}`;
+  }
+  return base + nextQuery + nextFragment;
 }
 
 /**
@@ -840,7 +871,7 @@ function createBrowserTab(id, host) {
     const requestId = pending ? navigationRequestId ?? undefined : undefined;
     // 消す直前に表示していたページを開き直す。表示が切り替わる前の URL 指定の読み込みは、その指定先にする。
     // 表示したページがまだ無いタブは、読み込み先を開き直す。
-    const url = removeUrlUserInfo((isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
+    const url = removeUrlCredentials((isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
       || getTabUrl() || (pending ? activeLoad.url : ''));
     // 使い方ガイドの戻る・進むの行き先は、開き直すページへ持ち越さない。
     helpReturnUrl = '';

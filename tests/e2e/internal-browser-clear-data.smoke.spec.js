@@ -151,7 +151,7 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
     // @step 「すべて消す」を押す
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
     // @check 2 回目の確認は出ずに結果になり、ボタンは「閉じる」だけになる
-    await expect(dialog).toContainText('ログイン情報を消し、開いていたタブを読み込み直しました。');
+    await expect(dialog).toContainText('ログイン情報を消しました。開いていたタブは自動で読み込み直します。');
     await expect(dialog.getByRole('button')).toHaveText(['閉じる']);
     // @check Cookie と保存データが消え、ページは読み込み直されている
     expect(await cookieNames(app)).toEqual([]);
@@ -334,7 +334,7 @@ test('消すと開いているページを閉じるため、応答待ちの通�
     await win.getByRole('button', { name: MENU_NAME }).click();
     const dialog = win.getByRole('alertdialog');
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    await expect(dialog).toContainText('ログイン情報を消し、開いていたタブを読み込み直しました。');
+    await expect(dialog).toContainText('ログイン情報を消しました。開いていたタブは自動で読み込み直します。');
     respond();
     // @check ページは読み込み直され、Cookie は保存されない
     await expect.poll(loaded).toBe(true);

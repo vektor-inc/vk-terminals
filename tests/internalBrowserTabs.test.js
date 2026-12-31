@@ -1121,3 +1121,83 @@ test('使い方ガイドの戻り先と進み先は、開き直したページ�
     browser.destroy();
   }
 });
+
+test('開き直す URL から対象の項目を除く（表示・読み込み中・失敗の各状態と、自動の開き直し・手動の再読み込み）', async () => {
+  const before = 'https://example.com/a?q=a%20b+c&token=synthetic#access_token=synthetic&page=2';
+  const expected = 'https://example.com/a?q=a%20b+c#page=2';
+  const cases = {
+    表示したページ: async ({ browser, page }) => {
+      browser.navigate(before, false, 5);
+      await page().complete(before);
+    },
+    読み込み中のページ: async ({ browser }) => {
+      browser.navigate(before, false, 5);
+      await flushBrowserLoads();
+    },
+    表示できなかったページ: async ({ browser, page }) => {
+      browser.navigate(before, false, 5);
+      await page().fail(-105, before);
+    },
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    for (const reload of [false, true]) {
+      const context = suspendable();
+      const { browser, states, suspend, resume, page } = context;
+      await prepare(context);
+      const sent = states().length;
+      suspend();
+      if (reload) assert.equal(browser.action('reload'), true, name);
+      await resume();
+      assert.equal(page().requestedUrl, expected, name);
+      assert.equal(browser.getTabsState().tabs[0].url, expected, name);
+      assert.equal(states().slice(sent).some(state => [state.url, state.pendingUrl, state.failedUrl]
+        .some(url => url.includes('synthetic'))), false, name);
+    }
+  }
+});
+
+test('開き直す URL の項目は名前全体で判定し、残る部分の文字列を変えない', async () => {
+  const base = 'https://example.com/a';
+  const removed = [
+    // 対象の名前のすべて。大文字と小文字は区別せず、同じ名前は全部除く。
+    ['?token=1&access_token=2&id_token=3&refresh_token=4&auth_token=5', ''],
+    ['?Token=1&x=1&TOKEN=2&token=3', '?x=1'],
+    ['?token', ''],
+    ['?%74oken=1&y=%2F+%20&empty=&flag', '?y=%2F+%20&empty=&flag'],
+    ['?token=1&&x=1', '?&x=1'],
+    ['?x=1&token=1#section', '?x=1#section'],
+    ['#access_token=1&token_type=bearer&expires_in=60', '#token_type=bearer&expires_in=60'],
+    ['#state=a%20b&id_token=1', '#state=a%20b'],
+    ['#token=1', ''],
+    ['#/path?token=1', '#/path'],
+    ['#!/path?x=1&token=1', '#!/path?x=1'],
+    ['#/access_token=1&state=2', '#/state=2'],
+    ['#/access_token=1', '#/'],
+    ['#/callback#access_token=1', '#/callback'],
+    ['#redirect=/b?x=1&access_token=1', '#redirect=/b?x=1'],
+    ['?token=1#/path?token=2&x=1', '#/path?x=1'],
+  ];
+  const unchanged = [
+    '?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token',
+    '??token=1',
+    '?q=a%20b+c&&x=',
+    '?',
+    '#',
+    '#section',
+    '#token',
+    '#/token',
+    '#/path?pageToken=1',
+    '#/users/token=1',
+    '/token=1',
+  ];
+  const reopen = async url => {
+    const context = suspendable();
+    context.browser.navigate(url, false, 5);
+    await flushBrowserLoads();
+    return reopenedUrl(context);
+  };
+  for (const [suffix, expected] of removed) assert.equal(await reopen(base + suffix), base + expected, suffix);
+  for (const suffix of unchanged) assert.equal(await reopen(base + suffix), base + suffix, suffix);
+  // ユーザー名とパスワードの除去と重なる場合。
+  assert.equal(await reopen('https://user:synthetic@example.com/a?token=1&x=1'), `${base}?x=1`);
+});

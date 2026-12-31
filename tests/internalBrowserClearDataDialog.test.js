@@ -58,7 +58,8 @@ test('「すべて消す」は 2 回目の確認なしで消し、消してい�
   escape();
   assert.ok(document.querySelector('.confirm-overlay'));
   await settle();
-  assert.equal(messageOf(document), 'ログイン情報を消し、開いていたタブを読み込み直しました。');
+  assert.deepEqual([...document.querySelectorAll('.confirm-message p')].map(node => node.textContent),
+    ['ログイン情報を消しました。', '開いていたタブは自動で読み込み直します。']);
   assert.deepEqual(visible(buttons), ['閉じる']);
   assert.equal(document.activeElement, buttons()[0]);
   buttons()[0].click();
@@ -78,7 +79,7 @@ test('開いているタブが無ければ、読み込み直したとは書か�
   }
 });
 
-test('失敗したら読み込み直したことと次の行動を出し、もう一度消せる', async () => {
+test('失敗したら自動で読み込み直すことと次の行動を出し、もう一度消せる', async () => {
   for (const failure of [{ ok: false, tabs: 1 }, new Error('ipc')]) {
     const { document, calls, open, opener, buttons } = setup([failure, { ok: true, tabs: 1 }]);
     open(opener);
@@ -86,7 +87,8 @@ test('失敗したら読み込み直したことと次の行動を出し、も�
     await settle();
     assert.match(messageOf(document), /消せなかった可能性があります/);
     assert.match(messageOf(document), /もう一度「すべて消す」を押してください/);
-    assert.equal(/開いていたタブは読み込み直しました/.test(messageOf(document)), !(failure instanceof Error));
+    assert.equal(/開いていたタブは自動で読み込み直します。/.test(messageOf(document)), !(failure instanceof Error));
+    assert.doesNotMatch(messageOf(document), /読み込み直しました/);
     assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
     buttons()[1].click();
     await settle();

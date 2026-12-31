@@ -165,7 +165,7 @@ test('OS の確認で取りやめたら、何も知らせずに確認の画面�
 
 test('一部が失敗した結果は件数とサイトごとの理由を出し、開けないときは案内する', async () => {
   const { check, click, text, document, urls, $ } = setup({
-    imports: [result({ 'example.com': 'failed', 'google.com': 'imported' })], opened: [{ result: 'limit' }, { result: 'opened' }],
+    imports: [result({ 'example.com': 'failed', 'google.com': 'imported' })], opened: [{ result: 'limit' }, false, { result: 'opened' }],
   });
   await settle();
   await check('example.com', 'google.com');
@@ -178,10 +178,15 @@ test('一部が失敗した結果は件数とサイトごとの理由を出し�
   open().click();
   await settle();
   assert.match($('.chrome-import-limit').textContent, /タブは 10 個まで/);
+  assert.match($('.chrome-import-limit').textContent, /アプリ内ブラウザで https:\/\/google\.com\/ を開いてください。/);
   assert.ok($('.confirm-overlay'));
   open().click();
   await settle();
-  assert.deepEqual(urls, ['https://google.com/', 'https://google.com/']);
+  assert.equal($('.chrome-import-limit').textContent,
+    '開けませんでした。この画面を閉じて、アプリ内ブラウザで https://google.com/ を開いてください。');
+  open().click();
+  await settle();
+  assert.deepEqual(urls, ['https://google.com/', 'https://google.com/', 'https://google.com/']);
   assert.equal($('.confirm-overlay'), null);
 });
 

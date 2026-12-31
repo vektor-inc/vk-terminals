@@ -351,7 +351,7 @@ function createInternalBrowserData({
   }
   update();
 
-  // 通信を待たせるのは、共有が無い間と保存し直しの間、書き込みの結果が分からない間。
+  // 通信を待たせるのは、共有が無い間と保存し直しの間、Chrome からの取り込みの間、書き込みの結果が分からない間。
   const networkHeld = () => !lock.held() || !!resaving || importing || writeUnknown;
   // ページの読み込みは、消去の間も待たせる。
   const pageHeld = () => networkHeld() || !!clearing;

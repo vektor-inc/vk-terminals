@@ -449,8 +449,8 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
           catch (_) { opened = null; }
           if (opened && opened.result !== 'limit') return close();
           limit.textContent = opened
-            ? `タブは ${maxTabs()} 個まで開けます。この画面を閉じて使わないタブを閉じてから、アプリ内ブラウザで ${item.site} を開いてください。`
-            : `開けませんでした。この画面を閉じて、アプリ内ブラウザで ${item.site} を開いてください。`;
+            ? `タブは ${maxTabs()} 個まで開けます。この画面を閉じて使わないタブを閉じてから、アプリ内ブラウザで ${item.url} を開いてください。`
+            : `開けませんでした。この画面を閉じて、アプリ内ブラウザで ${item.url} を開いてください。`;
           limit.hidden = false;
           limit.scrollIntoView?.({ block: 'nearest' });
         });

@@ -45,7 +45,8 @@ async function start({ extra = 0 } = {}) {
       const target = session.fromPartition(partition);
       global.__pageRequests = 0;
       target.protocol.handle('https', request => {
-        if (request.url === 'https://example.com/') global.__pageRequests++;
+        // request.url にはハッシュが付くため、除いてから同じ文書の読み込みを数える。
+        if (request.url.split('#')[0] === 'https://example.com/') global.__pageRequests++;
         return new Response('<!doctype html><title>取り込み先</title>',
           { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
       });

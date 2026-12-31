@@ -22,22 +22,44 @@ async function start(prefix) {
     port: await getFreePort(), prefix, isolatedProfile: true,
     config: { confirmClose: 'never', openInitialPane: false },
   });
-  // 専用セッションの https をアプリ内で応答し、OS 標準のメニューは最初の項目を選んだことにする。
-  await launched.app.evaluate(({ session, Menu }, partition) => {
-    session.fromPartition(partition).protocol.handle('https', () => new Response(
-      '<!doctype html><title>ログイン済みのページ</title><input aria-label="下書き">',
-      { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
-    ));
-    Menu.prototype.popup = function popup() {
-      global.__menuLabels = this.items.map(item => item.label);
-      this.items[0].click();
-    };
-  }, PARTITION);
+  try {
+    // 専用セッションの https をアプリ内で応答し、OS 標準のメニューは最初の項目を選んだことにする。
+    await launched.app.evaluate(({ session, Menu }, partition) => {
+      session.fromPartition(partition).protocol.handle('https', () => new Response(
+        '<!doctype html><title>ログイン済みのページ</title><input aria-label="下書き">',
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+      ));
+      Menu.prototype.popup = function popup() {
+        global.__menuLabels = this.items.map(item => item.label);
+        this.items[0].click();
+      };
+    }, PARTITION);
+  } catch (error) {
+    await closeApp(launched);
+    throw error;
+  }
   return launched;
 }
 
 const inPage = (app, code) => app.evaluate(({ webContents }, script) => webContents.getAllWebContents()
   .find(contents => contents.getURL().startsWith('https://login.example/')).executeJavaScript(script), code);
+// ページの要素の中央を実際にクリックして、文字を打つ。
+async function typeInPage(app, selector, text) {
+  const point = await inPage(app, `(() => {
+    const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+  })()`);
+  await app.evaluate(({ webContents }, { x, y, characters }) => {
+    const contents = webContents.getAllWebContents()
+      .find(candidate => candidate.getURL().startsWith('https://login.example/'));
+    contents.focus();
+    for (const type of ['mouseDown', 'mouseUp']) contents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1 });
+    for (const keyCode of characters) {
+      for (const type of ['keyDown', 'char', 'keyUp']) contents.sendInputEvent({ type, keyCode });
+    }
+  }, { ...point, characters: [...text] });
+}
+
 const cookieNames = app => app.evaluate(async ({ session }, partition) => (
   (await session.fromPartition(partition).cookies.get({})).map(cookie => cookie.name).sort()
 ), PARTITION);
@@ -109,8 +131,11 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
       localStorage.setItem('token', 'synthetic'); sessionStorage.setItem('token', 'synthetic');`);
     await expect.poll(() => cookieNames(app)).toEqual(['token']);
     // 離れる前の確認を出すページでも、閉じて消せることを確かめる。
-    await inPage(app, `window.onbeforeunload = event => { event.preventDefault(); return 'x'; };
-      document.querySelector("input").value = "読み込み直しで消える";`);
+    await inPage(app, `window.onbeforeunload = event => { event.preventDefault(); return 'x'; };`);
+    // 離脱確認は、利用者がページを操作した後にだけ出る。入力欄を実際にクリックして文字を打つ。
+    await typeInPage(app, 'input', 'draft');
+    await expect.poll(() => inPage(app, 'navigator.userActivation.hasBeenActive')).toBe(true);
+    await expect.poll(() => inPage(app, 'document.querySelector("input").value')).toBe('draft');
 
     // @step タブの行の「⋯」を押す
     await win.getByRole('button', { name: MENU_NAME }).click();
@@ -213,7 +238,9 @@ test('暗号化を有効にした Electron で、保存済みの Cookie が暗�
     let before;
     try { before = await writeCookies(launched.app); }
     finally { await closeApp(launched); }
-    expect(inspectCookieStore(profile.storagePath)).toEqual({ kept: 5, plain: 5 });
+    const stored = inspectCookieStore(profile.storagePath);
+    expect(stored).toMatchObject({ valid: 5, plain: 5 });
+    expect(stored.keys.size).toBe(5);
 
     // @step 暗号化を有効にした Electron で、同じ保存領域を internalBrowserCookieEncryption: true で起動する
     launched = await profile.launch(true, encrypting);
@@ -222,7 +249,9 @@ test('暗号化を有効にした Electron で、保存済みの Cookie が暗�
       await expect.poll(() => fs.existsSync(profile.marker)).toBe(true);
     } finally { await closeApp(launched); }
     // @check 保存ファイルの行は減らず、暗号化されていない行が無い
-    expect(inspectCookieStore(profile.storagePath)).toEqual({ kept: 5, plain: 0 });
+    const encrypted = inspectCookieStore(profile.storagePath);
+    expect(encrypted).toMatchObject({ valid: 5, plain: 0 });
+    expect([...encrypted.keys].sort()).toEqual([...stored.keys].sort());
 
     // @step もう一度起動する
     launched = await profile.launch(true, encrypting);

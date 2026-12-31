@@ -96,7 +96,8 @@ function createBrowserTab(id, host) {
       navigationResult,
       navigationRequestId,
       navigationOperationId,
-      loading: !!available && contents.isLoading(),
+      // 保存し直しや消去の終了を待っている読み込みも、読み込み中として表示する。
+      loading: !!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done)),
       canGoBack: !!available && (canUseHelpReturn() || canMoveHistory(history, -1, 'canGoBack')),
       canGoForward: !!available && (canUseHelpForward() || canMoveHistory(history, 1, 'canGoForward')),
       ...(selected === true ? { selected: true } : {}),
@@ -380,8 +381,10 @@ function createBrowserTab(id, host) {
     const load = beginLoad(url, fromPage, requestId, { syntheticHelpBack });
     const contents = view.webContents;
     const pendingPageLoad = host.pendingPageLoad();
+    load.waiting = !!pendingPageLoad;
     const ready = pendingPageLoad ? Promise.all([navigationReady, pendingPageLoad]) : navigationReady;
     ready.then(async () => {
+      load.waiting = false;
       if (activeLoad !== load || load.done) return;
       if (!debuggerAvailable) throw new Error('Navigation debugger unavailable');
       load.started = true;
@@ -410,6 +413,8 @@ function createBrowserTab(id, host) {
 
   function navigateFromHelp(url) {
     if (!isNavigationUrl(url) || isHelpUrl(url)) return false;
+    // 読み込みを止めている間は、終了を待つ通常の開き方にする。
+    if (host.pendingPageLoad()) return navigate(url, true, undefined, { syntheticHelpBack: true });
     ensureView();
     initializeNavigation();
     const contents = view.webContents;
@@ -484,13 +489,17 @@ function createBrowserTab(id, host) {
     // Electron may reject the previous loadURL promise on a reload. The guide's
     // main-frame events above decide this operation's result.
     const start = () => {
+      load.waiting = false;
       if (activeLoad !== load || load.done) return;
       load.started = true;
       try { contents.loadURL(url).catch(() => {}); }
       catch (error) { load.rejectHelp(error); }
     };
     // Do not abort the initial about:blank/CDP handshake with the guide load.
-    if (navigationReady && !navigationInitialized) navigationReady.catch(() => {}).then(start);
+    const waits = [host.pendingPageLoad()];
+    load.waiting = !!waits[0];
+    if (navigationReady && !navigationInitialized) waits.push(navigationReady.catch(() => {}));
+    if (waits.some(Boolean)) Promise.all(waits).then(start);
     else start();
     syncBounds();
     publish();
@@ -621,6 +630,12 @@ function createBrowserTab(id, host) {
   }
 
   function action(name) {
+    // ページを閉じている間の再読み込みは、同じページを開き直す（消去が終わってから読み込む）。
+    if (name === 'reload' && !view && suspendedUrl) {
+      if (!isHelpUrl(suspendedUrl)) return navigate(suspendedUrl, true);
+      loadHelp(suspendedUrl).catch(() => {});
+      return true;
+    }
     if (!view || view.webContents.isDestroyed?.()) return false;
     const history = view.webContents.navigationHistory;
     if (name === 'back') {
@@ -795,7 +810,7 @@ function createBrowserTab(id, host) {
       return {
         id, title, favicon,
         url: getTabUrl(),
-        loading: !!available && contents.isLoading(),
+        loading: !!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done)),
         empty: isEmpty(),
       };
     },

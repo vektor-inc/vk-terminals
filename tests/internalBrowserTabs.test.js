@@ -599,3 +599,47 @@ test('ページを閉じている間に別のページを開いたタブは、�
   assert.equal(views.length, 2);
   assert.deepEqual(views[1].webContents.loads.map(load => load.url), ['https://example.com/new']);
 });
+
+test('消すためにページを閉じている間の再読み込みは、読み込み中として受け付け、終わってから読み込む', async () => {
+  let release;
+  let pending = null;
+  const { browser, views, states } = setup({ requestGuard: guard({ pageLoad: () => pending }) });
+  browser.navigate('https://example.com/a', false, 1);
+  await flushBrowserLoads();
+  browser.suspendTabs();
+  pending = new Promise(resolve => { release = resolve; });
+  assert.equal(browser.action('reload'), true);
+  await flushBrowserLoads();
+  assert.equal(views.length, 2);
+  assert.equal(views[1].webContents.loads.length, 0);
+  assert.equal(states().at(-1).loading, true);
+  release();
+  pending = null;
+  browser.resumeTabs();
+  await flushBrowserLoads();
+  assert.deepEqual(views[1].webContents.loads.map(load => load.url), ['https://example.com/a']);
+});
+
+test('読み込みを止めている間は、URL の入力も読み込み中として表示し、案内ページも開かない', async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let gate = pending;
+  const { browser, views, states } = setup({ requestGuard: guard({ pageLoad: () => gate }) });
+  browser.navigate('https://example.com/a', false, 1);
+  await flushBrowserLoads();
+  assert.equal(states().at(-1).loading, true);
+  assert.equal(states().at(-1).pendingUrl, 'https://example.com/a');
+  browser.newTab();
+  const loaded = [];
+  browser.navigate('vk-terminals-help://guide/', true);
+  const help = views.at(-1).webContents;
+  const original = help.loadURL.bind(help);
+  help.loadURL = url => { loaded.push(url); return original(url); };
+  await flushBrowserLoads();
+  assert.deepEqual(loaded, []);
+  assert.equal(states().at(-1).loading, true);
+  release();
+  gate = null;
+  await flushBrowserLoads();
+  assert.deepEqual(loaded, ['vk-terminals-help://guide/']);
+});

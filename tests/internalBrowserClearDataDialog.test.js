@@ -102,6 +102,7 @@ test('消去がまだ終わっていないときは、終わったら読み込�
   await settle();
   assert.match(messageOf(document), /消去がまだ終わっていません/);
   assert.match(messageOf(document), /消去が終わると読み込み直します/);
+  assert.match(messageOf(document), /消去が終わるまで、アプリ内ブラウザのページは開けません。/);
   assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
 });
 

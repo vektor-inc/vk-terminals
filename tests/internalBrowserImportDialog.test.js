@@ -443,32 +443,106 @@ test('保存を確認できないサイトは「開く」を押せず、取り�
   }
 });
 
-test('結果の下の案内は、行の案内や再起動の案内と食い違わないものだけを出す', async () => {
+// 結果画面の期待結果の表。状態の記号は I=imported、N=no-cookies、F=failed、R=restore-failed、
+// S=save-unconfirmed、U=restore-unconfirmed。
+// R、S、U はどれかが出ると以降のサイトを書き換えないため、同時には出ない。
+// restart は書き込みの応答が無かった結果（F、R、U）があるときだけで、それより後は書き換えないため S とは並ばない。
+// interrupted は残りのサイトを failed にするため、F があるときだけ。
+// retry は一覧の下の再試行の案内（all=全体、rest=保存を確認できなかったサイトを除く）、
+// hint は「開いてもログイン済みにならない…」の案内の有無。
+const RESULT_TABLE = [
+  // 状態, retry, hint
+  ['I', '', true],
+  ['N', '', true],
+  ['F', 'all', true],
+  ['IN', '', true],
+  ['IF', 'all', true],
+  ['NF', 'all', true],
+  ['INF', 'all', true],
+  ['R', 'all', true],
+  ['IR', 'all', true],
+  ['NR', 'all', true],
+  ['FR', 'all', true],
+  ['INR', 'all', true],
+  ['IFR', 'all', true],
+  ['NFR', 'all', true],
+  ['INFR', 'all', true],
+  ['S', '', false],
+  ['IS', '', true],
+  ['NS', '', true],
+  ['FS', 'rest', false],
+  ['INS', '', true],
+  ['IFS', 'rest', true],
+  ['NFS', 'rest', true],
+  ['INFS', 'rest', true],
+  ['U', '', false],
+  ['IU', '', true],
+  ['NU', '', true],
+  ['FU', 'rest', false],
+  ['INU', '', true],
+  ['IFU', 'rest', true],
+  ['NFU', 'rest', true],
+  ['INFU', 'rest', true],
+];
+
+test('結果の画面は、状態の組み合わせと再起動・中断の有無ごとに、表のとおりの行・「開く」・案内を出す', async () => {
+  const statusOf = {
+    I: 'imported', N: 'no-cookies', F: 'failed', R: 'restore-failed', S: 'save-unconfirmed', U: 'restore-unconfirmed',
+  };
+  const restoreFailed = '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。';
+  const unconfirmed = 'アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ';
+  // 行の文面と、再起動が要らないときに「開く」を押せるか。
+  const rowOf = {
+    I: ['取り込みました', true],
+    N: ['取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません', true],
+    F: ['取り込めませんでした。アプリ内の Cookie は変えていません', true],
+    R: [`${restoreFailed}このサイトではログインし直してください`, true],
+    S: [`取り込んだ Cookie の保存を確認できませんでした。${unconfirmed}、この画面を開き直して取り込んでください`, false],
+    U: [`取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした。${unconfirmed}、この画面を開き直して取り込むか、ログインし直してください`, false],
+  };
+  const restartRestoreFailed = `${restoreFailed}このサイトでは、アプリを再起動してからログインし直してください`;
+  const except = '保存を確認できなかったサイトを除き、';
   const retry = '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。';
   const retryAfterRestart = '取り込めなかったサイトは、アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください。';
-  const openedHint = '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
-  for (const [statuses, extra, expected] of [
-    [['imported'], {}, [openedHint]],
-    [['failed'], {}, [retry, openedHint]],
-    [['restore-failed'], {}, [retry, openedHint]],
-    [['no-cookies'], {}, [openedHint]],
-    [['save-unconfirmed'], {}, []],
-    [['restore-unconfirmed'], {}, []],
-    [['save-unconfirmed', 'failed'], {}, [retry]],
-    [['restore-unconfirmed', 'imported'], {}, [openedHint]],
-    [['restore-failed'], { restart: true }, [retryAfterRestart, openedHint]],
-  ]) {
-    const sites = ['example.com', 'google.com'].slice(0, statuses.length);
-    const { check, click, document } = setup({
-      imports: [result(Object.fromEntries(sites.map((site, index) => [site, statuses[index]])), extra)],
-    });
-    await settle();
-    await check(...sites);
-    await click(`次へ（${sites.length} サイト）`);
-    await click('取り込む');
-    const shown = [...document.querySelectorAll('p.chrome-import-sub')].map(node => node.textContent)
-      .filter(value => [retry, retryAfterRestart, openedHint].includes(value));
-    assert.deepEqual(shown, expected, `${statuses} ${JSON.stringify(extra)}`);
+  const hint = '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
+  const hintAfterRestart = 'アプリを再起動して開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
+  const interruptedText = '途中で問題が起きたため、残りのサイトは取り込んでいません。';
+  const restartText = 'アプリ内ブラウザのページを開くには、アプリを再起動してください。';
+
+  for (const [codes, retryKind, hasHint] of RESULT_TABLE) {
+    const restarts = /[FRU]/.test(codes) && !codes.includes('S') ? [false, true] : [false];
+    const interrupts = codes.includes('F') ? [false, true] : [false];
+    for (const restart of restarts) {
+      for (const interrupted of interrupts) {
+        const label = `${codes} restart=${restart} interrupted=${interrupted}`;
+        const { check, click, document, $ } = setup({
+          imports: [result(Object.fromEntries([...codes].map(code => [`${code}.test`, statusOf[code]])),
+            { ...(restart ? { restart } : {}), ...(interrupted ? { interrupted } : {}) })],
+        });
+        await settle();
+        await check('example.com');
+        await click('次へ（1 サイト）');
+        await click('取り込む');
+        const rows = [...document.querySelectorAll('.chrome-import-rows .chrome-import-row')].map(row => [
+          row.querySelector('.chrome-import-site-text').lastElementChild.textContent,
+          !row.querySelector('button').disabled,
+        ]);
+        assert.deepEqual(rows, [...codes].map(code => [
+          restart && code === 'R' ? restartRestoreFailed : rowOf[code][0],
+          !restart && rowOf[code][1],
+        ]), label);
+        const below = [];
+        if (interrupted) below.push(interruptedText);
+        if (retryKind) below.push((retryKind === 'rest' ? except : '') + (restart ? retryAfterRestart : retry));
+        if (hasHint) below.push(restart ? hintAfterRestart : hint);
+        assert.deepEqual([...$('.chrome-import-rows').parentNode.querySelectorAll(':scope > p.chrome-import-sub')]
+          .map(node => node.textContent), below, label);
+        assert.equal($('.chrome-import-body .chrome-import-notice.is-warning')?.textContent,
+          restart ? `注意${restartText}` : undefined, label);
+        assert.equal(spoken($).includes(interruptedText), interrupted, label);
+        assert.equal(spoken($).includes(restartText), restart, label);
+      }
+    }
   }
 });
 

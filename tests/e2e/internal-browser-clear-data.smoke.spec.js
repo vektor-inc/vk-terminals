@@ -15,6 +15,8 @@ const { RESAVE_MARKER_FILE, inspectCookieStore } = require('../../utils/internal
 // 他の spec と起動を共有しない（全サイトのデータを消すため）。
 
 const MENU_NAME = 'アプリ内ブラウザのメニュー';
+// 消す処理は負荷が高いと時間がかかるため、結果の表示は、アプリが途中経過に切り替える 30 秒まで待つ。
+const CLEAR_RESULT = { timeout: 30_000 };
 const resaveLauncher = path.resolve(__dirname, '..', 'fixtures', 'embeddedCookieResaveLauncher.js');
 
 async function start(prefix) {
@@ -158,7 +160,7 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
     // @step 「すべて消す」を押す
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
     // @check 2 回目の確認は出ずに結果になり、ボタンは「閉じる」だけになる
-    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。');
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。', CLEAR_RESULT);
     await expect(dialog.getByRole('button')).toHaveText(['閉じる']);
     // @check Cookie と保存データが消え、ページは読み込み直されている
     expect(await cookieNames(app)).toEqual([]);
@@ -286,7 +288,7 @@ test('消したログイン情報は、アプリを再起動しても戻らな�
       await launched.win.getByRole('button', { name: MENU_NAME }).click();
       const dialog = launched.win.getByRole('alertdialog');
       await dialog.getByRole('button', { name: 'すべて消す' }).click();
-      await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。');
+      await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。', CLEAR_RESULT);
     } finally { await closeApp(launched); }
     // @check 保存ファイルに行が無い
     expect(inspectCookieStore(profile.storagePath).valid).toBe(0);
@@ -341,7 +343,7 @@ test('消すと開いているページを閉じるため、応答待ちの通�
     await win.getByRole('button', { name: MENU_NAME }).click();
     const dialog = win.getByRole('alertdialog');
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。');
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。', CLEAR_RESULT);
     respond();
     // @check ページは読み込み直され、Cookie は保存されない
     await expect.poll(loaded).toBe(true);
@@ -406,7 +408,7 @@ test('ダウンロード中にログイン情報を消しても、ダウンロ�
     await win.getByRole('button', { name: MENU_NAME }).click();
     const dialog = win.getByRole('alertdialog');
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。');
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。', CLEAR_RESULT);
     await expect.poll(loaded).toBe(true);
     await expect(notice).toContainText('slow.bin をダウンロード中です。');
 

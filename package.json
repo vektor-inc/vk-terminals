@@ -8,8 +8,8 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test \"tests/*.test.js\"",
-    "test:e2e": "playwright test",
+    "test": "node --experimental-sqlite --test \"tests/*.test.js\"",
+    "test:e2e": "node --experimental-sqlite ./node_modules/@playwright/test/cli.js test",
     "postinstall": "node scripts/postinstall.js",
     "test:protected-sync:linux": "sh scripts/test-protected-sync-linux.sh"
   },

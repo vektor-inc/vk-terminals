@@ -4434,6 +4434,18 @@ body.pane-dragging * {
   font-weight: 600;
 }
 .confirm-start-task:hover { background: #2ea043; }
+/* アプリ内ブラウザのログイン情報を消す（issue #847）。消すボタンは他の不可逆な操作と同じ危険色。 */
+.confirm-clear-data {
+  background: #da3633;
+  border-color: #f85149;
+  color: #fff;
+  font-weight: 600;
+}
+/* 白文字の読みやすさを保つため、ホバーは背景を変えず枠で示す。 */
+.confirm-clear-data:hover { background: #da3633; border-color: #fff; }
+.clear-data-modal { padding: 20px 24px 24px; line-break: strict; word-break: auto-phrase; }
+.clear-data-modal .confirm-actions { flex-wrap: wrap; }
+.clear-data-modal .confirm-actions button:disabled { opacity: 0.6; cursor: default; }
 /* 内側の余白は、本文とボタンの間以上にする（本文の margin を広げるときは合わせて見直す）。 */
 .confirm-start-task-modal {
   padding: 20px 24px 24px;
@@ -5082,6 +5094,9 @@ body.pane-dragging * {
 .internal-browser-tab-new { flex: 0 0 26px; width: 26px; height: 28px; margin-left: 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
 .internal-browser-tab-new:hover { background: #21262d; }
 .internal-browser-tab-new:disabled { color: #6e7681; background: transparent; cursor: default; }
+/* 「⋯」は「＋」と同じ大きさ。タブではなくアプリ内ブラウザ全体の操作のため、「＋」とは間を空ける。 */
+.internal-browser-menu-button { flex: 0 0 26px; width: 26px; height: 28px; margin-left: 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
+.internal-browser-menu-button:hover { background: #21262d; }
 .internal-browser-toolbar .internal-browser-url::placeholder,
 .internal-browser-find-field input::placeholder { color: #8b949e; }
 .internal-browser-toolbar .internal-browser-url[aria-invalid="true"] { border-color: #f85149; }
@@ -5091,6 +5106,8 @@ body.pane-dragging * {
 .internal-browser-address-error[hidden] { display: none; }
 .internal-browser-progress { height: 2px; width: 50%; background: #58a6ff; animation: internal-browser-loading 1.4s ease-in-out infinite alternate; }
 .internal-browser-navigation-status, .internal-browser-tab-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+/* 待たせている理由の案内は、ほかの案内の箱と同じ見た目で画面に出し、下に続く箱と線で区切る。 */
+.internal-browser-navigation-status[data-stalled] { position: static; width: auto; height: auto; margin: 0; padding: 12px; overflow: visible; clip: auto; white-space: normal; font-size: 12px; line-height: 1.5; background: #161b22; border-bottom: 1px solid #30363d; line-break: strict; word-break: auto-phrase; }
 @keyframes internal-browser-loading { from { transform: translateX(0); } to { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .internal-browser-progress { animation: none; } }
 .internal-browser-page { flex: 1 1 auto; min-height: 0; }

@@ -189,7 +189,7 @@ async function getFreePort() {
 //   サイドバーの折りたたみなど localStorage へ書く操作をする spec が、開発用アプリと共有の保存先を書き換えないために使う。既定は false（従来どおり）。
 // seedHome: 起動前に隔離した HOME へファイルを置くための関数 ({ tmpHome, configDir }) => void。
 //   ~/.vk-terminals/ 配下に「2 回目以降の起動」の記録（setup-auto-open.json 等）を作っておきたい spec が使う。
-async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, launchAi = false, entry = '.', seedHome = null, isolatedProfile = false, budget = createBootBudget(BOOT_TOTAL_BUDGET_MS) }) {
+async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, launchAi = false, entry = '.', executablePath = null, seedHome = null, isolatedProfile = false, budget = createBootBudget(BOOT_TOTAL_BUDGET_MS) }) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   let app = null;
   try {
@@ -252,6 +252,8 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
       // entry は起動する入口（既定は '.' ＝ main.js）。組み込み用の入口を試す spec だけが別のファイルを渡す。
       args: [...(launchAi ? [entry] : [entry, '--no-claude']), ...(isolatedProfile ? [`--user-data-dir=${path.join(tmpRoot, 'profile')}`] : [])],
       cwd: repoRoot,
+      // 省略時は node_modules の Electron。複製したバイナリを試す spec だけが指定する。
+      ...(executablePath ? { executablePath } : {}),
       timeout: fnTimeoutMs,
       env: launchEnv,
     }));

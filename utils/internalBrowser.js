@@ -25,6 +25,226 @@ const isSameDocumentUrl = (left, right) => {
   }
 };
 
+// 開き直す URL から除く項目の名前。名前全体で判定し、大文字と小文字は区別しない。
+const LOGIN_PARAM_NAMES = new Set([
+  'token', 'access_token', 'id_token', 'refresh_token', 'auth_token',
+  // OAuth 1.0、OpenID Connect、JWT
+  'oauth_token', 'id_token_hint', 'jwt',
+  // GitLab
+  'private_token', 'job_token', 'feed_token',
+  // サーバーや製品が URL で受け取るセッションとトークン
+  'jsessionid', 'phpsessid', 'cgisessid', 'cftoken', 'wstoken', 'x-amz-security-token',
+  'zenid', 'oscsid',
+]);
+
+// frontdoor.jsp では、クエリの sid を値の形を問わず除く。
+// ほかのパスでは、値が 32 桁の 16 進数の sid がある場合に、クエリの sid を除く。
+const FRONTDOOR_PATH = /\/secur\/frontdoor\.jsp$/i;
+const HEX_32 = /^[0-9a-f]{32}$/i;
+const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// パスの tokenpluginfile.php の直後にキーがあり、ファイルのパスが続く形。
+const PATH_FILE_KEY = /(\/)token(pluginfile\.php)\/[0-9a-f]{32}(?=\/[^/])/i;
+// スラッシュ引数を使わない形。キーはクエリの token にあり、ファイルのパスは file にある。
+const QUERY_FILE_KEY_PATH = /(\/)token(pluginfile\.php)$/i;
+
+// 署名付き URL の V4 で必須の項目と、値の形。独自のドメインでも使うため、ホストは条件にしない。
+function signedV4Fields(prefix, algorithm, scope, signature) {
+  return {
+    [`${prefix}-algorithm`]: algorithm,
+    [`${prefix}-credential`]: scope,
+    [`${prefix}-date`]: /^\d{8}T\d{6}Z$/,
+    [`${prefix}-expires`]: /^\d{1,7}$/,
+    [`${prefix}-signedheaders`]: /^(?:[a-z0-9_.-]+;)*host(?:;[a-z0-9_.-]+)*$/,
+    [`${prefix}-signature`]: signature,
+  };
+}
+const AWS_SCOPE = /^[^/]+\/\d{8}\/[^/]+\/[^/]+\/aws4_request$/;
+const GOOG_SCOPE = /^[^/]+\/\d{8}\/[^/]+\/storage\/goog4_request$/;
+const CDN_SIGNATURE = /^[A-Za-z0-9~-]{86,684}_{0,2}$/;
+const CDN_KEY_ID = /^[A-Z0-9]{10,32}$/;
+const CDN_EXPIRES = /^\d{9,19}$/;
+
+/**
+ * 配信用の鍵のカスタムポリシーを復号し、対象のリソースと期限の構造を確かめる。
+ *
+ * @param {string} value Policy の値
+ * @returns {boolean} 文が 1 つで、期限が数値、対象が省略されているか URL の形なら true
+ */
+function isCdnPolicy(value) {
+  if (!/^[A-Za-z0-9~-]{80,}_{0,2}$/.test(value)) return false;
+  // URL で使えない文字は、+ を -、= を _、/ を ~ に置き換えてある。
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '=').replace(/~/g, '/');
+  try {
+    const statements = JSON.parse(Buffer.from(base64, 'base64').toString('utf8'))?.Statement;
+    if (!Array.isArray(statements) || statements.length !== 1) return false;
+    const { Resource: resource, Condition: condition } = statements[0] ?? {};
+    const expires = condition?.DateLessThan?.['AWS:EpochTime'];
+    return Number.isInteger(expires) && expires > 0
+      && (resource === undefined || (typeof resource === 'string' && /^(?:(?:https?|\*):\/\/|\*)/.test(resource)));
+  } catch (_error) {
+    return false;
+  }
+}
+
+// 旧形式の必須の項目と、値の形。
+const AWS_V2_FIELDS = { awsaccesskeyid: /^[A-Z0-9]{16,128}$/, expires: /^\d{9,11}$/, signature: /^[A-Za-z0-9+/]{27}=$/ };
+// 一時的な鍵の ID の形。
+const AWS_TEMPORARY_KEY_ID = /^ASIA[A-Z0-9]{12,124}$/;
+
+// 署名付き URL の形。fields の項目が 1 つずつあり、すべての値の形が合う場合に、署名付きとする。
+const SIGNED_QUERY_FORMS = [
+  { fields: signedV4Fields('x-amz', /^AWS4-HMAC-SHA256$/, AWS_SCOPE, /^[0-9a-f]{64}$/) },
+  // 非対称鍵の署名は、資格情報のスコープに地域を含まず、署名の長さが一定でない。
+  {
+    fields: {
+      ...signedV4Fields('x-amz', /^AWS4-ECDSA-P256-SHA256$/, /^[^/]+\/\d{8}\/[^/]+\/aws4_request$/, /^[0-9a-f]{136,144}$/),
+      'x-amz-region-set': /^[a-z0-9*-]+(?:,[a-z0-9*-]+)*$/,
+    },
+  },
+  { fields: signedV4Fields('x-goog', /^GOOG4-HMAC-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{64}$/) },
+  { fields: signedV4Fields('x-goog', /^GOOG4-RSA-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{512,1024}$/) },
+  // 旧形式は値の形だけでは判別しにくいため、ホストも条件にする。
+  { host: /(?:^|\.)amazonaws\.com(?:\.cn)?$/, fields: AWS_V2_FIELDS },
+  { fields: { 'key-pair-id': CDN_KEY_ID, expires: CDN_EXPIRES, signature: CDN_SIGNATURE } },
+  { fields: { 'key-pair-id': CDN_KEY_ID, policy: { test: isCdnPolicy }, signature: CDN_SIGNATURE } },
+];
+
+// 配信や公開のための値で、ログインの状態を持たないもの。
+// 足してよいのは、公式の資料で配信用と確認でき、ホスト・パス・値の形からログイン用と見分けられる値だけ。
+// 見分けられない値は足さない（独自のドメインの配信や、アカウント用と配信用が同じ形の値を含む）。
+// ホスト・パス・値の形がすべて合う場合に限り、name の項目を残す。
+const JWT_VALUE = /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/;
+const PUBLIC_FILE_VALUES = [
+  {
+    host: /^firebasestorage\.googleapis\.com$/, path: /^\/v0\/b\/[^/]+\/o\/[^/]+$/,
+    name: 'token', value: UUID_VALUE, requires: ['alt', 'media'],
+  },
+  // pk. で始まる値は公開用と決まっているため、パスを問わない。
+  { host: /^api\.mapbox\.com$/, path: /^\//, name: 'access_token', value: /^pk\.[\w.-]+$/ },
+  { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
+  // 再生リスト、静的配信の動画と音声、字幕と文字起こし。
+  { host: /^stream\.mux\.com$/, path: /^\/[^/]+(?:\.m3u8|\/[\w-]+\.(?:mp4|m4a)|\/text\/[^/]+\.(?:vtt|txt))$/, name: 'token', value: JWT_VALUE },
+  { host: /^[a-z0-9-]+\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
+];
+
+// Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。
+const PATH_SESSION_PARAM = /;jsessionid(?=[=;]|$)[^;]*/gi;
+// ASP.NET の Cookie を使わない形式。区切り全体が (S(…)) (A(…)F(…)) などの場合を指す。
+const ASPNET_TICKET_SEGMENT = /^\((?:x\([^()]*\))*[saf]\([^()]*\)(?:[safx]\([^()]*\))*\)$/i;
+
+// パスから対象の項目と区切りを除く。ほかの区切りの並びと符号化は変えない。
+function removeLoginPathParts(path) {
+  const segments = path.split('/').flatMap(segment => {
+    const kept = segment.replace(PATH_SESSION_PARAM, '');
+    if (ASPNET_TICKET_SEGMENT.test(kept.replace(/%28/gi, '(').replace(/%29/gi, ')'))) return [];
+    // 項目を除いて . や .. になる区切りは、上の階層の指定と解釈されないように ; を残す。
+    return kept !== segment && /^(?:\.|%2e){1,2}$/i.test(kept) ? [`${kept};`] : [kept];
+  });
+  return segments.join('/') || '/';
+}
+
+// & でつないだ項目から対象の名前の項目だけを抜く。残る項目の並びと符号化は変えない。
+// 対象が無ければ null を返す。requireValue は「名前=値」の形の項目だけを対象にする指定。
+function removeLoginParams(params, { requireValue = false, names = LOGIN_PARAM_NAMES } = {}) {
+  const items = params.split('&');
+  const kept = items.filter(item => {
+    if (requireValue && !item.includes('=')) return true;
+    // 先頭の & は、項目の先頭の ? を URLSearchParams が読み飛ばさないために付ける。
+    const [name] = new URLSearchParams(`&${item}`).keys();
+    return !names.has(name?.toLowerCase());
+  });
+  return kept.length === items.length ? null : kept.join('&');
+}
+
+// & でつないだ項目を、名前を小文字にした [名前, 値] の並びにする。
+function readParams(params) {
+  return [...new URLSearchParams(`&${params}`)].map(([name, value]) => [name.toLowerCase(), value]);
+}
+
+// fields の項目が 1 つずつあり、すべての値の形が合うか。
+function hasFields(fields, entries) {
+  return Object.entries(fields).every(([field, pattern]) => {
+    const values = entries.filter(([name]) => name === field);
+    return values.length === 1 && pattern.test(values[0][1]);
+  });
+}
+
+function isSignedQuery({ hostname }, entries) {
+  return SIGNED_QUERY_FORMS.some(({ host, fields }) => (!host || host.test(hostname)) && hasFields(fields, entries));
+}
+
+// 一時的な鍵の旧形式で、セッションの項目が 1 つあるか。独自のドメインでは、この項目だけを残す。
+function hasTemporaryKeySession(entries) {
+  return hasFields(AWS_V2_FIELDS, entries)
+    && entries.some(([name, value]) => name === 'awsaccesskeyid' && AWS_TEMPORARY_KEY_ID.test(value))
+    && entries.filter(([name]) => name === 'x-amz-security-token').length === 1;
+}
+
+// 公開のファイルを開く値として残す項目の名前。同じ名前が複数あれば、すべての値の形が合う場合に残す。
+function publicFileNames({ hostname, pathname }, entries) {
+  return PUBLIC_FILE_VALUES.filter(({ host, path, name, value, requires }) => host.test(hostname) && path.test(pathname)
+    && (!requires || entries.some(entry => entry[0] === requires[0] && entry[1] === requires[1]))
+    && entries.filter(entry => entry[0] === name).every(entry => value.test(entry[1])))
+    .map(({ name }) => name);
+}
+
+// 項目の並びに応じて、除く名前を決める。cfid は、値が UUID の形か、cftoken と組の場合に除く。
+function loginParamNames(entries) {
+  const names = new Set(LOGIN_PARAM_NAMES);
+  if (entries.some(([name, value]) => name === 'cftoken' || (name === 'cfid' && UUID_VALUE.test(value)))) names.add('cfid');
+  return names;
+}
+
+// パスとクエリから対象の項目を除く。query は先頭の ? を含み、無ければ undefined。
+// 除くものが無い部分は、受け取った文字列のまま返す。
+function removeLoginRequestParts(parsed, path, query) {
+  const entries = query === undefined ? [] : readParams(query.slice(1));
+  // 署名付き URL は、パスやクエリを変えると開けなくなるため、そのまま返す。
+  if (isSignedQuery(parsed, entries)) return { path, query };
+  let keptPath = path ? removeLoginPathParts(path).replace(PATH_FILE_KEY, '$1$2') : path;
+  if (query === undefined) return { path: keptPath, query };
+  const names = loginParamNames(entries);
+  if (hasTemporaryKeySession(entries)) names.delete('x-amz-security-token');
+  if (FRONTDOOR_PATH.test(keptPath) || entries.some(([name, value]) => name === 'sid' && HEX_32.test(value))) names.add('sid');
+  for (const name of publicFileNames(parsed, entries)) names.delete(name);
+  if (entries.some(([name]) => name === 'file') && entries.some(([name, value]) => name === 'token' && HEX_32.test(value))) {
+    keptPath = keptPath.replace(QUERY_FILE_KEY_PATH, '$1$2');
+  }
+  const kept = removeLoginParams(query.slice(1), { names });
+  return { path: keptPath, query: kept === null ? query : kept && `?${kept}` };
+}
+
+// URL に書かれたユーザー名・パスワードと、パス・クエリ・フラグメントの対象の項目を除く。
+// 除くものが無い URL と HTTP(S) 以外は、文字列を変えずに返す。
+function removeUrlCredentials(url) {
+  let parsed;
+  try { parsed = new URL(url); }
+  catch (_error) { return url; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return url;
+  let result = url;
+  if (parsed.username || parsed.password) {
+    parsed.username = '';
+    parsed.password = '';
+    result = parsed.href;
+  }
+  const [, base, query, fragment] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(result);
+  // origin はスキームからホスト・ポートまで。パスが // で始まっても、ホストは変わらない。
+  const [, origin, path] = /^([^:]*:[/\\]*[^/\\]*)(.*)$/s.exec(base);
+  const { path: keptPath, query: keptQuery } = removeLoginRequestParts(parsed, path, query);
+  // フラグメントは、#/path?名前=値 のようなパスを除いた残りを項目の並びとして扱う。
+  const [, route = '', params] = /^([^=&]*[?#]|!?\/)?(.*)$/s.exec(fragment?.slice(1) ?? '');
+  const keptParams = removeLoginParams(params, { requireValue: true, names: loginParamNames(readParams(params)) });
+  if (keptPath === path && keptQuery === query && keptParams === null) return result;
+  const nextQuery = keptQuery ?? '';
+  let nextFragment = fragment ?? '';
+  if (keptParams !== null) {
+    const body = keptParams ? route + keptParams : route.replace(/[?#]$/, '');
+    nextFragment = body && `#${body}`;
+  }
+  return origin + keptPath + nextQuery + nextFragment;
+}
+
 /**
  * タブ 1 つ分のページ（WebContentsView 1 つ）と、その表示状態・遷移の追跡を作る。
  * 表示位置・表示可否・セッション単位の検査はタブ全体の管理層（createInternalBrowser）が持つ。
@@ -53,6 +273,8 @@ function createBrowserTab(id, host) {
   let pendingUrl = '';
   let failedUrl = '';
   let github404Url = '';
+  // 進行中の遷移が表示を切り替えるまで、画面に出ている文書の URL。
+  let shownUrl = '';
   let navigationResult = null;
   let navigationRequestId = null;
   let navigationOperationId = 0;
@@ -72,6 +294,8 @@ function createBrowserTab(id, host) {
   let activeLoad = null;
   let navigationReady = null;
   let navigationInitialized = false;
+  // 後で読み込むページ（ログイン情報を消すために閉じたページと、保存領域の共有を待っているページ）。
+  let suspended = null;
   function syncBounds() {
     host.syncBounds();
   }
@@ -94,14 +318,33 @@ function createBrowserTab(id, host) {
       navigationResult,
       navigationRequestId,
       navigationOperationId,
-      loading: !!available && contents.isLoading(),
+      // 保存し直しや消去の終了を待っている読み込みも、読み込み中として表示する。
+      loading: isWaitingStorage() || (!!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done))),
       canGoBack: !!available && (canUseHelpReturn() || canMoveHistory(history, -1, 'canGoBack')),
       canGoForward: !!available && (canUseHelpForward() || canMoveHistory(history, 1, 'canGoForward')),
       ...(selected === true ? { selected: true } : {}),
     });
   }
 
+  // 開き直せる形式の URL だけを返す（空の文書などは使わない）。
+  function getDocumentUrl() {
+    const contents = view?.webContents;
+    if (!contents || contents.isDestroyed?.()) return '';
+    const url = contents.getURL();
+    return isNavigationUrl(url) ? url : '';
+  }
+
+  // 遷移が終わったか、遷移先のメイン文書が確定して表示が切り替わったか。
+  function isDocumentSettled() {
+    const load = activeLoad;
+    if (!load || load.done) return true;
+    // URL を指定した読み込みは、コマンドの応答より先に確定の通知が届くことがある。
+    return load.started && (load.loaderId ? load.commits.has(load.loaderId) : load.commits.size > 0);
+  }
+
   function supersedeNavigation(nextUrl) {
+    // 次の遷移が始まる前に、画面に出ている文書の URL を覚える。
+    if (isDocumentSettled()) shownUrl = failedUrl || getDocumentUrl();
     activeLoad?.cancelHelp?.(nextUrl);
     // 旧操作の終了だけを通知し、既に始まったページ起点の新遷移は止めない。
     if (activeLoad && !activeLoad.done && navigationResult === null) {
@@ -143,6 +386,8 @@ function createBrowserTab(id, host) {
         if (!load || (load.done && navigationResult !== 'completed')) return;
         if (method === 'Page.frameStartedNavigating' && load.native && !load.done
           && params.frameId === mainFrameId) {
+          // ページ起点の移動は同じ操作のまま次の文書へ進むため、ここでも表示中の URL を覚える。
+          if (isDocumentSettled()) shownUrl = getDocumentUrl();
           load.loaderId = params.loaderId;
           load.frameId = params.frameId;
           load.url = params.url;
@@ -191,6 +436,8 @@ function createBrowserTab(id, host) {
         load.completeIfLoaded();
       });
       contents.debugger?.on('detach', () => {
+        // 閉じたページの切断は、作り直すページの状態に反映しない。
+        if (view?.webContents !== contents) return;
         debuggerAvailable = false;
         if (!activeLoad?.help) activeLoad?.finish?.(new Error('Navigation debugger detached'));
       });
@@ -209,7 +456,7 @@ function createBrowserTab(id, host) {
           loadHelp(event.url).catch(() => {});
           return;
         }
-        if (!navigationReady) {
+        if (!navigationReady || host.pendingPageLoad()) {
           event.preventDefault();
           navigate(event.url, true);
           return;
@@ -332,6 +579,8 @@ function createBrowserTab(id, host) {
     if (navigationReady) return;
     const contents = view.webContents;
     contents.on('destroyed', () => {
+      // 閉じたページの終了は、作り直すページの状態に反映しない。
+      if (view?.webContents !== contents) return;
       debuggerAvailable = false;
       activeLoad?.finish?.(new Error('Navigation contents destroyed'));
     });
@@ -356,7 +605,7 @@ function createBrowserTab(id, host) {
           navigationInitialized = true;
         });
       // 初期化中に閉じても未処理の rejection を残さない。
-      navigationReady.catch(() => { debuggerAvailable = false; });
+      navigationReady.catch(() => { if (view?.webContents === contents) debuggerAvailable = false; });
     } catch (error) {
       debuggerAvailable = false;
       navigationReady = Promise.reject(error);
@@ -364,16 +613,23 @@ function createBrowserTab(id, host) {
     }
   }
 
-  function navigate(url, fromPage = false, requestId, { syntheticHelpBack = false } = {}) {
-    if (!(fromPage ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
+  // restore は閉じたページを開き直すときだけの指定（openSuspended）。一度開いた URL には入力の長さ制限を掛けない。
+  function navigate(url, fromPage = false, requestId, { syntheticHelpBack = false, restore = false } = {}) {
+    if (!(fromPage || restore ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
     if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0)) return false;
     if (isHelpUrl(url)) { loadHelp(url).catch(() => {}); return true; }
+    dropSuspended();
+    if (!view && !host.storageReady()) return holdLoad(url, fromPage, requestId);
     if (!syntheticHelpBack) helpForwardUrl = '';
     ensureView();
     initializeNavigation();
     const load = beginLoad(url, fromPage, requestId, { syntheticHelpBack });
     const contents = view.webContents;
-    navigationReady.then(async () => {
+    const pendingPageLoad = host.pendingPageLoad();
+    load.waiting = !!pendingPageLoad;
+    const ready = pendingPageLoad ? Promise.all([navigationReady, pendingPageLoad]) : navigationReady;
+    ready.then(async () => {
+      load.waiting = false;
       if (activeLoad !== load || load.done) return;
       if (!debuggerAvailable) throw new Error('Navigation debugger unavailable');
       load.started = true;
@@ -402,6 +658,8 @@ function createBrowserTab(id, host) {
 
   function navigateFromHelp(url) {
     if (!isNavigationUrl(url) || isHelpUrl(url)) return false;
+    // 読み込みを止めている間は、終了を待つ通常の開き方にする。
+    if (host.pendingPageLoad()) return navigate(url, true, undefined, { syntheticHelpBack: true });
     ensureView();
     initializeNavigation();
     const contents = view.webContents;
@@ -428,6 +686,8 @@ function createBrowserTab(id, host) {
     if (!isHelpUrl(url)) return false;
     if (isNavigationUrl(currentUrl) && !isHelpUrl(currentUrl)) helpReturnUrl = currentUrl;
     helpForwardUrl = '';
+    dropSuspended();
+    if (!view && !host.storageReady()) return Promise.resolve(holdLoad(url, true));
     ensureView();
     const load = beginLoad(url, false, undefined, { help: true });
     const contents = view.webContents;
@@ -476,17 +736,55 @@ function createBrowserTab(id, host) {
     // Electron may reject the previous loadURL promise on a reload. The guide's
     // main-frame events above decide this operation's result.
     const start = () => {
+      load.waiting = false;
       if (activeLoad !== load || load.done) return;
       load.started = true;
       try { contents.loadURL(url).catch(() => {}); }
       catch (error) { load.rejectHelp(error); }
     };
     // Do not abort the initial about:blank/CDP handshake with the guide load.
-    if (navigationReady && !navigationInitialized) navigationReady.catch(() => {}).then(start);
+    const waits = [host.pendingPageLoad()];
+    load.waiting = !!waits[0];
+    if (navigationReady && !navigationInitialized) waits.push(navigationReady.catch(() => {}));
+    if (waits.some(Boolean)) Promise.all(waits).then(start);
     else start();
     syncBounds();
     publish();
     return completed;
+  }
+
+  // 保存領域の共有を取るまではページを作らず、読み込む内容を覚えて resume() で始める。
+  function holdLoad(url, fromPage, requestId) {
+    suspended = { url, fromPage, requestId, pending: true };
+    failedUrl = '';
+    pendingUrl = url;
+    navigationResult = null;
+    navigationRequestId = fromPage ? null : requestId ?? null;
+    navigationOperationId = host.nextOperationId();
+    publish();
+    return true;
+  }
+
+  // 終わっていない読み込みを別の操作に置き換えるときは、元の要求番号のまま終了を知らせる。
+  function dropSuspended() {
+    const held = suspended;
+    suspended = null;
+    if (!held?.pending) return;
+    navigationResult = 'superseded';
+    publish();
+  }
+
+  // 後で読み込むページを、元の要求番号のまま読み込む。
+  function openSuspended() {
+    const { url, fromPage, requestId } = suspended;
+    suspended = null;
+    if (!isHelpUrl(url)) return navigate(url, fromPage, requestId, { restore: true });
+    loadHelp(url).catch(() => {});
+    return true;
+  }
+
+  function isWaitingStorage() {
+    return !!suspended && !view && !host.storageReady();
   }
 
   function syncCurrentDocumentUrl(contents) {
@@ -514,7 +812,11 @@ function createBrowserTab(id, host) {
       // 両イベントの二重配送は、確定済み URL との比較で抑止する。
       beginLoad(url, true, undefined, { native: true });
       activeLoad.finish(null, url);
-    } else if (clearedHelpForward) publish();
+    } else {
+      // 次の文書を待つ間に、表示中の文書の URL が書き換わった場合。
+      if (!load.done) shownUrl = url;
+      if (clearedHelpForward) publish();
+    }
   }
 
   function beginLoad(url, fromPage, requestId, {
@@ -613,6 +915,10 @@ function createBrowserTab(id, host) {
   }
 
   function action(name) {
+    // 停止の解除を待っている読み込みがあれば、再読み込みで置き換えずに待ち続ける。
+    if (name === 'reload' && activeLoad?.waiting && !activeLoad.done) return true;
+    // ページを閉じている間の再読み込みは、同じページを開き直す（消去が終わってから読み込む）。
+    if (name === 'reload' && !view && suspended) return isWaitingStorage() ? true : openSuspended();
     if (!view || view.webContents.isDestroyed?.()) return false;
     const history = view.webContents.navigationHistory;
     if (name === 'back') {
@@ -729,9 +1035,50 @@ function createBrowserTab(id, host) {
     view = null;
   }
 
+  /**
+   * ページを閉じる。タブの並びと URL は残し、resume() で読み込み直す。
+   *
+   * @returns {boolean} 読み込み直すページがあったか
+   */
+  function suspend() {
+    if (!view) return false;
+    // 応答を待っている読み込みは、要求番号を残して読み込み直す。
+    const pending = !!activeLoad && !activeLoad.done;
+    const requestId = pending ? navigationRequestId ?? undefined : undefined;
+    // 消す直前に表示していたページを開き直す。表示が切り替わる前の URL 指定の読み込みは、その指定先にする。
+    // 表示したページがまだ無いタブは、読み込み先を開き直す。
+    const url = removeUrlCredentials((isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
+      || getTabUrl() || (pending ? activeLoad.url : ''));
+    // 使い方ガイドの戻る・進むの行き先は、開き直すページへ持ち越さない。
+    helpReturnUrl = '';
+    helpForwardUrl = '';
+    destroy();
+    navigationReady = null;
+    navigationInitialized = false;
+    debuggerAvailable = true;
+    mainFrameId = null;
+    documentLoaderId = null;
+    document404Url = '';
+    retiredLoaders.clear();
+    pendingUrl = pending ? url : '';
+    failedUrl = '';
+    github404Url = '';
+    navigationResult = null;
+    navigationRequestId = requestId ?? null;
+    currentUrl = url;
+    suspended = { url, fromPage: requestId === undefined, requestId, pending };
+    publish();
+    return !!url;
+  }
+
+  function resume() {
+    // 閉じている間に別のページを開いた場合は、そのページを残す。
+    if (suspended && !view && host.storageReady()) openSuspended();
+  }
+
   const tab = {
     id,
-    navigate, openHelp, action, destroy, publish, pageFind,
+    navigate, openHelp, action, destroy, publish, pageFind, suspend, resume,
     externalUrl(source) {
       if (source !== 'current' && source !== 'failed') return null;
       const url = source === 'failed' ? failedUrl : currentUrl;
@@ -751,7 +1098,7 @@ function createBrowserTab(id, host) {
       return {
         id, title, favicon,
         url: getTabUrl(),
-        loading: !!available && contents.isLoading(),
+        loading: isWaitingStorage() || (!!available && (contents.isLoading() || !!(activeLoad?.waiting && !activeLoad.done))),
         empty: isEmpty(),
       };
     },
@@ -800,13 +1147,9 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine } = electron) {
-  const browserSession = session.fromPartition(PARTITION);
-  browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
-  browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
-  browserSession.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
-  });
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine, requestGuard = null } = electron) {
+  // 専用のセッション。保存領域の共有を取ってから用意する（issue #847）。
+  let browserSession = null;
   const tabs = new Map();
   // 画面のタブの行と同じ並び（左から）。
   const tabOrder = [];
@@ -831,6 +1174,9 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const host = {
     win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
+    // Cookie の保存し直しと消去が終わるまで、ページの読み込みを始めない。
+    pendingPageLoad: () => requestGuard?.pageLoad() || null,
+    storageReady: () => !requestGuard || requestGuard.storageReady(),
     sendFind(tab, payload) {
       if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
     },
@@ -905,6 +1251,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       tabs: tabOrder.map(id => tabs.get(id).getSummary()),
       activeTabId: activeTab?.id ?? null,
       maxTabs: MAX_TABS,
+      // ページを開くのを待たせている理由を画面へ知らせる。
+      ...(requestGuard?.stalled() ? { stalled: requestGuard.stalled() } : {}),
     };
   }
 
@@ -1004,7 +1352,34 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       }
     });
   };
-  browserSession.on('will-download', saveDownload);
+  function setupSession() {
+    browserSession = session.fromPartition(PARTITION);
+    browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
+    browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
+    browserSession.webRequest.onBeforeRequest((details, callback) => {
+      const decide = () => {
+        // ログイン情報を消している間（issue #847）は、新しい通信を止める。
+        if (requestGuard?.blocked()) return callback({ cancel: true });
+        requestGuard?.sent(details.id);
+        return callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
+      };
+      // Cookie の保存し直しの間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
+      const pending = requestGuard?.pending();
+      if (pending) pending.then(decide);
+      else decide();
+    });
+    if (requestGuard) {
+      // 消す前に送った通信の応答からは、Set-Cookie を取り除く。
+      browserSession.webRequest.onHeadersReceived((details, callback) => {
+        if (!requestGuard.stripsCookies(details.id)) return callback({});
+        return callback({ responseHeaders: Object.fromEntries(Object.entries(details.responseHeaders || {})
+          .filter(([name]) => name.toLowerCase() !== 'set-cookie')) });
+      });
+      browserSession.webRequest.onCompleted(details => requestGuard.finished(details.id));
+      browserSession.webRequest.onErrorOccurred(details => requestGuard.finished(details.id));
+    }
+    browserSession.on('will-download', saveDownload);
+  }
 
   /**
    * タブを 1 つ作って一覧に足す（選びはしない）。上限に達しているときは作らない。
@@ -1156,12 +1531,29 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    browserSession.removeListener('will-download', saveDownload);
+    browserSession?.removeListener('will-download', saveDownload);
     cancelActiveDownloads();
     for (const tab of tabs.values()) tab.destroy();
   }
 
   activeTab = tabs.get(addTab());
+
+  function resumeTabs() {
+    if (destroyed) return;
+    for (const id of tabOrder) tabs.get(id).resume();
+    syncBounds();
+    sendTabs();
+  }
+
+  if (!requestGuard) setupSession();
+  else {
+    requestGuard.onStorageReady(() => {
+      if (destroyed) return;
+      setupSession();
+      // 共有を待っている間に開こうとしたページを読み込む。
+      resumeTabs();
+    });
+  }
 
   return {
     navigate(url, fromPage = false, requestId, { tabId } = {}) {
@@ -1198,7 +1590,13 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     openUrl,
     // 画面の起動時に、その時点のタブの一覧を渡す（作成時の通知は画面の読み込み前で届かないため）。
     getTabsState,
+    refreshTabs: sendTabs,
     getTabIds() { return [...tabOrder]; },
+    // ログイン情報を消す前に、全タブのページを閉じる。戻り値は、後で読み込み直すタブの数。
+    suspendTabs() {
+      return tabOrder.filter(id => tabs.get(id).suspend()).length;
+    },
+    resumeTabs,
     getActiveTabId() { return activeTab?.id ?? null; },
     destroy,
     showDownload(id) {

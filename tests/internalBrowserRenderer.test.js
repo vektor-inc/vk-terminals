@@ -2268,3 +2268,30 @@ test('U5: ホーム要求中の一時非表示でも遅延した結果を保持�
     if (replyKind !== 'home-unset') assert.match(homeError.textContent, /ホームページを開けませんでした/);
   }
 });
+
+test('準備が終わらない案内は、状態欄に出したまま読み込みの状態で上書きせず、再開したら消す', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  const extract = name => source.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`))[0];
+  const status = { textContent: '', dataset: {} };
+  let layouts = 0;
+  const context = {
+    internalBrowserSidebar: { querySelector: () => status },
+    internalBrowserOpen: true,
+    syncInternalBrowserLayout: () => { layouts++; },
+  };
+  const messages = source.match(/const INTERNAL_BROWSER_STALLED_MESSAGES = \{[\s\S]*?\n};\n/)[0].replace('const ', 'var ');
+  vm.runInNewContext(`${messages}${extract('setInternalBrowserNavigationStatus')}${extract('setInternalBrowserStalled')}`, context);
+  context.setInternalBrowserStalled('waiting');
+  assert.equal(status.textContent, '別に起動しているアプリの処理を待っています。進まない場合は、そちらを終了してください。');
+  context.setInternalBrowserStalled('restart');
+  context.setInternalBrowserNavigationStatus('ページを読み込み中');
+  context.setInternalBrowserStalled('restart');
+  assert.equal(status.textContent, 'ページを開く準備が終わりません。アプリを再起動してください。');
+  assert.equal(status.dataset.stalled, 'restart');
+  context.setInternalBrowserStalled(null);
+  assert.equal(status.textContent, '');
+  assert.equal('stalled' in status.dataset, false);
+  assert.equal(layouts, 3);
+  // 画面を開いた時点のタブの一覧と、後から届く一覧の両方を同じ入口で反映する。
+  assert.match(extract('applyInternalBrowserTabs'), /setInternalBrowserStalled\(payload\.stalled\)/);
+});

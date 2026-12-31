@@ -139,7 +139,7 @@ const internalBrowserSidebar = document.createElement('aside');
 internalBrowserSidebar.id = 'internal-browser-sidebar';
 internalBrowserSidebar.className = 'internal-browser-sidebar';
 internalBrowserSidebar.setAttribute('aria-label', 'アプリ内ブラウザ');
-internalBrowserSidebar.innerHTML = `<div class="internal-browser-resizer" role="separator" tabindex="0" aria-label="アプリ内ブラウザの幅を変更" aria-orientation="vertical" aria-valuemin="360" aria-valuemax="720" aria-valuenow="480"></div><div class="internal-browser-tabbar"><div class="internal-browser-tablist" role="tablist" aria-label="アプリ内ブラウザのタブ"></div><button type="button" class="internal-browser-tab-new" data-action="tab-new" title="新しいタブ" aria-label="新しいタブ"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#plus"></use></svg></button></div><p class="internal-browser-tab-status" role="status" aria-live="polite"></p><div class="internal-browser-toolbar"><button type="button" data-action="back" title="戻る" aria-label="戻る"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#arrow-left"></use></svg></button><button type="button" data-action="forward" title="進む" aria-label="進む"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#arrow-right"></use></svg></button><button type="button" data-action="reload" title="再読み込み" aria-label="再読み込み"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#rotate-cw"></use></svg></button><button type="button" data-action="home" title="ホーム" aria-label="ホーム"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#house"></use></svg></button><input type="text" class="internal-browser-url" aria-label="URL または検索語を入力" placeholder="URL または検索語" autocomplete="off" spellcheck="false"><button type="button" class="internal-browser-wide-toggle" data-action="wide" title="ブラウザを広く表示" aria-label="ブラウザを広く表示"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#maximize"></use></svg></button><button type="button" data-action="external" title="外部ブラウザで開く" aria-label="外部ブラウザで開く"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#external-link"></use></svg></button><button type="button" data-action="close" title="アプリ内ブラウザを閉じる" aria-label="アプリ内ブラウザを閉じる"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#x"></use></svg></button></div><p id="internal-browser-address-error" class="internal-browser-address-error" role="alert" hidden></p><p class="internal-browser-external-target" hidden></p><div class="internal-browser-progress" hidden></div><p class="internal-browser-navigation-status" role="status" aria-live="polite"></p>
+internalBrowserSidebar.innerHTML = `<div class="internal-browser-resizer" role="separator" tabindex="0" aria-label="アプリ内ブラウザの幅を変更" aria-orientation="vertical" aria-valuemin="360" aria-valuemax="720" aria-valuenow="480"></div><div class="internal-browser-tabbar"><div class="internal-browser-tablist" role="tablist" aria-label="アプリ内ブラウザのタブ"></div><button type="button" class="internal-browser-tab-new" data-action="tab-new" title="新しいタブ" aria-label="新しいタブ"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#plus"></use></svg></button><button type="button" class="internal-browser-menu-button" data-action="menu" title="アプリ内ブラウザのメニュー" aria-label="アプリ内ブラウザのメニュー" aria-haspopup="menu"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#ellipsis"></use></svg></button></div><p class="internal-browser-tab-status" role="status" aria-live="polite"></p><div class="internal-browser-toolbar"><button type="button" data-action="back" title="戻る" aria-label="戻る"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#arrow-left"></use></svg></button><button type="button" data-action="forward" title="進む" aria-label="進む"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#arrow-right"></use></svg></button><button type="button" data-action="reload" title="再読み込み" aria-label="再読み込み"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#rotate-cw"></use></svg></button><button type="button" data-action="home" title="ホーム" aria-label="ホーム"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#house"></use></svg></button><input type="text" class="internal-browser-url" aria-label="URL または検索語を入力" placeholder="URL または検索語" autocomplete="off" spellcheck="false"><button type="button" class="internal-browser-wide-toggle" data-action="wide" title="ブラウザを広く表示" aria-label="ブラウザを広く表示"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#maximize"></use></svg></button><button type="button" data-action="external" title="外部ブラウザで開く" aria-label="外部ブラウザで開く"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#external-link"></use></svg></button><button type="button" data-action="close" title="アプリ内ブラウザを閉じる" aria-label="アプリ内ブラウザを閉じる"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#x"></use></svg></button></div><p id="internal-browser-address-error" class="internal-browser-address-error" role="alert" hidden></p><p class="internal-browser-external-target" hidden></p><div class="internal-browser-progress" hidden></div><p class="internal-browser-navigation-status" role="status" aria-live="polite"></p>
   <div class="internal-browser-home-notice">
     <p role="status" aria-live="polite"></p>
     <p class="internal-browser-home-error" role="alert" aria-live="assertive"></p>
@@ -815,6 +815,7 @@ internalBrowserSidebar.addEventListener('click', event => {
     }).catch(showHomeFailure);
   }
   else if (action === 'tab-new') openNewInternalBrowserTab();
+  else if (action === 'menu') openInternalBrowserMenu(event.target.closest('[data-action]'));
   else if (action === 'tab-limit-external') {
     const url = getInternalBrowserTabRecord(internalBrowserDisplayedTabId).limitUrl;
     if (url) openExternalUrlSafe(url);
@@ -832,6 +833,22 @@ internalBrowserSidebar.addEventListener('click', event => {
     }
   }
   else if (action) VKIpc.invoke('internal-browser:action', action, internalBrowserDisplayedTabId).catch(() => {});
+});
+
+// 「⋯」のメニューは、ページの下に隠れないよう main が OS 標準のメニューで出す。
+function openInternalBrowserMenu(button) {
+  const rect = button.getBoundingClientRect();
+  const zoom = window.VKWebFrame.getZoomFactor();
+  VKIpc.invoke('internal-browser:menu', { x: rect.left * zoom, y: rect.bottom * zoom }).catch(() => {});
+}
+const openInternalBrowserClearData = window.VKInternalBrowserClearData.createClearDataDialog({
+  document, focusTraps, escapeLayers,
+  invoke: (...args) => VKIpc.invoke(...args),
+  on: (channel, listener) => VKIpc.on(channel, listener),
+  canRestoreFocus: element => canRestoreModalFocus(element),
+});
+VKIpc.on('internal-browser:menu-command', id => {
+  if (id === 'clear-data') openInternalBrowserClearData(internalBrowserSidebar.querySelector('.internal-browser-menu-button'));
 });
 
 function setInternalBrowserHomeNotice(visible) {
@@ -860,7 +877,23 @@ let internalBrowserSubmittedUrl = '';
 let internalBrowserDisplayedTabId;
 function setInternalBrowserNavigationStatus(message) {
   const status = internalBrowserSidebar.querySelector('.internal-browser-navigation-status');
+  // 待たせている理由の案内を出している間は、読み込みの状態で上書きしない。
+  if (status.dataset?.stalled) return;
   if (status.textContent !== message) status.textContent = message;
+}
+// ページを開くのを待たせているときは、読み込みの状態欄を画面に見せて理由と次の行動を案内する。
+const INTERNAL_BROWSER_STALLED_MESSAGES = {
+  restart: 'ページを開く準備が終わりません。アプリを再起動してください。',
+  waiting: '別に起動しているアプリの処理を待っています。進まない場合は、そちらを終了してください。',
+};
+function setInternalBrowserStalled(stalled) {
+  const status = internalBrowserSidebar.querySelector('.internal-browser-navigation-status');
+  const kind = INTERNAL_BROWSER_STALLED_MESSAGES[stalled] ? stalled : undefined;
+  if (status.dataset.stalled === kind) return;
+  if (kind) status.dataset.stalled = kind;
+  else delete status.dataset.stalled;
+  status.textContent = kind ? INTERNAL_BROWSER_STALLED_MESSAGES[kind] : '';
+  if (internalBrowserOpen) syncInternalBrowserLayout();
 }
 function formatInternalBrowserDestination(url) {
   try {
@@ -1504,6 +1537,7 @@ function restoreInternalBrowserTabView(view, summary) {
  */
 function applyInternalBrowserTabs(payload) {
   if (!payload || !Array.isArray(payload.tabs) || !Number.isSafeInteger(payload.activeTabId)) return;
+  setInternalBrowserStalled(payload.stalled);
   const previousIds = new Set(internalBrowserTabs.map(tab => tab.id));
   const known = internalBrowserTabs.length > 0;
   internalBrowserTabs = payload.tabs.filter(tab => Number.isSafeInteger(tab?.id));

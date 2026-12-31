@@ -7,13 +7,15 @@ const { publicPaneStates } = require('./renderer/statusState');
 const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
-const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
+const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification, safeStorage, webContents } = require('electron');
 const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 const { createInternalBrowser } = require('./utils/internalBrowser');
 const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
+const { createInternalBrowserData, canEncrypt, STORAGE_LOCK_FILE } = require('./utils/internalBrowserData');
+const { buildInternalBrowserMenuTemplate } = require('./utils/internalBrowserMenu');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
@@ -22,6 +24,19 @@ let internalBrowser = null;
 
 const { isInternalBrowserSender: isAllowedBrowserSender } = require('./utils/internalBrowserSender');
 const isInternalBrowserSender = event => isAllowedBrowserSender(event, win);
+// アプリ内ブラウザの保存データ（issue #847）。ログイン情報を扱うため、HTTP API からは呼べないようにする。
+const internalBrowserData = createInternalBrowserData({
+  getSession: () => session.fromPartition(PARTITION), WebContentsView, partition: PARTITION,
+  isEncryptionAvailable: () => canEncrypt(safeStorage),
+  getLockPath: () => path.join(app.getPath('sessionData'), STORAGE_LOCK_FILE),
+  onStalledChange: () => internalBrowser?.refreshTabs(),
+  // 送り先は、消去を受け付けるアプリの画面だけ。
+  onClearStateChange: (state) => {
+    if (win && !win.isDestroyed()) win.webContents.send('internal-browser:clear-state', state);
+  },
+  tabs: { suspend: () => internalBrowser?.suspendTabs(), resume: () => internalBrowser?.resumeTabs() },
+  getPages: () => webContents.getAllWebContents().filter(contents => contents.session === session.fromPartition(PARTITION)),
+});
 
 // 末尾の tabId は省略可能で、省略時は選んでいるタブが対象になる（番号の検証は internalBrowser 側で行う）。
 ipcMain.handle('internal-browser:open', (event, url, requestId, tabId) => {
@@ -51,6 +66,20 @@ ipcMain.handle('internal-browser:action', (event, action, tabId) => {
   // 押すたびに保存済みの設定を読み、既存の HTTP(S) 遷移に渡す。
   const url = getSavedInternalBrowserHomeUrl();
   return url ? internalBrowser.navigate(url, false, undefined, { tabId }) : 'home-unset';
+});
+// タブの行の「⋯」のメニュー。座標は画面が測った「⋯」の左下。
+ipcMain.handle('internal-browser:menu', (event, point) => {
+  if (!isInternalBrowserSender(event)) return false;
+  const menu = Menu.buildFromTemplate(buildInternalBrowserMenuTemplate((id) => {
+    if (win && !win.isDestroyed()) win.webContents.send('internal-browser:menu-command', id);
+  }));
+  const at = Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: Math.round(point.x), y: Math.round(point.y) } : {};
+  menu.popup({ window: win, ...at });
+  return true;
+});
+ipcMain.handle('internal-browser:clear-data', (event) => {
+  if (!isInternalBrowserSender(event)) return { ok: false };
+  return internalBrowserData.clear();
 });
 // タブの操作（issue #644）。タブ番号の検証は internalBrowser 側で行う。
 ipcMain.handle('internal-browser:get-tabs', (event) => {
@@ -2317,7 +2346,10 @@ function createWindow() {
     backgroundColor: '#0d1117',
     title: APP_TITLE,
   });
-  internalBrowser = createInternalBrowser(win, { WebContentsView, session, dialog, helpDocumentPath: HELP_FEATURE?.documentPath });
+  internalBrowser = createInternalBrowser(win, {
+    WebContentsView, session, dialog, helpDocumentPath: HELP_FEATURE?.documentPath,
+    requestGuard: internalBrowserData.requestGuard,
+  });
   // 閉じたウィンドウの通知が作り直した後に届いても、新しいウィンドウを外さないよう、このウィンドウの分だけを片付ける。
   const createdWindow = win;
   const createdBrowser = internalBrowser;
@@ -2420,8 +2452,16 @@ app.whenReady().then(async () => {
   appendCommonBinDirectories();
   // セットアップ状況の確認は、ウィンドウの用意と並行して先に始めておく（最初のペインの判断で待つため）。
   if (setupStatusChecker) startupSetupCheck = setupStatusChecker.check();
+  // アプリ内ブラウザの専用のセッションは、保存領域の共有を取ってから使う。画面の表示は待たせない。
+  // 下の 2 つは、ウィンドウ（アプリ内ブラウザ）の準備より先に登録する。
   if (HELP_FEATURE) {
-    session.fromPartition(PARTITION).protocol.handle('vk-terminals-help', (request) => handleHelpRequest(request, HELP_FEATURE.documentPath));
+    internalBrowserData.onStorageReady(() => {
+      session.fromPartition(PARTITION).protocol.handle('vk-terminals-help', (request) => handleHelpRequest(request, HELP_FEATURE.documentPath));
+    });
+  }
+  // 保存済み Cookie の保存し直しは、終わるまでアプリ内ブラウザのページの読み込みと通信だけを止める。
+  if (EMBEDDED_OPTIONS?.internalBrowserCookieEncryption) {
+    internalBrowserData.onStorageReady(() => internalBrowserData.startCookieResave());
   }
   initialWindowCreated = true;
   createWindow();

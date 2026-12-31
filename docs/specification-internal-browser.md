@@ -225,16 +225,20 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
    - 開き直す HTTP(S) の URL からは、クエリと、名前=値を & でつないだ形のフラグメント（`#/path?名前=値` のようにパスが付く形を含む）にある次の項目も除く。名前全体で判定し、大文字と小文字は区別しない。同じ名前は全部除く。ほかの項目の並びと符号化、ページ内の位置を示すフラグメントは変えない。
      - `token`・`access_token`・`id_token`・`refresh_token`・`auth_token`・`oauth_token`・`id_token_hint`・`jwt`・`private_token`・`job_token`・`feed_token`・`jsessionid`・`PHPSESSID`・`CGISESSID`・`CFTOKEN`・`wstoken`・`X-Amz-Security-Token`・`zenid`・`osCsid`
      - `CFID` は、値が UUID の形（8-4-4-4-12 桁の 16 進数）のものがあるか、同じ並びに `CFTOKEN` がある場合に除く。それ以外は残す。
-     - パスが `/secur/frontdoor.jsp` で終わる URL では、クエリの `sid` も除く。
-     - パスが `/ucp.php`・`/mcp.php`・`/viewtopic.php`・`/viewforum.php`・`/viewonline.php`・`/posting.php`・`/memberlist.php`・`/adm/index.php`・`/download/file.php` のいずれかで終わり、32 桁の 16 進数の `sid` がある URL では、クエリの `sid` を除く。ほかの URL の `sid` は残す。
-     - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` にある `alt=media` 付きの URL では、クエリの `token` を残す。
+     - クエリの `sid` は、値が 32 桁の 16 進数の場合に除く。パスが `/secur/frontdoor.jsp` で終わる URL では、値の形を問わず除く。ほかの `sid` は残す。
+     - 次の値は、1 つのファイルや画像を開くための値として残す。いずれも、ホスト・パス・値の形がすべて合うクエリに限る。
+       - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` で `alt=media` があるときの、UUID の形の `token`
+       - `api.mapbox.com` の `/styles/v1/…/…/static/…` の、`pk.` で始まる `access_token`
+       - `raw.githubusercontent.com` のファイルの、20 文字以上の英大文字と数字の `token`
+       - `private-user-images.githubusercontent.com` のファイルの、JWT の形の `jwt`
+       - `image.mux.com` の画像（`thumbnail`・`animated`・`storyboard`）と `stream.mux.com` の `.m3u8` の、JWT の形の `token`
+       - `*.supabase.co` の `/storage/v1/object/sign/…` と `/storage/v1/render/image/sign/…` の、JWT の形の `token`
    - 開き直す HTTP(S) の URL のパスからは、各区切りの `;jsessionid=…` の項目と、区切り全体が ASP.NET の Cookie を使わない形式（`(S(…))`・`(A(…))`・`(F(…))` とその組み合わせ）のものを除く。大文字と小文字は区別しない。`%3B` で符号化された `;` は項目の区切りとして扱わない。項目を除くと `.`・`..` になる区切りは `;` を残す。ほかの区切りの並びと符号化は変えない。
    - `tokenpluginfile.php/<32 桁の 16 進数>/…` の形の URL は、その 32 桁を除き、`pluginfile.php/…` にする。`tokenpluginfile.php?token=<32 桁の 16 進数>&file=…` の形は、`token` を除き、`pluginfile.php?file=…` にする。形が合わないパスは変えない。
-   - クエリに次の組のいずれかがすべて値つきである URL は、署名付き URL として、パスとクエリを変えない（フラグメントとユーザー名・パスワードは除く）。名前の大文字と小文字は区別しない。
-     - `X-Amz-Algorithm`・`X-Amz-Credential`・`X-Amz-Signature`
-     - `X-Goog-Algorithm`・`X-Goog-Credential`・`X-Goog-Signature`
-     - `AWSAccessKeyId`・`Expires`・`Signature`
-     - `Key-Pair-Id`・`Signature` と、`Expires` または `Policy`
+   - クエリが次のいずれかの署名付き URL の形である場合は、パスとクエリを変えない（ユーザー名とパスワードは除く。フラグメントからは上記の項目だけを除き、ページ内の位置は残す）。項目の名前の大文字と小文字は区別しない。挙げた項目が 1 つずつあり、すべての値の形が合う場合に限る。合わない URL は、上記のとおり除く。
+     - V4（`X-Amz-` または `X-Goog-` で始まる `Algorithm`・`Credential`・`Date`・`Expires`・`SignedHeaders`・`Signature`）。アルゴリズム名、資格情報のスコープ、日時、数字の期限、`host` を含むヘッダー名の並び、16 進数の署名の長さを確かめる。ホストは問わない。
+     - 旧形式（`AWSAccessKeyId`・`Expires`・`Signature`）。ホストが `amazonaws.com`・`amazonaws.com.cn` かそのサブドメインの URL に限る。
+     - `Key-Pair-Id`・`Signature` と、`Expires` または `Policy`。値の文字種と長さを確かめる。ホストは問わない。
    - ここに挙げていない名前と形式の値は除かず、開き直す URL に残る。
 3. Service Worker の登録を消し、稼働しているものが無いことを確かめる。
 4. 保存データを消す。

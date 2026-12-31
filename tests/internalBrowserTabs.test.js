@@ -1160,11 +1160,66 @@ test('開き直す URL から対象の項目を除く（表示・読み込み中
 // 開き直す URL の表。1 件は [入力, 開き直す URL]。1 要素だけの件は、1 文字も変えない URL。
 // 値はすべて合成の値。
 const HEX_KEY = '0123456789abcdef0123456789abcdef';
+const HEX_64 = HEX_KEY + HEX_KEY;
 const UUID = '01234567-89ab-cdef-0123-456789abcdef';
+const JWT = 'eyJhbGciOiJub25lIn0.eyJzeW50aGV0aWMiOjF9.synthetic';
 const SITE = 'https://example.com';
 const siteRows = rows => rows.map(([input, expected = input]) => [SITE + input, SITE + expected]);
+const joinParams = params => Object.entries(params).map(([name, value]) => `${name}=${value}`).join('&');
+
+// 署名付き URL の正規の形。
+const V4 = (prefix, algorithm, service, request, signature) => ({
+  [`${prefix}-Algorithm`]: algorithm,
+  [`${prefix}-Credential`]: `synthetic%2F20260101%2Fregion${service}%2F${request}`,
+  [`${prefix}-Date`]: '20260101T000000Z',
+  [`${prefix}-Expires`]: '900',
+  [`${prefix}-SignedHeaders`]: 'host%3Bx-synthetic',
+  [`${prefix}-Signature`]: signature,
+});
+const AWS_V4 = V4('X-Amz', 'AWS4-HMAC-SHA256', '%2Fs3', 'aws4_request', HEX_64);
+const AWS_V4A = V4('X-Amz', 'AWS4-ECDSA-P256-SHA256', '', 'aws4_request', HEX_64 + HEX_64 + HEX_KEY.slice(0, 12));
+const GOOG_HMAC = V4('X-Goog', 'GOOG4-HMAC-SHA256', '%2Fstorage', 'goog4_request', HEX_64);
+const GOOG_RSA = V4('X-Goog', 'GOOG4-RSA-SHA256', '%2Fstorage', 'goog4_request', HEX_64.repeat(8));
+const AWS_V2 = { AWSAccessKeyId: 'SYNTHETICKEYID000000', Expires: '1767290400', Signature: `${'A'.repeat(27)}%3D` };
+const CDN_CANNED = { Expires: '1767290400', Signature: `${'A'.repeat(342)}__`, 'Key-Pair-Id': 'KSYNTHETIC0000' };
+const CDN_CUSTOM = { Policy: `eyJ${'A'.repeat(101)}__`, Signature: `${'A'.repeat(96)}`, 'Key-Pair-Id': 'KSYNTHETIC0000' };
+const S3_HOST = 'https://bucket.s3.region.amazonaws.com';
+
+// 署名付きと判定する形は、ほかの対象の項目が混ざっていても変えない。
+const signedRows = (params, origin = SITE) => [
+  [`${origin}/a.pdf?${joinParams(params)}`],
+  [`${origin}/a;jsessionid=1?token=1&${joinParams(params)}&X-Amz-Security-Token=a%2Fb%3D`],
+];
+// 必須の項目が 1 つ欠けた形と、値の形が違う形は、対象の項目を除く。
+const brokenRows = (params, wrong, origin = SITE) => [
+  ...Object.keys(params).map(name => {
+    const rest = { ...params };
+    delete rest[name];
+    return rest;
+  }),
+  ...wrong.map(([name, value]) => ({ ...params, [name]: value })),
+].map(broken => [`${origin}/a?token=1&${joinParams(broken)}`, `${origin}/a?${joinParams(broken)}`]);
+
+const v4Wrong = prefix => [
+  [`${prefix}-Algorithm`, '1'],
+  [`${prefix}-Credential`, 'synthetic'],
+  [`${prefix}-Credential`, 'synthetic%2F20260101%2Fregion%2Fs3%2Fother'],
+  [`${prefix}-Date`, '2026-01-01'],
+  [`${prefix}-Expires`, 'never'],
+  [`${prefix}-SignedHeaders`, 'x-synthetic'],
+  [`${prefix}-Signature`, ''],
+  [`${prefix}-Signature`, 'synthetic'],
+  [`${prefix}-Signature`, HEX_64.slice(1)],
+];
+
 const STORAGE_OBJECT = 'https://firebasestorage.googleapis.com/v0/b/synthetic.appspot.com/o/a%2Fb.png';
-const SIGNED_V4 = 'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=synthetic%2F20260101%2Fregion%2Fs3%2Faws4_request';
+const MAP_IMAGE = 'https://api.mapbox.com/styles/v1/user/style/static/0,0,1/10x10@2x';
+const MAP_TOKEN = 'pk.eyJzeW50aGV0aWMiOjF9.synthetic';
+const RAW_FILE = 'https://raw.githubusercontent.com/owner/repo/main/dir/a.png';
+const RAW_TOKEN = 'SYNTHETIC0000000000000000';
+const ATTACHMENT = 'https://private-user-images.githubusercontent.com/10001/20002-synthetic.png';
+const MEDIA_IMAGE = 'https://image.mux.com/synthetic/thumbnail.png';
+const STORED_FILE = 'https://synthetic.supabase.co/storage/v1/object/sign/bucket/dir/a.png';
 
 const REOPEN_URL_TABLE = {
   '項目の名前で除く': siteRows([
@@ -1220,16 +1275,19 @@ const REOPEN_URL_TABLE = {
     ['/a/..;jsessionid=1/b', '/a/..;/b'],
     ['/a/.;jsessionid=1/b', '/a/.;/b'],
   ]),
-  '特定のパスの sid': siteRows([
+  'クエリの sid': siteRows([
     ['/secur/frontdoor.jsp?sid=1&retURL=%2Fhome', '/secur/frontdoor.jsp?retURL=%2Fhome'],
     ['/site/secur/frontdoor.jsp?SID=1', '/site/secur/frontdoor.jsp'],
-    ...['ucp', 'mcp', 'viewtopic', 'viewforum', 'viewonline', 'posting', 'memberlist']
-      .map(name => [`/forum/${name}.php?i=1&sid=${HEX_KEY}`, `/forum/${name}.php?i=1`]),
-    [`/adm/index.php?sid=${HEX_KEY}&i=1`, '/adm/index.php?i=1'],
-    [`/forum/download/file.php?id=1&sid=${HEX_KEY}`, '/forum/download/file.php?id=1'],
-    [`/UCP.php?SID=${HEX_KEY.toUpperCase()}`, '/UCP.php'],
+    // 値が 32 桁の 16 進数なら、パスを問わず除く。
+    [`/forum/index.php?sid=${HEX_KEY}`, '/forum/index.php'],
+    [`/forum/search.php?search_id=1&sid=${HEX_KEY}`, '/forum/search.php?search_id=1'],
+    [`/forum/faq.php?sid=${HEX_KEY}#f`, '/forum/faq.php#f'],
+    [`/forum/ucp.php?i=1&sid=${HEX_KEY}`, '/forum/ucp.php?i=1'],
+    [`/forum/?sid=${HEX_KEY}`, '/forum/'],
+    [`/app.php/help?sid=${HEX_KEY}&x=1`, '/app.php/help?x=1'],
+    [`/a?SID=${HEX_KEY.toUpperCase()}`, '/a'],
     // 形式の合う値が 1 つでもあれば、同じ名前は全部除く。
-    [`/ucp.php?sid=1&sid=${HEX_KEY}&x=1`, '/ucp.php?x=1'],
+    [`/a?sid=1&sid=${HEX_KEY}&x=1`, '/a?x=1'],
   ]),
   'cfid': siteRows([
     [`/a.cfm?CFID=${UUID}&x=1`, '/a.cfm?x=1'],
@@ -1249,38 +1307,89 @@ const REOPEN_URL_TABLE = {
     // スラッシュ引数を使わない形。キーはクエリの token にある。
     [`/tokenpluginfile.php?token=${HEX_KEY}&file=%2F12%2Fcomponent%2Fcontent%2Fa.pdf`, '/pluginfile.php?file=%2F12%2Fcomponent%2Fcontent%2Fa.pdf'],
     [`/lms/tokenpluginfile.php?file=/12/a/b/c.png&token=${HEX_KEY}`, '/lms/pluginfile.php?file=/12/a/b/c.png'],
+    // キーの形が合わない値は、項目だけを除く。
+    ['/tokenpluginfile.php?token=1&file=%2F12%2Fa', '/tokenpluginfile.php?file=%2F12%2Fa'],
   ]),
-  // ここから下は、どちらにするか迷う形と、その決定。
-  '署名付きのクエリは、パスとクエリを変えない': [
-    [`${SITE}/a.pdf?${SIGNED_V4}&X-Amz-Security-Token=synthetic%2Ftoken%3D%3D&X-Amz-Signature=synthetic`],
+  // 署名付き URL。必須の項目がすべてそろい、値の形が合うものは、パスとクエリを変えない。
+  '署名付き（V4）': [
+    ...[AWS_V4, AWS_V4A, GOOG_HMAC, GOOG_RSA].flatMap(params => signedRows(params)),
     // 項目の名前の大文字と小文字は区別しない。
-    [`${SITE}/a?x-amz-algorithm=1&x-amz-credential=2&x-amz-signature=3&x-amz-security-token=4`],
-    // ほかの対象の項目が混ざっていても、署名の対象なので残す。
-    [`${SITE}/a?${SIGNED_V4}&token=synthetic&X-Amz-Signature=synthetic`],
-    [`${SITE}/a;jsessionid=1?${SIGNED_V4}&X-Amz-Signature=synthetic`],
-    [`${SITE}/a?AWSAccessKeyId=1&Expires=2&Signature=3&x-amz-security-token=4`],
-    [`${SITE}/a?X-Goog-Algorithm=1&X-Goog-Credential=2&X-Goog-Signature=3&token=4`],
-    [`${SITE}/a?token=1&Expires=2&Signature=3&Key-Pair-Id=4`],
-    [`${SITE}/a?token=1&Policy=2&Signature=3&Key-Pair-Id=4`],
-    // フラグメントはサーバーへ送らないので、署名の有無にかかわらず除く。
-    [`${SITE}/a?${SIGNED_V4}&X-Amz-Signature=synthetic#access_token=1`, `${SITE}/a?${SIGNED_V4}&X-Amz-Signature=synthetic`],
-    [`https://user:synthetic@example.com/a?${SIGNED_V4}&X-Amz-Security-Token=1&X-Amz-Signature=2`, `${SITE}/a?${SIGNED_V4}&X-Amz-Security-Token=1&X-Amz-Signature=2`],
+    [`${SITE}/a?${joinParams(AWS_V4).replace(/X-Amz-/g, 'x-amz-')}&x-amz-security-token=4`],
+    // フラグメントはサーバーへ送らないので、対象の項目を除き、ページ内の位置は残す。
+    [`${SITE}/a?${joinParams(AWS_V4)}#access_token=1`, `${SITE}/a?${joinParams(AWS_V4)}`],
+    [`${SITE}/a?${joinParams(AWS_V4)}#section`],
+    [`https://user:synthetic@example.com/a?${joinParams(AWS_V4)}&X-Amz-Security-Token=1`, `${SITE}/a?${joinParams(AWS_V4)}&X-Amz-Security-Token=1`],
   ],
-  '署名の項目がそろわないクエリは、対象の項目を除く': siteRows([
-    ['/a?X-Amz-Security-Token=1&x=1', '/a?x=1'],
-    ['/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Security-Token=3', '/a?X-Amz-Algorithm=1&X-Amz-Credential=2'],
-    ['/a?X-Amz-Algorithm=1&X-Amz-Signature=2&X-Amz-Security-Token=3', '/a?X-Amz-Algorithm=1&X-Amz-Signature=2'],
-    ['/a?X-Amz-Credential=1&X-Amz-Signature=2&X-Amz-Security-Token=3', '/a?X-Amz-Credential=1&X-Amz-Signature=2'],
-    ['/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=&token=3', '/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature='],
-    ['/a?Signature=1&Expires=2&token=3', '/a?Signature=1&Expires=2'],
-    ['/a?Signature=1&Key-Pair-Id=2&token=3', '/a?Signature=1&Key-Pair-Id=2'],
-    ['/a?x=1#X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=3&X-Amz-Security-Token=4', '/a?x=1#X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=3'],
-  ]),
-  'ファイルの共有用の token は残す': [
+  '署名付き（V4）の形が合わない': [
+    ...brokenRows(AWS_V4, [...v4Wrong('X-Amz'), ['X-Amz-Signature', HEX_64 + HEX_64]]),
+    ...brokenRows(AWS_V4A, [['X-Amz-Signature', HEX_64]]),
+    ...brokenRows(GOOG_HMAC, [...v4Wrong('X-Goog'), ['X-Goog-Credential', 'synthetic%2F20260101%2Fregion%2Fs3%2Faws4_request']]),
+    ...brokenRows(GOOG_RSA, [['X-Goog-Signature', HEX_64]]),
+    // 同じ項目が 2 つある形。
+    [`${SITE}/a?${joinParams(AWS_V4)}&X-Amz-Date=20260101T000000Z&token=1`, `${SITE}/a?${joinParams(AWS_V4)}&X-Amz-Date=20260101T000000Z`],
+    // フラグメントにある署名の項目は、署名付きとみなさない。
+    [`${SITE}/a?token=1#${joinParams(AWS_V4)}`, `${SITE}/a#${joinParams(AWS_V4)}`],
+  ],
+  '署名付き（旧形式）': [
+    ...signedRows(AWS_V2, S3_HOST),
+    ...signedRows(AWS_V2, 'https://s3.amazonaws.com'),
+    ...signedRows(AWS_V2, 'https://bucket.s3.cn-north-1.amazonaws.com.cn'),
+  ],
+  '署名付き（旧形式）の形かホストが合わない': [
+    ...brokenRows(AWS_V2, [
+      ['AWSAccessKeyId', '1'], ['Expires', 'never'], ['Signature', 'synthetic'], ['Signature', ''],
+    ], S3_HOST),
+    ...[SITE, 'https://amazonaws.com.example.com', 'https://notamazonaws.com', 'https://amazonaws.com.cn.example.com']
+      .map(origin => [`${origin}/a?token=1&${joinParams(AWS_V2)}`, `${origin}/a?${joinParams(AWS_V2)}`]),
+  ],
+  '署名付き（配信用の鍵）': [
+    ...signedRows(CDN_CANNED),
+    ...signedRows(CDN_CUSTOM),
+  ],
+  '署名付き（配信用の鍵）の形が合わない': [
+    ...brokenRows(CDN_CANNED, [
+      ['Expires', 'never'], ['Signature', 'synthetic'], ['Signature', 'A'.repeat(800)], ['Key-Pair-Id', '4'],
+    ]),
+    ...brokenRows(CDN_CUSTOM, [['Policy', 'synthetic']]),
+  ],
+  // 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
+  '公開のファイルを開く値は残す': [
     [`${STORAGE_OBJECT}?alt=media&token=${UUID}`],
     [`${STORAGE_OBJECT}?alt=media&token=${UUID}&access_token=1`, `${STORAGE_OBJECT}?alt=media&token=${UUID}`],
-    [`${STORAGE_OBJECT}?token=1`, STORAGE_OBJECT],
-    [`${SITE}/v0/b/a/o/b?alt=media&token=1`, `${SITE}/v0/b/a/o/b?alt=media`],
+    [`${MAP_IMAGE}?access_token=${MAP_TOKEN}`],
+    [`${MAP_IMAGE}?access_token=${MAP_TOKEN}&token=1&logo=false`, `${MAP_IMAGE}?access_token=${MAP_TOKEN}&logo=false`],
+    [`${RAW_FILE}?token=${RAW_TOKEN}`],
+    [`${ATTACHMENT}?jwt=${JWT}`],
+    [`${MEDIA_IMAGE}?token=${JWT}`],
+    [`https://image.mux.com/synthetic/animated.gif?token=${JWT}`],
+    [`https://stream.mux.com/synthetic.m3u8?token=${JWT}`],
+    [`${STORED_FILE}?token=${JWT}`],
+    [`https://synthetic.supabase.co/storage/v1/render/image/sign/bucket/a.png?token=${JWT}`],
+  ],
+  '公開のファイルを開く値の条件に合わなければ除く': [
+    [`${STORAGE_OBJECT}?token=${UUID}`, STORAGE_OBJECT],
+    [`${STORAGE_OBJECT}?alt=media&token=1`, `${STORAGE_OBJECT}?alt=media`],
+    [`${STORAGE_OBJECT}?alt=media&token=${UUID}&token=1`, `${STORAGE_OBJECT}?alt=media`],
+    ...siteRows([['/v0/b/a/o/b?alt=media&token=' + UUID, '/v0/b/a/o/b?alt=media']]),
+    [`${MAP_IMAGE}?access_token=sk.synthetic`, MAP_IMAGE],
+    [`${MAP_IMAGE}?access_token=tk.synthetic`, MAP_IMAGE],
+    [`${MAP_IMAGE}?access_token=synthetic`, MAP_IMAGE],
+    [`https://api.mapbox.com/styles/v1/user/style?access_token=${MAP_TOKEN}`, 'https://api.mapbox.com/styles/v1/user/style'],
+    [`https://api.mapbox.com/tokens/v2?access_token=${MAP_TOKEN}`, 'https://api.mapbox.com/tokens/v2'],
+    [`${MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')}?access_token=${MAP_TOKEN}`, MAP_IMAGE.replace('api.mapbox.com', 'api.mapbox.com.example.com')],
+    [`${RAW_FILE}?token=ghp_synthetic`, RAW_FILE],
+    [`${RAW_FILE}?token=${HEX_KEY}`, RAW_FILE],
+    [`${RAW_FILE}?access_token=${RAW_TOKEN}`, RAW_FILE],
+    [`https://raw.githubusercontent.com/owner?token=${RAW_TOKEN}`, 'https://raw.githubusercontent.com/owner'],
+    [`https://github.com/owner/repo/raw/main/a.png?token=${RAW_TOKEN}`, 'https://github.com/owner/repo/raw/main/a.png'],
+    [`${ATTACHMENT}?jwt=synthetic`, ATTACHMENT],
+    [`${ATTACHMENT}?token=${JWT}`, ATTACHMENT],
+    ...siteRows([['/10001/20002.png?jwt=' + JWT, '/10001/20002.png']]),
+    [`https://image.mux.com/synthetic?token=${JWT}`, 'https://image.mux.com/synthetic'],
+    [`${MEDIA_IMAGE}?token=synthetic`, MEDIA_IMAGE],
+    [`https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png?token=${JWT}`, 'https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png'],
+    [`${STORED_FILE}?token=synthetic`, STORED_FILE],
+    [`${STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')}?token=${JWT}`, STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')],
   ],
   '除かない形': siteRows([
     ['/a?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token'],
@@ -1309,15 +1418,14 @@ const REOPEN_URL_TABLE = {
     ['/wiki/A_(B(c))'],
     ['/page.jsp?sid=1'],
     ['/frontdoor.jsp?sid=1'],
-    // sid は、決まったパスと値の形がそろわなければ残す。
+    // sid は、値が 32 桁の 16 進数でなければ残す。フラグメントの sid も残す。
     ['/ucp.php?sid=1'],
     [`/ucp.php?sid=${HEX_KEY}0`],
+    [`/ucp.php?sid=${HEX_KEY.slice(1)}`],
     [`/ucp.php?sid=g${HEX_KEY.slice(1)}`],
-    [`/index.php?sid=${HEX_KEY}`],
-    [`/search.php?sid=${HEX_KEY}`],
-    [`/file.php?sid=${HEX_KEY}`],
-    [`/myucp.php?sid=${HEX_KEY}`],
-    [`/ucp.php/a?sid=${HEX_KEY}`],
+    [`/a?sid=${UUID}`],
+    [`/a?xsid=${HEX_KEY}`],
+    [`/a#sid=${HEX_KEY}`],
     [`/a#/ucp.php?sid=${HEX_KEY}`],
     // cfid は、UUID の形でも CFTOKEN との組でもなければ残す。
     ['/a.cfm?cfid=123'],
@@ -1335,10 +1443,6 @@ const REOPEN_URL_TABLE = {
     ['/app(c3ludGhldGlj)/a'],
   ]),
 };
-// スラッシュ引数を使わない形で、キーの形が合わない値は、項目だけを除く。
-REOPEN_URL_TABLE['パスに含むキー'].push(...siteRows([
-  ['/tokenpluginfile.php?token=1&file=%2F12%2Fa', '/tokenpluginfile.php?file=%2F12%2Fa'],
-]));
 
 test('開き直す URL を表の通りにする', async t => {
   for (const [group, rows] of Object.entries(REOPEN_URL_TABLE)) {

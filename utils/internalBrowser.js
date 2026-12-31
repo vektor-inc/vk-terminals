@@ -37,10 +37,9 @@ const LOGIN_PARAM_NAMES = new Set([
   'zenid', 'oscsid',
 ]);
 
-// Salesforce の frontdoor.jsp に限り、sid も除く。
+// frontdoor.jsp では、クエリの sid を値の形を問わず除く。
+// ほかのパスでは、値が 32 桁の 16 進数の sid がある場合に、クエリの sid を除く。
 const FRONTDOOR_PATH = /\/secur\/frontdoor\.jsp$/i;
-// 次のパスでは、値が 32 桁の 16 進数の sid があれば、クエリの sid を除く。
-const HEX_SID_PATH = /\/(?:ucp|mcp|viewtopic|viewforum|viewonline|posting|memberlist|adm\/index|download\/file)\.php$/i;
 const HEX_32 = /^[0-9a-f]{32}$/i;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -49,13 +48,53 @@ const PATH_FILE_KEY = /(\/)token(pluginfile\.php)\/[0-9a-f]{32}(?=\/[^/])/i;
 // スラッシュ引数を使わない形。キーはクエリの token にあり、ファイルのパスは file にある。
 const QUERY_FILE_KEY_PATH = /(\/)token(pluginfile\.php)$/i;
 
-// 署名付き URL のクエリと判定する項目の組。組の項目すべてに値がある場合に、署名付きとする。
-const SIGNED_QUERY_NAMES = [
-  ['x-amz-algorithm', 'x-amz-credential', 'x-amz-signature'],
-  ['x-goog-algorithm', 'x-goog-credential', 'x-goog-signature'],
-  ['awsaccesskeyid', 'expires', 'signature'],
-  ['key-pair-id', 'expires', 'signature'],
-  ['key-pair-id', 'policy', 'signature'],
+// 署名付き URL の V4 で必須の項目と、値の形。独自のドメインでも使うため、ホストは条件にしない。
+function signedV4Fields(prefix, algorithm, scope, signature) {
+  return {
+    [`${prefix}-algorithm`]: algorithm,
+    [`${prefix}-credential`]: scope,
+    [`${prefix}-date`]: /^\d{8}T\d{6}Z$/,
+    [`${prefix}-expires`]: /^\d{1,7}$/,
+    [`${prefix}-signedheaders`]: /^(?:[a-z0-9_.-]+;)*host(?:;[a-z0-9_.-]+)*$/,
+    [`${prefix}-signature`]: signature,
+  };
+}
+const AWS_SCOPE = /^[^/]+\/\d{8}\/[^/]+\/[^/]+\/aws4_request$/;
+const GOOG_SCOPE = /^[^/]+\/\d{8}\/[^/]+\/storage\/goog4_request$/;
+const CDN_SIGNATURE = /^[A-Za-z0-9~-]{86,684}_{0,2}$/;
+const CDN_KEY_ID = /^[A-Z0-9]{10,32}$/;
+const CDN_EXPIRES = /^\d{9,19}$/;
+
+// 署名付き URL の形。fields の項目が 1 つずつあり、すべての値の形が合う場合に、署名付きとする。
+const SIGNED_QUERY_FORMS = [
+  { fields: signedV4Fields('x-amz', /^AWS4-HMAC-SHA256$/, AWS_SCOPE, /^[0-9a-f]{64}$/) },
+  // 非対称鍵の署名は、資格情報のスコープに地域を含まず、署名の長さが一定でない。
+  { fields: signedV4Fields('x-amz', /^AWS4-ECDSA-P256-SHA256$/, /^[^/]+\/\d{8}\/[^/]+\/aws4_request$/, /^[0-9a-f]{136,144}$/) },
+  { fields: signedV4Fields('x-goog', /^GOOG4-HMAC-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{64}$/) },
+  { fields: signedV4Fields('x-goog', /^GOOG4-RSA-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{512,1024}$/) },
+  // 旧形式は値の形だけでは判別しにくいため、ホストも条件にする。
+  {
+    host: /(?:^|\.)amazonaws\.com(?:\.cn)?$/,
+    fields: { awsaccesskeyid: /^[A-Z0-9]{16,128}$/, expires: /^\d{9,11}$/, signature: /^[A-Za-z0-9+/]{27}=$/ },
+  },
+  { fields: { 'key-pair-id': CDN_KEY_ID, expires: CDN_EXPIRES, signature: CDN_SIGNATURE } },
+  { fields: { 'key-pair-id': CDN_KEY_ID, policy: /^[A-Za-z0-9~-]{80,}_{0,2}$/, signature: CDN_SIGNATURE } },
+];
+
+// 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
+// ホスト・パス・値の形がすべて合う場合に限り、name の項目を残す。
+const JWT_VALUE = /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/;
+const PUBLIC_FILE_VALUES = [
+  {
+    host: /^firebasestorage\.googleapis\.com$/, path: /^\/v0\/b\/[^/]+\/o\/[^/]+$/,
+    name: 'token', value: UUID_VALUE, requires: ['alt', 'media'],
+  },
+  { host: /^api\.mapbox\.com$/, path: /^\/styles\/v1\/[^/]+\/[^/]+\/static\//, name: 'access_token', value: /^pk\.[\w.-]+$/ },
+  { host: /^raw\.githubusercontent\.com$/, path: /^\/[^/]+\/[^/]+\/[^/]+\/./, name: 'token', value: /^[A-Z0-9]{20,}$/ },
+  { host: /^private-user-images\.githubusercontent\.com$/, path: /^\/\d+\/[^/]+\.\w+$/, name: 'jwt', value: JWT_VALUE },
+  { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
+  { host: /^stream\.mux\.com$/, path: /^\/[^/]+\.m3u8$/, name: 'token', value: JWT_VALUE },
+  { host: /^[a-z0-9-]+\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
 ];
 
 // Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。
@@ -92,23 +131,26 @@ function readParams(params) {
   return [...new URLSearchParams(`&${params}`)].map(([name, value]) => [name.toLowerCase(), value]);
 }
 
-function isSignedQuery(entries) {
-  const filled = new Set(entries.filter(([, value]) => value).map(([name]) => name));
-  return SIGNED_QUERY_NAMES.some(required => required.every(name => filled.has(name)));
+function isSignedQuery({ hostname }, entries) {
+  return SIGNED_QUERY_FORMS.some(({ host, fields }) => (!host || host.test(hostname))
+    && Object.entries(fields).every(([field, pattern]) => {
+      const values = entries.filter(([name]) => name === field);
+      return values.length === 1 && pattern.test(values[0][1]);
+    }));
 }
 
-// ファイルの共有 URL の token は、ログインの状態を持たないため残す。
-function isSharedFileUrl({ hostname, pathname }, entries) {
-  return hostname === 'firebasestorage.googleapis.com' && /^\/v0\/b\/[^/]+\/o\//.test(pathname)
-    && entries.some(([name, value]) => name === 'alt' && value === 'media');
+// 公開のファイルを開く値として残す項目の名前。同じ名前が複数あれば、すべての値の形が合う場合に残す。
+function publicFileNames({ hostname, pathname }, entries) {
+  return PUBLIC_FILE_VALUES.filter(({ host, path, name, value, requires }) => host.test(hostname) && path.test(pathname)
+    && (!requires || entries.some(entry => entry[0] === requires[0] && entry[1] === requires[1]))
+    && entries.filter(entry => entry[0] === name).every(entry => value.test(entry[1])))
+    .map(({ name }) => name);
 }
 
-// 項目の並びとパスに応じて、除く名前を決める。cfid は、値が UUID の形か、cftoken と組の場合に除く。
-function loginParamNames(entries, path = '') {
+// 項目の並びに応じて、除く名前を決める。cfid は、値が UUID の形か、cftoken と組の場合に除く。
+function loginParamNames(entries) {
   const names = new Set(LOGIN_PARAM_NAMES);
   if (entries.some(([name, value]) => name === 'cftoken' || (name === 'cfid' && UUID_VALUE.test(value)))) names.add('cfid');
-  if (FRONTDOOR_PATH.test(path)
-    || (HEX_SID_PATH.test(path) && entries.some(([name, value]) => name === 'sid' && HEX_32.test(value)))) names.add('sid');
   return names;
 }
 
@@ -117,11 +159,12 @@ function loginParamNames(entries, path = '') {
 function removeLoginRequestParts(parsed, path, query) {
   const entries = query === undefined ? [] : readParams(query.slice(1));
   // 署名付き URL は、パスやクエリを変えると開けなくなるため、そのまま返す。
-  if (isSignedQuery(entries)) return { path, query };
+  if (isSignedQuery(parsed, entries)) return { path, query };
   let keptPath = path ? removeLoginPathParts(path).replace(PATH_FILE_KEY, '$1$2') : path;
   if (query === undefined) return { path: keptPath, query };
-  const names = loginParamNames(entries, keptPath);
-  if (isSharedFileUrl(parsed, entries)) names.delete('token');
+  const names = loginParamNames(entries);
+  if (FRONTDOOR_PATH.test(keptPath) || entries.some(([name, value]) => name === 'sid' && HEX_32.test(value))) names.add('sid');
+  for (const name of publicFileNames(parsed, entries)) names.delete(name);
   if (entries.some(([name]) => name === 'file') && entries.some(([name, value]) => name === 'token' && HEX_32.test(value))) {
     keptPath = keptPath.replace(QUERY_FILE_KEY_PATH, '$1$2');
   }

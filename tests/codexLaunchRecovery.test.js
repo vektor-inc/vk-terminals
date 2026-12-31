@@ -170,7 +170,7 @@ test('lifecycle: 起動直後の終了を待つと exited で true、時間内�
     assert.equal(prepared.status, 'ready');
     const marker = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
     store.filterOutput('pane', `${READY_MARKER_PREFIX}${marker}:ok\x07`);
-    assert.equal(await prepared.ready, true);
+    assert.equal(await prepared.ready, 'ok');
     assert.equal(await store.activate('pane', 1, token), true);
     return marker;
   };
@@ -262,8 +262,8 @@ test('起動し直しの準備（prepare）を待っている間に利用者が�
   const pane = scheduleWithUserInput({
     prepareCommand: (command) => {
       calls += 1;
-      if (calls === 1) return { status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve(true) };
-      return new Promise((resolve) => { resolveSecond = () => resolve({ status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve(true) }); });
+      if (calls === 1) return { status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve('ok') };
+      return new Promise((resolve) => { resolveSecond = () => resolve({ status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve('ok') }); });
     },
   });
   await pane.timers.fireNext();
@@ -304,9 +304,9 @@ test('main.js: terminal:input と API の入力で利用者入力の番号を進
 // 起動し直しの hook 準備（ready）・取得開始（activateCommand）を待っている間に利用者が入力したら、
 // 中止しても cleanup を書き込まない。入力中の行や別のプログラムへ混ざるため。
 for (const { label, hookReady, waitIn } of [
-  { label: 'ready を待っている間（hook 準備成功）', hookReady: true, waitIn: 'ready' },
-  { label: 'ready を待っている間（hook 準備失敗）', hookReady: false, waitIn: 'ready' },
-  { label: 'activateCommand を待っている間', hookReady: true, waitIn: 'activate' },
+  { label: 'ready を待っている間（hook 準備成功）', hookReady: 'ok', waitIn: 'ready' },
+  { label: 'ready を待っている間（hook 準備失敗）', hookReady: 'failed', waitIn: 'ready' },
+  { label: 'activateCommand を待っている間', hookReady: 'ok', waitIn: 'activate' },
 ]) {
   test(`起動し直しで ${label} に利用者が入力したら、cleanup も起動コマンドも送らない`, async () => {
     let calls = 0;
@@ -342,7 +342,7 @@ for (const { label, hookReady, waitIn } of [
 
 test('初回起動では、hook 準備に失敗したら従来どおり cleanup を書き込んでから起動コマンドを送る', async () => {
   const pane = scheduleWithUserInput({
-    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve(false) }),
+    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve('failed') }),
   });
   await pane.timers.fireNext();
   await flush();

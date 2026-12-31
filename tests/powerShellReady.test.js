@@ -139,34 +139,6 @@ test('main の監視生成と WeakMap 登録、遅延起動への引き渡し', 
   vm.runInNewContext(source.slice(start, end) + '\n' + source.slice(launch, launchEnd), context);
 });
 
-for (const userInput of [false, true]) {
-  test(`main の initialCommand は準備完了後に待ち始め、時間切れと入力が重なったら中止: ${userInput}`, async () => {
-    const source = require('node:fs').readFileSync(require.resolve('../main.js'), 'utf8');
-    const start = source.indexOf('    const startInitialCommandTimer =');
-    const end = source.indexOf('\n\n    promptWatcher =', start);
-    let release;
-    const shellReady = new Promise((resolve) => { release = resolve; });
-    const timers = [];
-    const ptyProcess = {};
-    const watcher = () => {};
-    const context = { promptWatcher: watcher, promptWatcherTimeoutId: null };
-    const sandbox = {
-      shellReady, ptys: new Map([['1', ptyProcess]]), id: '1', ptyProcess,
-      isFirstTerminal: true, config: { initialCommand: 'hello' }, resolvedEngine: 'claude',
-      WATCH_TIMEOUT_MS: 10000, setTimeout: (callback, delay) => timers.push({ callback, delay }),
-      ...context,
-      stopWatchingIfDone() {},
-    };
-    require('node:vm').runInNewContext(source.slice(start, end), sandbox);
-    assert.equal(timers.length, 0);
-    release({ status: 'timeout', userInput });
-    await Promise.resolve();
-    assert.equal(timers.length, userInput ? 0 : 1);
-    assert.equal(sandbox.promptWatcher, userInput ? null : watcher);
-    if (!userInput) assert.equal(timers[0].delay, 10000);
-  });
-}
-
 // PTY の登録より先に監視を設定する、terminal:create の実際の順序を再現する。
 function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = {}) {
   const source = require('node:fs').readFileSync(require.resolve('../main.js'), 'utf8');
@@ -180,7 +152,7 @@ function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = 
     work: null,
     shellReady, ptys: new Map(), id: '1', ptyProcess: { write: (data) => writes.push(data) },
     isFirstTerminal: true, loadUserConfig: () => ({ initialCommand: 'hello' }), resolvedEngine: engine,
-    promptWatcher: null, promptWatcherTimeoutId: null, spawnTime: 0, taskPolicyLaunch: false,
+    promptWatcher: null, promptWatcherTimeoutId: null, spawnTime: 0, paneLaunchGates: new Map(), taskPolicyLaunch: false,
     RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 1000, WATCH_TIMEOUT_MS: 10000,
     LOG_PREFIX: 'test', performance: { now: () => 0 }, stripAnsiForPattern: (data) => data,
     READY_PATTERN: /READY/, console: { log() {}, warn: (message) => warnings.push(message) },
@@ -192,17 +164,23 @@ function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = 
     clearTimeout: (id) => timers.delete(id),
   };
   require('node:vm').runInNewContext(source.slice(start, end), context);
-  return { context, timers, writes, warnings, register: () => context.ptys.set('1', context.ptyProcess),
+  return { context, timers, writes, warnings, gate: context.paneLaunchGates.get('1'), register: () => context.ptys.set('1', context.ptyProcess),
     output: (data) => { if (context.promptWatcher) context.promptWatcher(data); } };
 }
 
 for (const engine of ['claude', 'codex']) {
-  test(`shellReady なしでは PTY 登録前にタイマーを1本設定する: ${engine}`, () => {
+  test(`initialCommand の待ちは起動コマンドを書いた時点から始め、書くまでは何も送らない: ${engine}（#843）`, () => {
     const watcher = createInitialCommandWatcher({ engine });
-    assert.equal(watcher.context.ptys.size, 0);
+    watcher.register();
+    // 起動前のシェルの出力では、信頼確認への Enter も initialCommand も送らない。
+    watcher.output('TRUST');
+    watcher.output('READY');
+    assert.equal(watcher.timers.size, 0);
+    assert.deepEqual(watcher.writes, []);
+    watcher.gate.launchWritten();
+    watcher.gate.launchWritten();
     assert.equal(watcher.timers.size, 1);
     assert.equal([...watcher.timers.values()][0].delay, 10000);
-    watcher.register();
     [...watcher.timers.values()][0].callback();
     assert.deepEqual(watcher.writes, engine === 'claude' ? ['hello\r'] : []);
     assert.equal(watcher.warnings.length, 1);
@@ -214,25 +192,22 @@ for (const engine of ['claude', 'codex']) {
   });
 }
 
-for (const closed of [false, true]) {
-  test(`準備待ち中の PTY 登録・閉鎖後にタイマーを照合する: ${closed}`, async () => {
-    let release;
-    const watcher = createInitialCommandWatcher({ shellReady: new Promise((resolve) => { release = resolve; }) });
-    assert.equal(watcher.timers.size, 0);
-    watcher.register();
-    if (closed) watcher.context.ptys.delete('1');
-    release({ status: 'ready', userInput: false });
-    await Promise.resolve();
-    assert.equal(watcher.timers.size, closed ? 0 : 1);
-  });
-}
+test('起動コマンドを書かないと決まったら、監視をやめて何も送らない（#843）', () => {
+  const watcher = createInitialCommandWatcher();
+  watcher.register();
+  watcher.gate.shellNotReady();
+  assert.equal(watcher.context.promptWatcher, null);
+  assert.equal(watcher.timers.size, 0);
+  assert.deepEqual(watcher.writes, []);
+});
 
 for (const trustBeforeCancel of [false, true]) {
   test(`中止後の ready 出力では送信せず、既存タイマーも解放する: ${trustBeforeCancel}`, async () => {
     let release;
     const watcher = createInitialCommandWatcher({ shellReady: new Promise((resolve) => { release = resolve; }) });
     watcher.register();
-    if (trustBeforeCancel) watcher.output('TRUST');
+    // 信頼確認で先にタイマーが設定されるのは、起動コマンドを書いた後だけ。
+    if (trustBeforeCancel) { watcher.gate.launchWritten(); watcher.output('TRUST'); }
     assert.equal(watcher.timers.size, trustBeforeCancel ? 1 : 0);
     watcher.writes.length = 0;
     release({ status: 'timeout', userInput: true });

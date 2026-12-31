@@ -65,6 +65,7 @@ const ERRORS = Object.freeze({
   PANE_CREATION_FAILED: { retry: 'not-useful', message: 'pane could not be created; Codex was not launched (use a new attemptId)' },
   PANE_CREATION_TIMEOUT: { retry: 'not-useful', message: 'pane was not created in time; Codex was not launched (use a new attemptId)' },
   LAUNCH_CANCELLED: { retry: 'not-useful', message: 'launch was cancelled before writing; Codex was not launched (use a new attemptId)' },
+  SHELL_NOT_READY: { retry: 'not-useful', message: 'shell was not ready in time; Codex was not launched (use a new attemptId)' },
   LEDGER_WRITE_FAILED: { retry: 'not-useful', message: 'launch intent could not be saved; Codex was not launched (use a new attemptId)' },
   APP_RESTARTED_BEFORE_LAUNCH: { retry: 'not-useful', message: 'app restarted before launch; Codex was not launched (use a new attemptId)' },
   // 起動した可能性があるもの（自動で送り直してはいけない）。

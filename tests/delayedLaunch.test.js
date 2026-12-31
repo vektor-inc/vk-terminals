@@ -127,7 +127,7 @@ test('hook ready失敗でも元コマンドを無加工送信する', async () =
   const { timers, logs } = schedule({
     ptyProcess: pane.ptyProcess,
     ptys,
-    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve(false) }),
+    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve('failed') }),
   });
   timers.fire();
   await Promise.resolve();
@@ -150,7 +150,7 @@ test('hook ready待機中に世代が変わったら旧世代は元コマンド�
   });
   timers.fire();
   current = false;
-  resolveReady(true);
+  resolveReady('ok');
   await Promise.resolve();
   await Promise.resolve();
   assert.deepEqual(pane.written, ['setup-hook\r', 'cleanup-hook\r']);
@@ -279,3 +279,32 @@ test('シェルが時間切れになり通常入力があったら起動せず�
     assert.equal(logs.some((message) => /launch cancelled.*user input/.test(message)), userInput);
   }
 });
+
+for (const [readiness, expectedWrites, expectedNotified] of [
+  ['ok', ['setup-hook\r', 'agent\r'], 0],
+  ['failed', ['setup-hook\r', 'cleanup-hook\r', 'agent\r'], 0],
+  ['timeout', ['setup-hook\r'], 1],
+  ['cancelled', ['setup-hook\r'], 0],
+]) {
+  test(`準備の合図の待ちの結果が ${readiness} のときの書き込み（#843）`, async () => {
+    const pane = createPane();
+    let settle;
+    const ready = new Promise((resolve) => { settle = resolve; });
+    let notified = 0;
+    const { timers, discarded } = schedule({
+      command: 'agent',
+      ptyProcess: pane.ptyProcess,
+      ptys: new Map([['1', pane.ptyProcess]]),
+      prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready }),
+      onShellNotReady: () => { notified += 1; },
+    });
+    timers.fire();
+    // 合図を受け取るまでは、準備コマンドだけを書く。
+    assert.deepEqual(pane.written, ['setup-hook\r']);
+    settle(readiness);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(pane.written, expectedWrites);
+    assert.equal(notified, expectedNotified);
+    assert.equal(discarded.length, readiness === 'timeout' || readiness === 'cancelled' ? 1 : 0);
+  });
+}

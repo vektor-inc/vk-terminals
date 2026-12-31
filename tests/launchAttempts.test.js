@@ -777,3 +777,17 @@ test('Codex mobile binding selects the latest receipt for the same pane generati
   ledger.refresh(second.attemptId, { paneState: alive });
   assert.deepEqual(ledger.findSessionForPane('7', 1), { session: 'session-second', codexHome: homeB });
 });
+
+test('シェルの準備を確かめられなかった起動試行は、起動していない rejected になる（#843）', (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-launch-shell-'));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const ledger = la.createLaunchAttemptLedger({ baseDir: path.join(fs.realpathSync(baseDir), 'ledger') });
+  const attemptId = crypto.randomUUID();
+  assert.equal(ledger.accept({ attemptId, prompt: 'task', fingerprint: 'f'.repeat(64), promptDigest: la.computePromptDigest('task'), options: {} }).status, 'accepted');
+  const claim = ledger.claimPane(attemptId);
+  ledger.markNotLaunched(attemptId, 'SHELL_NOT_READY', claim);
+  ledger.markNotLaunched(attemptId, 'LAUNCH_CANCELLED', claim);
+  const response = ledger.toResponse(ledger.get(attemptId));
+  assert.deepEqual([response.phase, response.error.code, response.error.retry], ['rejected', 'SHELL_NOT_READY', 'not-useful']);
+  assert.equal(ledger.noteLaunchIntent(claim), false);
+});

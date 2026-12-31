@@ -12,6 +12,12 @@ const execFileAsync = promisify(execFile);
 const PS_ARGS = ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart='];
 const LSTART_TOLERANCE_MS = 2000;
 const DEFAULT_ACQUISITION_TIMEOUT_MS = 750;
+// 準備の合図（ready マーカー）を待つ上限（issue #843）。過ぎたら起動コマンドは書かず、起動していない失敗にする。
+// VK Orchestrator の受領確認の時間切れ（180 秒）より十分短くする。さらに、restart-agent の応答を VK Orchestrator が
+// 打ち切る 30 秒、信頼確認の自動応答の窓と作業ペインの起動の猶予（どちらも 30 秒）より短くするため、延ばすときはこれらも確かめる。
+const DEFAULT_SHELL_READY_TIMEOUT_MS = 15_000;
+// prepare の ready が解決する値。起動コマンドを書いてよいのは、シェルが準備コマンドを読んだ OK と FAILED だけ。
+const SHELL_READY = Object.freeze({ OK: 'ok', FAILED: 'failed', TIMEOUT: 'timeout', CANCELLED: 'cancelled' });
 const MARKER_PREFIX = '\x1b]1337;VKAgentLifecycle=';
 const READY_MARKER_PREFIX = '\x1b]1337;VKAgentLifecycleReady=';
 const MARKER_SUFFIX = '\x07';
@@ -259,6 +265,7 @@ function createAgentLifecycleStore(options = {}) {
   const fastPollIntervalMs = options.pollIntervalMs ?? 100;
   const now = options.now || Date.now;
   const acquisitionTimeoutMs = options.acquisitionTimeoutMs ?? DEFAULT_ACQUISITION_TIMEOUT_MS;
+  const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
   const setTimer = options.setTimer || setTimeout;
   const clearTimer = options.clearTimer || clearTimeout;
   const log = typeof options.log === 'function' ? options.log : () => {};
@@ -311,8 +318,7 @@ function createAgentLifecycleStore(options = {}) {
 
   const stop = (entry) => {
     entry.cancelled = true;
-    if (entry.readyResolve) entry.readyResolve(false);
-    entry.readyResolve = null;
+    settleReady(entry, SHELL_READY.CANCELLED);
     if (entry.acquisitionTimer) clearTimer(entry.acquisitionTimer);
     if (entry.readyTimer) clearTimer(entry.readyTimer);
     entry.acquisitionTimer = null;
@@ -320,6 +326,12 @@ function createAgentLifecycleStore(options = {}) {
     entry.readyTimer = null;
     settleExitWaiter(entry, false);
     schedule();
+  };
+  // 準備の合図の待ちを 1 度だけ解決する。
+  const settleReady = (entry, result) => {
+    const resolve = entry.readyResolve;
+    entry.readyResolve = null;
+    if (resolve) resolve(result);
   };
   // 起動直後の終了待ち（waitForEarlyExit）を 1 度だけ解決する。
   const settleExitWaiter = (entry, exited) => {
@@ -471,7 +483,11 @@ function createAgentLifecycleStore(options = {}) {
       }
       entry.marker = crypto.randomBytes(24).toString('hex');
       const ready = new Promise((resolve) => { entry.readyResolve = resolve; });
-      entry.readyTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
+      entry.readyTimer = setTimer(() => {
+        // stop の「取り消し」より先に、時間切れとして解決する。
+        settleReady(entry, SHELL_READY.TIMEOUT);
+        finishAcquisition(id, entry);
+      }, readyTimeoutMs);
       const setupCommand = buildPromptHookCommand(entry.marker, shellPath);
       const cleanupCommand = pathBasename(shellPath) === 'bash'
         ? `type vk_agent_cleanup_${entry.marker} >/dev/null 2>&1 && vk_agent_cleanup_${entry.marker}`
@@ -597,8 +613,7 @@ function createAgentLifecycleStore(options = {}) {
       if (visible.includes(readyOk) || visible.includes(readyFail)) {
         const ok = visible.includes(readyOk);
         visible = visible.replaceAll(readyOk, '').replaceAll(readyFail, '');
-        if (entry.readyResolve) entry.readyResolve(ok);
-        entry.readyResolve = null;
+        settleReady(entry, ok ? SHELL_READY.OK : SHELL_READY.FAILED);
         if (entry.readyTimer) clearTimer(entry.readyTimer);
         entry.readyTimer = null;
         if (!ok) {
@@ -646,4 +661,4 @@ function mergeAgentLifecycleStates(states, getGeneration, getLifecycleState) {
   }));
 }
 
-module.exports = { PS_FAILURE_LIMIT, isSameProcessStart, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, MARKER_SUFFIX, parseProcessTable, listProcessTable, isDescendant, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates };
+module.exports = { PS_FAILURE_LIMIT, isSameProcessStart, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, DEFAULT_SHELL_READY_TIMEOUT_MS, SHELL_READY, MARKER_PREFIX, READY_MARKER_PREFIX, MARKER_SUFFIX, parseProcessTable, listProcessTable, isDescendant, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates };

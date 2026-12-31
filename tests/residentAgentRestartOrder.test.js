@@ -3047,6 +3047,7 @@ function wireMainRestart(w) {
   const context = {
     setTimeout, RESIDENT_CLEAR_INPUT_DELAY_MS: 1,
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
+    RESTART_SHELL_NOT_READY: 'shell-not-ready', SHELL_READY: require('../utils/agentLifecycle').SHELL_READY, paneLaunchGates: new Map(),
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
     claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
     bindHolderBackgroundWork() {}, win: null, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),

@@ -1209,6 +1209,7 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - `codexPolicy` を固定できない: `503 {"error":"codex task policy unavailable: <理由>"}`（実行中の AI は止めません。承認方針だけを付けた Codex も起動しません）
 - `claudeSettingsPreset` の設定を用意できない: `503 {"error":"Claude settings preset hook is unavailable"}`（実行中の AI は止めません）
 - GitHub への到達確認に失敗: `503 {"error":"github unreachable","githubReachability":{"ok":false,"reason":"unreachable|auth_invalid|transient","message":"<利用者向けの日本語文>"}}`（実行中の AI は止めません）
+- シェルの準備を 15 秒以内に確かめられない（zsh・bash・fish）: `500 {"error":"shell was not ready; agent was not launched","stopped":true,"generation":<次の世代>}`（実行中だった AI は停止していて、新しい AI は起動していません。起動コマンドは書いていないので、返った `generation` を指定して再起動し直せます）
 - 子プロセスの停止を確認できない: `500 {"error":"failed to stop agent"}`（`SIGKILL` まで送った後でも消滅を確認できなかった場合を含みます。この場合「何も起きなかった」わけではなく、対象ペインの AI が停止した状態のまま残っている可能性があるため、呼び出し元は再試行や状態確認を行ってください）
 - 同一ペインへの先行リクエストの完了待ちが 15 秒を超えた: `504 {"error":"timeout waiting for previous restart-agent operation"}`（同じ `termId` への要求は完全に一列に直列化されるため、先行する要求が積み重なっていると待ち時間が伸びます。このリクエスト自身は何も停止・起動しておらず、世代も進んでいません）
 

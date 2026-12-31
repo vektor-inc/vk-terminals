@@ -3,6 +3,8 @@
 // PTY 作成から書き込みまでの待ち時間中に PTY が消える・書き込みが例外になることがある。
 // どちらも Codex が起動しないので、専用 CODEX_HOME（discard）を回収する。例外はタイマーの外へ漏らさない。
 
+const { SHELL_READY } = require('./agentLifecycle');
+
 // 起動直後の終了を検知してから起動し直すまでの待ち時間（issue #621）。
 const DEFAULT_RELAUNCH_DELAY_MS = 500;
 
@@ -24,6 +26,7 @@ const DEFAULT_RELAUNCH_DELAY_MS = 500;
  * @param {() => Promise<boolean>} [params.waitForEarlyExit] 起動直後に AI が終了したら true を返す待ち（issue #621）
  * @param {() => void} [params.onEarlyExit] 指定すると、起動直後の終了では起動し直さず、これを呼ぶ（起動試行。issue #657）
  * @param {() => boolean} [params.beforeLaunchWrite] 起動コマンドを書く直前の確認。false なら書かずに回収する（issue #657）
+ * @param {() => void} [params.onShellNotReady] 準備の合図が上限まで来ず、起動コマンドを書かなかったときの通知先（issue #843）
  * @param {() => void} [params.onLaunchWriteFailed] 起動コマンドの書き込みが例外になったときの通知先（issue #657）
  * @param {number} [params.relaunchDelayMs] 終了を検知してから起動し直すまでの待ち時間
  * @param {() => number} [params.getUserInputRevision] 利用者入力の番号（入力があるたびに進む）
@@ -31,7 +34,7 @@ const DEFAULT_RELAUNCH_DELAY_MS = 500;
  * @param {Function} [params.setTimer] テスト用の setTimeout 差し替え
  * @returns {unknown} タイマーのハンドル
  */
-function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, log = () => {}, setTimer = setTimeout }) {
+function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, log = () => {}, setTimer = setTimeout }) {
   const discardSafely = () => {
     try {
       discard();
@@ -85,13 +88,15 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
           return;
         }
       }
-      let setupWritten = false;
+      // bash の後始末を書いてよいか。合図が時間切れのときは、シェルが準備コマンドを読んでいないため書き足さない
+      // （未読の入力に足すと、切れた準備コマンドと後始末がつながって実行されうる。hook は次のプロンプトで自分を外す。issue #843）。
+      let cleanupAllowed = false;
       let commandWriteStarted = false;
       let commandWritten = false;
       // 起動し直しの途中で利用者が入力していたら、cleanup も書き込まない。入力中の行や利用者が起動した別のプログラムへ
       // 混ざるため。残った bash の prompt hook は次のプロンプト表示で自分を外す（issue #621）。
       const cleanupPromptHook = () => {
-        if (!setupWritten || !result?.cleanupCommand || ptys.get(id) !== ptyProcess || !hasNoUserInputSinceLaunch()) return;
+        if (!cleanupAllowed || !result?.cleanupCommand || ptys.get(id) !== ptyProcess || !hasNoUserInputSinceLaunch()) return;
         try { ptyProcess.write(`${result.cleanupCommand}\r`); } catch (_error) {}
       };
       if (result?.status === 'cancelled') {
@@ -112,19 +117,31 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (relaunching) ptyProcess.write('\x15');
         if (result.status === 'ready') {
           ptyProcess.write(`${result.setupCommand}\r`);
-          setupWritten = true;
-          const hookReady = await result.ready;
+          const readiness = await result.ready;
+          cleanupAllowed = readiness !== SHELL_READY.TIMEOUT;
           // hook の出力待ちの間にも PTY identity・世代を再確認する。失敗時も元行は無加工で送る。
           if (!isStillCurrent()) {
             cleanupPromptHook();
             abandon();
             return;
           }
-          if (!hookReady) {
+          // 時間切れ・取り消しでは、起動コマンドを書かない（後から合図が届いても書かない）。
+          if (readiness !== SHELL_READY.OK && readiness !== SHELL_READY.FAILED) {
+            if (readiness === SHELL_READY.TIMEOUT) {
+              log(`shell was not ready in time for terminal ${id}; launch command was not written`);
+              // 起動し直しの時間切れは、1 度目の起動を記録済みのため通知しない。
+              if (!relaunching) {
+                try { onShellNotReady(); } catch (_error) {}
+              }
+            }
+            abandon();
+            return;
+          }
+          if (readiness === SHELL_READY.FAILED) {
             cleanupPromptHook();
             log(`prompt hook setup failed for terminal ${id}; lifecycle state is unknown`);
           }
-          if (hookReady) await activateCommand();
+          if (readiness === SHELL_READY.OK) await activateCommand();
           if (!isStillCurrent()) {
             cleanupPromptHook();
             abandon();

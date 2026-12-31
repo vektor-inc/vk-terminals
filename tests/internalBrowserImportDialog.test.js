@@ -344,17 +344,6 @@ test('確認の画面は、アプリの確認の後に macOS の確認が出る�
   assert.match(text(), /「取り込む」を押すと内容をもう一度確認し、そのあと macOS の確認が出ます。/);
 });
 
-test('失敗があるときだけ、次の行動を添える', async () => {
-  for (const status of ['imported', 'failed', 'no-cookies']) {
-    const { check, click, text } = setup({ imports: [result({ 'example.com': status })] });
-    await settle();
-    await check('example.com');
-    await click('次へ（1 サイト）');
-    await click('取り込む');
-    assert.equal(text().includes('取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。'), status === 'failed');
-  }
-});
-
 test('AI エージェントの注意には、選ばないでほしいサイトを続ける', async () => {
   const { text } = setup();
   await settle();
@@ -448,68 +437,70 @@ test('保存を確認できないサイトは「開く」を押せず、取り�
 // R、S、U はどれかが出ると以降のサイトを書き換えないため、同時には出ない。
 // restart は書き込みの応答が無かった結果（F、R、U）があるときだけで、それより後は書き換えないため S とは並ばない。
 // interrupted は残りのサイトを failed にするため、F があるときだけ。
-// retry は一覧の下の再試行の案内（all=全体、rest=保存を確認できなかったサイトを除く）、
-// hint は「開いてもログイン済みにならない…」の案内の有無。
+// 次の行動は各サイトの行に書く。取り込んだサイトだけは、一覧の下の案内（hint の列が有無）で示す。
 const RESULT_TABLE = [
-  // 状態, retry, hint
-  ['I', '', true],
-  ['N', '', true],
-  ['F', 'all', true],
-  ['IN', '', true],
-  ['IF', 'all', true],
-  ['NF', 'all', true],
-  ['INF', 'all', true],
-  ['R', 'all', true],
-  ['IR', 'all', true],
-  ['NR', 'all', true],
-  ['FR', 'all', true],
-  ['INR', 'all', true],
-  ['IFR', 'all', true],
-  ['NFR', 'all', true],
-  ['INFR', 'all', true],
-  ['S', '', false],
-  ['IS', '', true],
-  ['NS', '', true],
-  ['FS', 'rest', false],
-  ['INS', '', true],
-  ['IFS', 'rest', true],
-  ['NFS', 'rest', true],
-  ['INFS', 'rest', true],
-  ['U', '', false],
-  ['IU', '', true],
-  ['NU', '', true],
-  ['FU', 'rest', false],
-  ['INU', '', true],
-  ['IFU', 'rest', true],
-  ['NFU', 'rest', true],
-  ['INFU', 'rest', true],
+  // 状態, hint
+  ['I', true],
+  ['N', false],
+  ['F', false],
+  ['IN', true],
+  ['IF', true],
+  ['NF', false],
+  ['INF', true],
+  ['R', false],
+  ['IR', true],
+  ['NR', false],
+  ['FR', false],
+  ['INR', true],
+  ['IFR', true],
+  ['NFR', false],
+  ['INFR', true],
+  ['S', false],
+  ['IS', true],
+  ['NS', false],
+  ['FS', false],
+  ['INS', true],
+  ['IFS', true],
+  ['NFS', false],
+  ['INFS', true],
+  ['U', false],
+  ['IU', true],
+  ['NU', false],
+  ['FU', false],
+  ['INU', true],
+  ['IFU', true],
+  ['NFU', false],
+  ['INFU', true],
 ];
 
 test('結果の画面は、状態の組み合わせと再起動・中断の有無ごとに、表のとおりの行・「開く」・案内を出す', async () => {
   const statusOf = {
     I: 'imported', N: 'no-cookies', F: 'failed', R: 'restore-failed', S: 'save-unconfirmed', U: 'restore-unconfirmed',
   };
+  const notChanged = 'アプリ内の Cookie は変えていません。';
+  const noCookies = `取り込める Cookie がありませんでした。${notChanged}ログインが必要なら、`;
+  const failed = `取り込めませんでした。${notChanged}`;
   const restoreFailed = '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。';
   const unconfirmed = 'アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ';
-  // 行の文面と、再起動が要らないときに「開く」を押せるか。
+  const saveUnconfirmed = `取り込んだ Cookie の保存を確認できませんでした。${unconfirmed}、この画面を開き直して取り込んでください`;
+  const restoreUnconfirmed = `取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした。${unconfirmed}、この画面を開き直して取り込むか、ログインし直してください`;
+  // 行の文面（再起動が要らないとき、要るとき）と、再起動が要らないときに「開く」を押せるか。
   const rowOf = {
-    I: ['取り込みました', true],
-    N: ['取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません', true],
-    F: ['取り込めませんでした。アプリ内の Cookie は変えていません', true],
-    R: [`${restoreFailed}このサイトではログインし直してください`, true],
-    S: [`取り込んだ Cookie の保存を確認できませんでした。${unconfirmed}、この画面を開き直して取り込んでください`, false],
-    U: [`取り込めませんでした。元の Cookie の状態が保存されたか確認できませんでした。${unconfirmed}、この画面を開き直して取り込むか、ログインし直してください`, false],
+    I: ['取り込みました', '取り込みました', true],
+    N: [`${noCookies}アプリ内でログインしてください`, `${noCookies}アプリを再起動してからアプリ内でログインしてください`, true],
+    F: [`${failed}この画面を開き直して取り込むか、アプリ内でログインしてください`,
+      `${failed}アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください`, true],
+    R: [`${restoreFailed}このサイトではログインし直してください`,
+      `${restoreFailed}このサイトでは、アプリを再起動してからログインし直してください`, true],
+    S: [saveUnconfirmed, saveUnconfirmed, false],
+    U: [restoreUnconfirmed, restoreUnconfirmed, false],
   };
-  const restartRestoreFailed = `${restoreFailed}このサイトでは、アプリを再起動してからログインし直してください`;
-  const except = '保存を確認できなかったサイトを除き、';
-  const retry = '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。';
-  const retryAfterRestart = '取り込めなかったサイトは、アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください。';
-  const hint = '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
-  const hintAfterRestart = 'アプリを再起動して開いてもログイン済みにならないサイトは、アプリ内でログインしてください。';
+  const hint = '取り込んだサイトを開いてもログイン済みにならないときは、アプリ内でログインしてください。';
+  const hintAfterRestart = 'アプリを再起動して、取り込んだサイトを開いてもログイン済みにならないときは、アプリ内でログインしてください。';
   const interruptedText = '途中で問題が起きたため、残りのサイトは取り込んでいません。';
   const restartText = 'アプリ内ブラウザのページを開くには、アプリを再起動してください。';
 
-  for (const [codes, retryKind, hasHint] of RESULT_TABLE) {
+  for (const [codes, hasHint] of RESULT_TABLE) {
     const restarts = /[FRU]/.test(codes) && !codes.includes('S') ? [false, true] : [false];
     const interrupts = codes.includes('F') ? [false, true] : [false];
     for (const restart of restarts) {
@@ -528,12 +519,11 @@ test('結果の画面は、状態の組み合わせと再起動・中断の有�
           !row.querySelector('button').disabled,
         ]);
         assert.deepEqual(rows, [...codes].map(code => [
-          restart && code === 'R' ? restartRestoreFailed : rowOf[code][0],
-          !restart && rowOf[code][1],
+          rowOf[code][restart ? 1 : 0],
+          !restart && rowOf[code][2],
         ]), label);
         const below = [];
         if (interrupted) below.push(interruptedText);
-        if (retryKind) below.push((retryKind === 'rest' ? except : '') + (restart ? retryAfterRestart : retry));
         if (hasHint) below.push(restart ? hintAfterRestart : hint);
         assert.deepEqual([...$('.chrome-import-rows').parentNode.querySelectorAll(':scope > p.chrome-import-sub')]
           .map(node => node.textContent), below, label);
@@ -562,7 +552,6 @@ test('途中で中断した結果は、残りのサイトを取り込んでい�
       const list = $('.chrome-import-rows');
       const note = [...list.parentNode.children].find(node => node.textContent === interruptedText);
       assert.ok(list.compareDocumentPosition(note) & 4);
-      assert.match(note.nextElementSibling.textContent, /^取り込めなかったサイトは/);
     }
   }
 });

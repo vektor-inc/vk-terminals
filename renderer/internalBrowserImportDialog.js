@@ -41,10 +41,11 @@ const MESSAGES = {
 const NO_RETRY = new Set(['unsupported', 'restart', 'storage', 'encryption-unavailable']);
 // macOS の確認の操作が原因の理由。理由の文面に、次に押すボタンを書いている。
 const KEY_REASONS = new Set(['key-denied', 'key-timeout']);
+// サイトごとの結果。次の行動がある結果は、その行に書く（取り込んだサイトの案内だけは一覧の下に出す）。
 const STATUSES = {
   imported: '取り込みました',
-  failed: '取り込めませんでした。アプリ内の Cookie は変えていません',
-  'no-cookies': '取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません',
+  failed: '取り込めませんでした。アプリ内の Cookie は変えていません。この画面を開き直して取り込むか、アプリ内でログインしてください',
+  'no-cookies': '取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません。ログインが必要なら、アプリ内でログインしてください',
   'restore-failed': '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。このサイトではログインし直してください',
   // 保存できていなくても再起動の前はログインできて見えるため、再起動してから確かめてもらう。
   'save-unconfirmed': '取り込んだ Cookie の保存を確認できませんでした。アプリを再起動してから開いて、ログイン状態を確かめ、ログインできていなければ、この画面を開き直して取り込んでください',
@@ -52,6 +53,8 @@ const STATUSES = {
 };
 // 再起動が要るときは、再起動より先にできる行動を書かない。
 const STATUSES_AFTER_RESTART = {
+  failed: '取り込めませんでした。アプリ内の Cookie は変えていません。アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください',
+  'no-cookies': '取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません。ログインが必要なら、アプリを再起動してからアプリ内でログインしてください',
   'restore-failed': '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。このサイトでは、アプリを再起動してからログインし直してください',
 };
 // 保存を確認できなかった結果。再起動の前に開くとログインできて見えるため、「開く」を押せなくする。
@@ -423,18 +426,9 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       const imported = countOf('imported');
       const unsaved = countOf(...UNCONFIRMED);
       const rest = results.length - imported - unsaved;
-      // Cookie が無いだけのサイトは、取り込み直しても変わらないため、案内の対象にしない。
-      // 保存を確認できないサイトは、行に再起動してからの行動を書いているため、含めない。
-      const failed = countOf('failed', 'restore-failed');
-      // 保存を確認できないサイトが混ざる結果では、そのサイトを除いた案内だと分かるようにする。
-      const retryText = (unsaved ? '保存を確認できなかったサイトを除き、' : '') + (restart
-        ? '取り込めなかったサイトは、アプリを再起動してから、この画面を開いて取り込むか、アプリ内でログインしてください。'
-        : '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。');
-      // 取り込んだサイトか Cookie が無いサイトがあれば出す。どちらも無く、保存を確認できないサイトがある
-      // 結果では、行の案内と再試行の案内で足りる。
-      const showOpenedHint = imported || countOf('no-cookies') || !unsaved;
-      const openedHint = (restart ? 'アプリを再起動して開いても' : '開いても')
-        + 'ログイン済みにならないサイトは、アプリ内でログインしてください。';
+      // ほかの結果と混ざっても取り違えないよう、取り込んだサイトが対象だと書く。
+      const openedHint = (restart ? 'アプリを再起動して、' : '')
+        + '取り込んだサイトを開いてもログイン済みにならないときは、アプリ内でログインしてください。';
       const summary = [
         imported ? `${imported} サイトを取り込みました。` : '',
         unsaved ? `${unsaved} サイトは保存を確認できませんでした。` : '',
@@ -470,8 +464,7 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       const summaryBlock = element('div', 'chrome-import-field');
       summaryBlock.append(element('h3', 'chrome-import-heading', summary), list, limit,
         ...(interrupted ? [element('p', 'chrome-import-sub', interruptedText)] : []),
-        ...(failed ? [element('p', 'chrome-import-sub', retryText)] : []),
-        ...(showOpenedHint ? [element('p', 'chrome-import-sub', openedHint)] : []));
+        ...(imported ? [element('p', 'chrome-import-sub', openedHint)] : []));
       const logout = notice('補足', [
         'サイトのログアウトを使うと、Chrome もログアウトすることがあります。アプリ内だけログアウトするには、タブの行の「⋯」から「アプリ内ブラウザのログイン情報を消す」を選んでください。',
       ]);

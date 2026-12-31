@@ -26,16 +26,20 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-// 保存ファイルの中身。names の行があり、暗号化されていない行は plain 件、期限内の行は valid 件。
+// 保存ファイルの中身。names の行があり、todo の行は暗号化されていない。暗号化されていない行は plain 件、期限内の行は valid 件。
 const rowKey = (name, scheme = 2, port = 443) => JSON.stringify(['a.example', name, '/', '', null, scheme, port]);
-const store = (names = ['id'], { plain = 0, valid = 0 } = {}) => ({ valid, plain, keys: new Set(names.map(name => rowKey(name))) });
+const store = (names = ['id'], { todo = [], plain = todo.length, valid = 0 } = {}) => ({
+  valid, plain, keys: new Set(names.map(name => rowKey(name))), plainKeys: new Set(todo.map(name => rowKey(name))),
+});
+// 保存し直す前はすべて暗号化されておらず、書き込んだ後はすべて暗号化されている。
+const resaved = (names = ['id']) => [store(names, { todo: names }), store(names)];
 
 // stored は、保存ファイルを確かめるたびに先頭から 1 つずつ返す内容。尽きたら最後の内容を返す。
 // left は、消した後の確認のたびに返す残りの Cookie の数。
 // pages は保存領域を使っているページの URL。stuck の URL は閉じても残る。running は稼働中の Service Worker の数。
 function setup(t, {
   cookies = [cookie()], setResult = () => ({ success: true }), flush = async () => {}, failing = [], hanging = {},
-  stored = [store(cookies.map(item => item.name))], left = [], pages = [], stuck = [], running = 0, openTabs = 0, hold = true, ...options
+  stored = resaved(cookies.map(item => item.name)), left = [], pages = [], stuck = [], running = 0, openTabs = 0, hold = true, ...options
 } = {}) {
   const storagePath = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-browser-data-'));
   t.after(() => fs.rmSync(storagePath, { recursive: true, force: true }));
@@ -164,7 +168,7 @@ test('保存し直しはディスクへの書き込みを待ってから記録�
 test('期限切れと、区切りを復元できない Cookie は登録し直さない', async t => {
   const { data, sets, marker } = setup(t, {
     cookies: [cookie(), cookie({ name: 'old', expires: 1 }), cookie({ name: 'opaque', partitionKeyOpaque: true })],
-    stored: [store(['id'])],
+    stored: resaved(['id']),
   });
   await data.startCookieResave();
   assert.deepEqual(sets().map(params => params.name), ['id']);
@@ -305,6 +309,74 @@ test('一部の工程が失敗しても残りを消し、失敗を返してタ�
   assert.doesNotMatch(warnings.join('\n'), /synthetic-secret/);
 });
 
+// 起動をまたいで残る保存ファイルの代わり。書き込みは flushStore() で保存ファイルに反映する。
+const fakeDisk = names => {
+  const plain = new Set(names);
+  const written = new Set();
+  return {
+    plain,
+    options: {
+      flush: async () => { for (const name of written) plain.delete(name); written.clear(); },
+      inspectStore: () => store(names, { todo: [...plain] }),
+    },
+    write: name => { written.add(name); },
+  };
+};
+
+test('打ち切られた保存し直しは、次の起動で残りの Cookie から進み、そろったら記録する', async t => {
+  const names = ['c0', 'c1', 'c2', 'c3', 'c4'];
+  const cookies = names.map(name => cookie({ name }));
+  const disk = fakeDisk(names);
+  // 3 件目の応答だけを、打ち切りより後に返す。
+  const first = setup(t, {
+    cookies, ...disk.options, resaveTimeoutMs: 100,
+    setResult: async params => {
+      if (params.name === 'c2') await sleep(200);
+      disk.write(params.name);
+      return { success: true };
+    },
+  });
+  await first.data.startCookieResave();
+  await sleep(10);
+  assert.deepEqual(first.sets().map(params => params.name), ['c0', 'c1', 'c2']);
+  assert.deepEqual([...disk.plain], ['c3', 'c4']);
+  assert.equal(fs.existsSync(first.marker), false);
+
+  const second = setup(t, {
+    cookies, ...disk.options, setResult: params => { disk.write(params.name); return { success: true }; },
+  });
+  await second.data.startCookieResave();
+  assert.deepEqual(second.sets().map(params => params.name), ['c3', 'c4']);
+  assert.equal(fs.existsSync(second.marker), true);
+});
+
+test('暗号化されていない行は、登録し直す前の保存元の方式と区切りでも対応を取る', async t => {
+  const partitionKey = { topLevelSite: 'https://b.example', hasCrossSiteAncestor: true };
+  const cookies = [
+    cookie({ name: 'done' }),
+    cookie({ name: 'source', sourceScheme: 'NonSecure', sourcePort: 80 }),
+    cookie({ name: 'part', session: true, expires: -1, partitionKey }),
+  ];
+  const keys = new Set([rowKey('done'), rowKey('source', 2, 80)]);
+  const plainKeys = new Set([rowKey('source', 1, 80),
+    JSON.stringify(['a.example', 'part', '/', 'https://b.example', true, 2, 443])]);
+  const { data, sets, marker } = setup(t, {
+    cookies, stored: [{ valid: 3, plain: 2, keys, plainKeys }, { valid: 3, plain: 0, keys, plainKeys: new Set() }],
+  });
+  await data.startCookieResave();
+  assert.deepEqual(sets().map(params => params.name), ['source', 'part']);
+  assert.equal(fs.existsSync(marker), true);
+});
+
+test('対応する Cookie が分からない行があれば、残りの Cookie も後に続けて登録し、記録しない', async t => {
+  const names = ['id', 'second', 'third'];
+  const cookies = names.map(name => cookie({ name }));
+  const { data, sets, marker } = setup(t, { cookies, stored: [store(names, { todo: ['second', 'unknown'] })] });
+  await data.startCookieResave();
+  assert.deepEqual(sets().map(params => params.name), ['second', 'id', 'third']);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test('暗号化の鍵が使えないときは、何も書き換えず記録もしない', async t => {
   const { data, calls, views, marker, warnings } = setup(t, { isEncryptionAvailable: async () => false });
   await data.startCookieResave();
@@ -327,29 +399,30 @@ test('書き換える前に保存ファイルを読めないときは、書き�
 test('保存ファイルに永続 Cookie の行が無ければ記録せず、後から保存された Cookie を次の起動で処理する', async t => {
   for (const empty of [null, store([])]) {
     const cookies = [];
-    const stored = [empty];
-    const { data, sets, marker } = setup(t, { cookies, stored });
+    let file = [empty];
+    let reads = 0;
+    const { data, sets, marker } = setup(t, { cookies, inspectStore: () => file[Math.min(reads++, file.length - 1)] });
     await data.startCookieResave();
     assert.equal(fs.existsSync(marker), false);
     cookies.push(cookie());
-    stored[0] = store();
+    [file, reads] = [resaved(), 0];
     await data.startCookieResave();
     assert.deepEqual([sets().length, fs.existsSync(marker)], [1, true]);
   }
 });
 
 test('暗号化されていない行が残るときは記録しない', async t => {
-  const { data, marker } = setup(t, { stored: [store(['id'], { plain: 1 })] });
+  const { data, marker } = setup(t, { stored: [store(['id'], { todo: ['id'] })] });
   await data.startCookieResave();
   assert.equal(fs.existsSync(marker), false);
 });
 
 test('件数が同じでも行が入れ替わっていれば、無い Cookie だけを登録し直す', async t => {
   const cookies = [cookie(), cookie({ name: 'soon', expires: Math.floor(Date.now() / 1000) + 30 })];
-  const full = store(['id', 'soon']);
+  const [before, full] = resaved(['id', 'soon']);
   const swapped = store(['id', 'other']);
   for (const [after, recorded] of [[[swapped, full], true], [[swapped], false]]) {
-    const { data, sets, marker } = setup(t, { cookies, stored: [full, ...after] });
+    const { data, sets, marker } = setup(t, { cookies, stored: [before, ...after] });
     await data.startCookieResave();
     assert.deepEqual(sets().map(params => params.name), ['id', 'soon', 'soon']);
     assert.equal(fs.existsSync(marker), recorded);
@@ -358,7 +431,7 @@ test('件数が同じでも行が入れ替わっていれば、無い Cookie だ
 
 test('行が揃わなければ、同じ起動の中では 1 回だけ登録し直し、残りは次の起動でやり直す', async t => {
   const cookies = [cookie(), cookie({ name: 'second' })];
-  const { data, sets, marker } = setup(t, { cookies, stored: [store(['id'])] });
+  const { data, sets, marker } = setup(t, { cookies, stored: resaved(['id']) });
   await data.startCookieResave();
   assert.deepEqual(sets().map(params => params.name), ['id', 'second', 'second']);
   await sleep(20);
@@ -524,6 +597,10 @@ test('保存ファイルから値の列を取り出さず、件数と、期限�
   database.close();
   const result = inspectCookieStore(directory);
   assert.deepEqual([result.valid, result.plain], [3, 2]);
+  assert.deepEqual([...result.plainKeys].sort(), [
+    JSON.stringify(['.a.example', 'session', '/', '', null, 2, 443]),
+    JSON.stringify(['a.example', 'plain', '/', 'https://b.example', true, 1, 80]),
+  ]);
   assert.deepEqual([...result.keys].sort(), [
     JSON.stringify(['a.example', 'encrypted', '/', '', null, 2, 443]),
     JSON.stringify(['a.example', 'plain', '/', 'https://b.example', true, 1, 80]),

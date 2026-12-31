@@ -72,17 +72,43 @@ function cookieKey(host, name, cookiePath, topLevelSite, hasCrossSiteAncestor, s
   return JSON.stringify([host, name, cookiePath, topLevelSite || '', topLevelSite ? !!hasCrossSiteAncestor : null,
     Number(sourceScheme), Number(sourcePort)]);
 }
-// 登録した後に保存ファイルへ入る値にそろえる。保存元の方式を渡さない Cookie は、登録先（https）の方式になる。
-const keyOfCookie = cookie => cookieKey(cookie.domain, cookie.name, cookie.path,
+const keyWithScheme = (cookie, sourceScheme) => cookieKey(cookie.domain, cookie.name, cookie.path,
   cookie.partitionKey?.topLevelSite, cookie.partitionKey?.hasCrossSiteAncestor,
-  SOURCE_SCHEMES[toSetCookieParams(cookie).sourceScheme ?? 'Secure'], cookie.sourcePort);
+  SOURCE_SCHEMES[sourceScheme], cookie.sourcePort);
+// 登録した後に保存ファイルへ入る値にそろえる。保存元の方式を渡さない Cookie は、登録先（https）の方式になる。
+const keyOfCookie = cookie => keyWithScheme(cookie, toSetCookieParams(cookie).sourceScheme ?? 'Secure');
+
+/**
+ * 登録し直す Cookie を、順に並べて返す。行が暗号化されていないか、行が無い Cookie を選ぶ。
+ * 暗号化されていない行のうち、対応する Cookie が分からないものがあれば、残りの Cookie も後に続ける。
+ *
+ * @param {object[]} cookies 登録できる Cookie
+ * @param {string[]} missing 行があるはずなのに無い Cookie を見分ける項目
+ * @param {Set<string>} plainKeys 暗号化されていない行を見分ける項目
+ * @returns {object[]} 登録する順の Cookie
+ */
+function cookiesToResave(cookies, missing, plainKeys) {
+  const lost = new Set(missing);
+  const unmatched = new Set(plainKeys);
+  const selected = [];
+  const rest = [];
+  for (const cookie of cookies) {
+    // 行は登録し直す前の保存元の方式を持つ。登録した後の方式の行も同じ Cookie とする。
+    const keys = [keyWithScheme(cookie, cookie.sourceScheme), keyOfCookie(cookie)];
+    const plain = keys.filter(key => plainKeys.has(key));
+    for (const key of plain) unmatched.delete(key);
+    (plain.length || lost.has(keys[1]) ? selected : rest).push(cookie);
+  }
+  return unmatched.size ? [...selected, ...rest] : selected;
+}
 
 /**
  * Cookie の保存ファイルを読み取り専用で開き、件数と Cookie を見分ける項目を読む。値の列は取り出さない。
  *
  * @param {string} storagePath 保存領域のフォルダ
- * @returns {{valid: number, plain: number, keys: Set<string>}|null} 期限内の行数、暗号化されていない行数、
- *   期限内の永続 Cookie の行を見分ける項目。ファイルが無ければ null
+ * @returns {{valid: number, plain: number, keys: Set<string>, plainKeys: Set<string>}|null} 期限内の行数、
+ *   暗号化されていない行数、期限内の永続 Cookie の行を見分ける項目、暗号化されていない行を見分ける項目。
+ *   ファイルが無ければ null
  * @throws 読めないとき
  */
 function inspectCookieStore(storagePath) {
@@ -92,17 +118,21 @@ function inspectCookieStore(storagePath) {
   const database = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
   try {
     const now = BigInt(Math.floor(Date.now() / 1000) + CHROMIUM_EPOCH_OFFSET_SECONDS) * 1_000_000n;
+    // 暗号化されていない行の条件。値の列は長さだけを調べる。
+    const unencrypted = 'length(value) > 0 OR length(encrypted_value) = 0';
     const counts = database.prepare(`SELECT
       coalesce(sum(has_expires = 0 OR expires_utc > ?), 0) AS valid,
-      coalesce(sum(length(value) > 0 OR length(encrypted_value) = 0), 0) AS plain
+      coalesce(sum(${unencrypted}), 0) AS plain
       FROM cookies`).get(now);
-    const rows = database.prepare(`SELECT host_key, name, path, top_frame_site_key, has_cross_site_ancestor,
-      source_scheme, source_port FROM cookies WHERE has_expires <> 0 AND expires_utc > ?`).all(now);
+    const keysWhere = (condition, ...values) => new Set(database.prepare(`SELECT host_key, name, path,
+      top_frame_site_key, has_cross_site_ancestor, source_scheme, source_port FROM cookies WHERE ${condition}`)
+      .all(...values).map(row => cookieKey(row.host_key, row.name, row.path,
+        row.top_frame_site_key, row.has_cross_site_ancestor, row.source_scheme, row.source_port)));
     return {
       valid: Number(counts.valid),
       plain: Number(counts.plain),
-      keys: new Set(rows.map(row => cookieKey(row.host_key, row.name, row.path,
-        row.top_frame_site_key, row.has_cross_site_ancestor, row.source_scheme, row.source_port))),
+      keys: keysWhere('has_expires <> 0 AND expires_utc > ?', now),
+      plainKeys: keysWhere(unencrypted),
     };
   } finally {
     database.close();
@@ -414,16 +444,21 @@ function createInternalBrowserData({
       // 保存ファイルを読めることを確かめてから書き換える。
       await getSession().cookies.flushStore();
       if (state.cancelled) return;
-      if (!inspectStore(storagePath) && cookies.some(cookie => alive(cookie) && !cookie.session)) {
+      const before = inspectStore(storagePath);
+      if (!before && cookies.some(cookie => alive(cookie) && !cookie.session)) {
         throw new Error('Cookie store unavailable');
       }
 
       let failed = 0;
+      // 打ち切りでやめるときは、そこまでの登録を書き込み、次の起動で残りから進めるようにする。
+      const stop = async () => {
+        if (state.expired) await getSession().cookies.flushStore();
+        return null;
+      };
       // 登録して書き込み、保存ファイルの中身を返す。取り消されたら null。
-      const register = async keys => {
-        for (const cookie of cookies.filter(alive)) {
-          if (keys && !keys.has(keyOfCookie(cookie))) continue;
-          if (state.cancelled) return null;
+      const register = async targets => {
+        for (const cookie of targets) {
+          if (state.cancelled) return stop();
           writing = send('Network.setCookie', toSetCookieParams(cookie));
           try {
             const result = await writing;
@@ -440,18 +475,19 @@ function createInternalBrowserData({
             }
           } finally { writing = null; }
         }
-        if (state.cancelled) return null;
+        if (state.cancelled) return stop();
         await getSession().cookies.flushStore();
         if (state.cancelled) return null;
         return { stored: inspectStore(storagePath) };
       };
 
-      let result = await register();
+      let result = await register(cookiesToResave(cookies.filter(alive), missing(before), before?.plainKeys ?? new Set()));
       if (!result) return;
       let lost = missing(result.stored);
       // 保存ファイルに無い Cookie は、読み出しておいた内容でもう一度登録する。
       if (lost.length) {
-        result = await register(new Set(lost));
+        const again = new Set(lost);
+        result = await register(cookies.filter(cookie => alive(cookie) && again.has(keyOfCookie(cookie))));
         if (!result) return;
         lost = missing(result.stored);
       }
@@ -499,9 +535,11 @@ function createInternalBrowserData({
       return Promise.resolve();
     }
 
-    const state = { cancelled: false };
+    // expired は時間切れによる取り消し。消去による取り消しでは立てない。
+    const state = { cancelled: false, expired: false };
     cancelResave = () => { state.cancelled = true; };
-    const cancelTimer = setTimeout(cancelResave, resaveTimeoutMs * RESAVE_CANCEL_RATIO);
+    const expire = () => { state.expired = true; cancelResave(); };
+    const cancelTimer = setTimeout(expire, resaveTimeoutMs * RESAVE_CANCEL_RATIO);
     const work = resave(state, markerPath, storagePath).catch(() => {
       log.warn('[vk-terminals] internal browser cookie re-save failed; will retry on next start');
     }).finally(() => clearTimeout(cancelTimer));
@@ -509,7 +547,7 @@ function createInternalBrowserData({
     let timer;
     const timedOut = new Promise(resolve => {
       timer = setTimeout(() => {
-        state.cancelled = true;
+        expire();
         log.warn('[vk-terminals] internal browser cookie re-save timed out; will retry on next start');
         overdue = !!writing;
         update();

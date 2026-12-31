@@ -455,8 +455,9 @@ test('共有監視: まとめたpsの失敗を全員に返し次の要求を止�
   reads[1].reject(new Error('shared ps failure'));
   await flush();
   assert.equal(f.calls(), 2);
-  assert.equal((await prepares[1]).status, 'passthrough');
-  assert.equal((await prepares[2]).status, 'passthrough');
+  // 追跡できなくても、準備の合図は待つ（issue #843）。
+  assert.equal((await prepares[1]).status, 'ready');
+  assert.equal((await prepares[2]).status, 'ready');
   const next = f.store.prepare('b', 1, tokens[1], 10, 'claude', '/bin/zsh');
   assert.equal(f.calls(), 3);
   reads[2].resolve(table(row(10, 1, 10, 10))); assert.equal((await next).status, 'ready');

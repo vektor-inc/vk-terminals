@@ -72,7 +72,7 @@ function launch(zsh, overrides = {}) {
 }
 
 // main.js の再起動の処理を、そのままの形で取り出して動かす。
-function loadRestart(zsh) {
+function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptions } = {}) {
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
   const start = source.indexOf('function createPaneAgentLaunch(');
   const end = source.indexOf('// ─── HTTP API', start);
@@ -83,18 +83,23 @@ function loadRestart(zsh) {
     restartAgentOperations: new Map(), shellStartupReadiness: new WeakMap(),
     ptys: new Map([['1', zsh.shell]]), ptyShellExecutables: new Map([['1', '/bin/zsh']]),
     restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), paneLaunchGates: new Map(),
+    paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
+    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
     stopAgentChildren: async () => true, listProcessesForRestart: async () => new Map(),
     STOP_GUARDED: 'stop-guarded', RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', RESTART_SHELL_NOT_READY: 'shell-not-ready',
     workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {}, markInputSent() {} }),
     RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 3000, RESIDENT_CLEAR_INPUT_DELAY_MS: 200,
     isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
     performance, process, setTimeout, console: { log() {}, warn() {} }, LOG_PREFIX: 'test',
+    ...overrides,
   });
   vm.runInContext(source.slice(start, end), context);
-  return () => context.restartAgentInTerminal(
+  const restart = () => context.restartAgentInTerminal(
     zsh.shell, { termId: '1', engine: 'claude' }, { residentCommand: zsh.command },
-    context.createPaneAgentLaunch('1', zsh.shell), null,
+    context.createPaneAgentLaunch('1', zsh.shell), changeDirectory, restartOptions,
   );
+  restart.context = context;
+  return restart;
 }
 
 test('zsh の起動が 3 秒遅れても、起動コマンドは切れずに 1 回だけ実行される（#843）', { skip, timeout: 20000 }, async (t) => {
@@ -166,3 +171,230 @@ test('再起動の呼び出し元は、準備の時間切れを起動してい�
   assert.match(source, /if \(result === RESTART_SHELL_NOT_READY\) throw new Error\([\s\S]*?if \(result === true\)/);
   assert.match(source, /if \(stopped === RESTART_SHELL_NOT_READY\) \{\s*res\.writeHead\(500[\s\S]*?stopped: true, generation: startedGeneration[\s\S]*?launchHomeInUse = true;/);
 });
+
+// ここからは、起動の準備中の入力・長い cd・再起動の期限・監視の引き継ぎ。
+const { createPaneLaunchRuns, createDeadline } = require('../utils/paneLaunchRun');
+
+// 準備の合図を手で解決する、書き込みを記録するだけのペイン。
+function createFakePane({ status = 'ready' } = {}) {
+  const written = [];
+  let resolveReady;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  return {
+    written,
+    resolveReady,
+    shell: { pid: 10, write: (data) => written.push(data), onData: () => ({ dispose() {} }) },
+    command: 'agent',
+    store: {
+      cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true,
+      prepare: async (id, generation, token, pid, command) => (status === 'ready'
+        ? { status, command, setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', ready }
+        : { status, command }),
+    },
+  };
+}
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+for (const [name, input, expected] of [
+  ['利用者のキー入力', 'l', { result: 'input-cancelled', written: ['setup-hook\r'] }],
+  ['端末が返す応答と通知', '\x1b[I\x1b[24;80R\x1b[?1;2c', { result: true, written: ['setup-hook\r', 'agent\r'] }],
+]) {
+  test(`再起動の準備中の入力: ${name}（#843）`, async () => {
+    const pane = createFakePane();
+    const restart = loadRestart(pane);
+    const running = restart();
+    await turn();
+    const runs = restart.context.paneLaunchRuns;
+    assert.equal(runs.isReserved(pane.shell), true);
+    runs.noteInput(pane.shell, input);
+    pane.resolveReady(SHELL_READY.OK);
+    assert.equal(await running, expected.result);
+    assert.deepEqual(pane.written, expected.written);
+    assert.equal(runs.isReserved(pane.shell), false);
+  });
+}
+
+test('初回起動は、準備中に利用者が入力したら起動コマンドも後始末も書かず、起動していない失敗にする（#843）', async () => {
+  const pane = createFakePane();
+  const runs = createPaneLaunchRuns();
+  let fire;
+  let discarded = 0;
+  scheduleLaunchCommand({
+    ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200,
+    setTimer: (callback) => { fire = callback; }, discard: () => { discarded += 1; },
+    prepareCommand: (command) => pane.store.prepare('1', 1, 'token', 10, command),
+    beginLaunchRun: () => runs.begin(pane.shell),
+  });
+  assert.equal(runs.isReserved(pane.shell), true);
+  fire();
+  await turn();
+  runs.noteInput(pane.shell, 'ssh host');
+  pane.resolveReady(SHELL_READY.OK);
+  await turn();
+  assert.deepEqual(pane.written, ['setup-hook\r']);
+  assert.equal(discarded, 1);
+  assert.equal(runs.isReserved(pane.shell), false);
+});
+
+// /api/send の受け口を main.js から取り出し、準備中のペインへ送る。
+function sendWhile({ input, reserveAt }) {
+  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
+  const from = source.indexOf("    if (req.method === 'POST' && url.pathname === '/api/send') {");
+  const block = source.slice(from, source.indexOf('\n    if (req.method === ', from + 10));
+  const written = [];
+  const response = {};
+  const pane = { write: (data) => written.push(data) };
+  const runs = createPaneLaunchRuns();
+  let releaseEnter = null;
+  const context = vm.createContext({
+    console, isForbiddenOrigin: () => false, readJsonBody: (req, res, max, done) => done(JSON.stringify({ termId: '1', input })),
+    residentRuntime: null, paneLaunchRuns: runs, ptys: new Map([['1', pane]]), agentGenerations: { get: () => 1 },
+    externalSends: { begin: () => () => {} }, validateConditionalEnterRequest: () => ({ conditional: false }),
+    userInputRevisions: { note() {} }, win: null, SEND_ENTER_SPLIT_DELAY_MS: 1,
+    setTimeout: (callback) => { releaseEnter = callback; },
+  });
+  if (reserveAt === 'before') runs.begin(pane);
+  vm.runInContext(`(function (req, res, url) {\n${block}\n})`, context)({ method: 'POST' },
+    { writeHead: (status) => { response.status = status; }, end: (body) => { response.body = JSON.parse(body); } }, { pathname: '/api/send' });
+  if (reserveAt === 'before-enter') runs.begin(pane);
+  releaseEnter?.();
+  return { response, written };
+}
+
+test('起動の準備中の /api/send は、何も書かずに 409 を返す（#843）', () => {
+  const { response, written } = sendWhile({ input: 'hello\r', reserveAt: 'before' });
+  assert.equal(response.status, 409);
+  assert.equal(response.body.error, 'agent-launch-in-progress');
+  assert.deepEqual(written, []);
+});
+
+test('本文を送ったあとに起動の準備が始まったら、分けて送る Enter を書かずに 409 を返す（#843）', () => {
+  const { response, written } = sendWhile({ input: 'hello\r', reserveAt: 'before-enter' });
+  assert.equal(response.status, 409);
+  assert.deepEqual(written, ['hello']);
+});
+
+test('長い移動先への再起動は、移動と起動を 1 行で送り、切れずに 1 回だけ起動する（#843）', { skip, timeout: 20000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0 });
+  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+  const directory = path.join(path.dirname(zsh.command.split(' ')[0]), ...Array(4).fill('d'.repeat(180)));
+  fs.mkdirSync(directory, { recursive: true });
+  zsh.shell.write('sleep 3\r');
+  await sleep(200);
+  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${directory}'` })(), true);
+  await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+  await sleep(500);
+  assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+});
+
+test('移動に失敗したら AI を起動しない（#843）', { skip, timeout: 20000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0 });
+  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+  assert.equal(await loadRestart(zsh, { changeDirectory: "cd -- '/nonexistent-vk-843'" })(), true);
+  await waitFor(() => zsh.output().includes('nonexistent-vk-843'), 5000, 'cd error');
+  await sleep(1000);
+  assert.deepEqual(zsh.calls(), []);
+});
+
+test('時間切れの直後に同じペインで再起動しても、前の準備コマンドが読まれるまで次を書かず、1 回だけ起動する（#843）', { skip, timeout: 30000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 3, storeOptions: { readyTimeoutMs: 2500 } });
+  const written = [];
+  const write = zsh.shell.write.bind(zsh.shell);
+  zsh.shell.write = (data) => { written.push(data); write(data); };
+  let notReady = 0;
+  launch(zsh, { onShellNotReady: () => { notReady += 1; } });
+  await waitFor(() => notReady === 1, 5000, 'timeout');
+  assert.equal(written.length, 1);
+  assert.equal(await loadRestart(zsh)(), true);
+  await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+  await sleep(500);
+  assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+});
+
+test('前の準備コマンドが読まれないままなら、次の準備コマンドを書かない（#843）', async () => {
+  const written = [];
+  const store = createAgentLifecycleStore({ listProcesses: () => Promise.reject(new Error('ps failed')), readyTimeoutMs: 20 });
+  const first = await store.prepare('1', 1, store.initialize('1', 1), 10, 'agent', '/bin/bash');
+  written.push(first.setupCommand);
+  first.markSetupWritten();
+  // 取り消し直後（合図はまだ）の次の起動。
+  const second = await store.prepare('1', 2, store.initialize('1', 2), 10, 'agent', '/bin/bash');
+  assert.deepEqual(second, { status: 'not-ready' });
+  // 読まれた合図が届けば、画面に出さずに受け取り、次を書ける。
+  const marker = first.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
+  assert.equal(store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`), '');
+  assert.equal((await store.prepare('1', 3, store.initialize('1', 3), 10, 'agent', '/bin/bash')).status, 'ready');
+  await store.close();
+});
+
+test('残り時間が足りない再起動は、何も止めずに返す（#843）', async () => {
+  const pane = createFakePane();
+  let stopped = 0;
+  const restart = loadRestart(pane, {
+    overrides: { stopAgentChildren: async () => { stopped += 1; return true; } },
+    restartOptions: { deadline: createDeadline(5000) },
+  });
+  assert.equal(await restart(), 'out-of-time');
+  assert.equal(stopped, 0);
+  assert.deepEqual(pane.written, []);
+});
+
+test('期限までに準備を確かめられなければ結果を返し、後から合図が届いても起動コマンドを書かない（#843）', { timeout: 5000 }, async () => {
+  const pane = createFakePane();
+  const restart = loadRestart(pane, {
+    overrides: { RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
+    restartOptions: { deadline: createDeadline(50) },
+  });
+  assert.equal(await restart(), 'shell-not-ready');
+  pane.resolveReady(SHELL_READY.OK);
+  await sleep(20);
+  assert.deepEqual(pane.written, ['setup-hook\r']);
+});
+
+test('POST /api/restart-agent は要求の開始からの期限を 30 秒より短くし、再起動の各段階へ渡す（#843）', () => {
+  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
+  assert.ok(Number(source.match(/const RESTART_AGENT_DEADLINE_MS = (\d+);/)[1]) < 30000);
+  assert.match(source, /const deadline = createDeadline\(RESTART_AGENT_DEADLINE_MS\);\s*readJsonBody/);
+  assert.match(source, /changeDirectoryCommand, \{ deadline \}\);/);
+  assert.match(source, /Math\.min\(RESUME_EARLY_EXIT_WINDOW_MS, deadline\.remaining\(\)\)/);
+});
+
+test('再起動は、準備の前に初期指示の監視を止め、起動コマンドを書いた後に実際のエンジンで作り直す（#843）', async () => {
+  const pane = createFakePane();
+  const events = [];
+  const restart = loadRestart(pane, { overrides: { paneLaunchGates: new Map([['1', {
+    suspend: () => events.push('suspend'),
+    launchWritten: (engine, isCurrent) => events.push(`written:${engine}:${isCurrent()}`),
+    abort: () => events.push('abort'),
+  }]]) } });
+  const running = restart();
+  await turn();
+  assert.deepEqual(events, ['suspend']);
+  pane.resolveReady(SHELL_READY.OK);
+  await running;
+  assert.deepEqual(events, ['suspend', 'written:claude:true']);
+});
+
+for (const [readiness, attached] of [[SHELL_READY.OK, 1], [SHELL_READY.TIMEOUT, 0]]) {
+  test(`再起動の信頼確認の監視は、起動コマンドを書いた後にだけ取り付ける: ${readiness}（#843）`, async () => {
+    const pane = createFakePane();
+    let disposed = 0;
+    const writtenAtAttach = [];
+    const responders = new Map([['1', { dispose: () => { disposed += 1; } }]]);
+    const restart = loadRestart(pane, { overrides: {
+      restartTrustResponders: responders,
+      attachTrustAutoResponder: () => { writtenAtAttach.push([...pane.written]); return { dispose() {} }; },
+    } });
+    const running = restart();
+    await turn();
+    // 準備中は、前回の監視も含めて残っていない。
+    assert.equal(disposed, 1);
+    assert.equal(responders.size, 0);
+    assert.equal(writtenAtAttach.length, 0);
+    pane.resolveReady(readiness);
+    await running;
+    assert.equal(writtenAtAttach.length, attached);
+    assert.equal(responders.size, attached);
+    if (attached) assert.deepEqual(writtenAtAttach[0], ['setup-hook\r', 'agent\r']);
+  });
+}

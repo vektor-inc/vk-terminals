@@ -59,14 +59,17 @@ for (const closed of [false, true]) {
     const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
     const start = source.indexOf('async function restartAgentInTerminal(');
     const end = source.indexOf('  if (!stopped) return false;', start);
+    // 切り出しは try の途中で終わるため、後始末を足して閉じる。
     let resolveReady;
     const ready = new Promise((resolve) => { resolveReady = resolve; });
     const ptyProcess = { pid: 123 };
     const ptys = new Map([['1', ptyProcess]]);
     const events = [];
     // 停止処理までの実コードを使い、準備待ちより先に旧起動を取り消すことも確かめる。
-    const restart = vm.runInNewContext(`(${source.slice(start, end)} return stopped; })`, {
-      shellStartupReadiness: new WeakMap([[ptyProcess, ready]]), ptys,
+    const restart = vm.runInNewContext(`(${source.slice(start, end)} return stopped; } finally {} })`, {
+      shellStartupReadiness: new WeakMap([[ptyProcess, ready]]), ptys, restartTrustResponders: new Map(), paneLaunchGates: new Map(),
+      paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
+      RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
       stopAgentChildren: async () => { events.push('stop'); return false; }, STOP_GUARDED: 'guarded',
       process: { platform: 'darwin' }, listProcessesForRestart() {},
     });
@@ -125,6 +128,7 @@ test('main の監視生成と WeakMap 登録、遅延起動への引き渡し', 
       assert.equal(shell, context.shell);
       return { ready: Promise.resolve() };
     },
+    paneLaunchGates: new Map(), paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(),
     ptys: new Map(), id: '1', launchCommand: 'claude', resolvedEngine: 'claude', initialLaunchToken: {},
     agentLifecycles: {}, discardFailedLaunch() {}, guideLaunchSucceeded() {}, launchAttemptHooks: {},
     scheduleLaunchCommand: (options) => {
@@ -155,7 +159,7 @@ function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = 
     promptWatcher: null, promptWatcherTimeoutId: null, spawnTime: 0, paneLaunchGates: new Map(), taskPolicyLaunch: false,
     RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 1000, WATCH_TIMEOUT_MS: 10000,
     LOG_PREFIX: 'test', performance: { now: () => 0 }, stripAnsiForPattern: (data) => data,
-    READY_PATTERN: /READY/, console: { log() {}, warn: (message) => warnings.push(message) },
+    READY_PATTERN: /READY/, getReadyPatternForEngine: require('../utils/trustPromptWatcher').getReadyPatternForEngine, console: { log() {}, warn: (message) => warnings.push(message) },
     createTrustPromptGate: () => ({
       shouldStopWatching: () => false, canAutoRespondToPrompt: (buffer) => buffer.includes('TRUST'),
       markTrustHandled() {}, markReadyDetected() {}, disableDelayedRestrictedResponse() {},
@@ -195,27 +199,54 @@ for (const engine of ['claude', 'codex']) {
 test('起動コマンドを書かないと決まったら、監視をやめて何も送らない（#843）', () => {
   const watcher = createInitialCommandWatcher();
   watcher.register();
-  watcher.gate.shellNotReady();
+  watcher.gate.abort();
   assert.equal(watcher.context.promptWatcher, null);
   assert.equal(watcher.timers.size, 0);
   assert.deepEqual(watcher.writes, []);
 });
 
 for (const trustBeforeCancel of [false, true]) {
-  test(`中止後の ready 出力では送信せず、既存タイマーも解放する: ${trustBeforeCancel}`, async () => {
-    let release;
-    const watcher = createInitialCommandWatcher({ shellReady: new Promise((resolve) => { release = resolve; }) });
+  test(`中止後の ready 出力では送信せず、既存タイマーも解放する: ${trustBeforeCancel}`, () => {
+    const watcher = createInitialCommandWatcher();
     watcher.register();
     // 信頼確認で先にタイマーが設定されるのは、起動コマンドを書いた後だけ。
     if (trustBeforeCancel) { watcher.gate.launchWritten(); watcher.output('TRUST'); }
     assert.equal(watcher.timers.size, trustBeforeCancel ? 1 : 0);
     watcher.writes.length = 0;
-    release({ status: 'timeout', userInput: true });
-    await Promise.resolve();
+    watcher.gate.abort();
     assert.equal(watcher.context.promptWatcher, null);
     assert.equal(watcher.context.promptWatcherTimeoutId, null);
     assert.equal(watcher.timers.size, 0);
+    // 中止は終端で、後から起動コマンドを書いても送らない。
+    watcher.gate.launchWritten();
     watcher.output('READY');
     assert.deepEqual(watcher.writes, []);
+    assert.equal(watcher.timers.size, 0);
   });
 }
+
+test('次の起動の準備が始まったら古いタイマーを解除し、実際に起動したエンジンで待ち直す（#843）', () => {
+  const watcher = createInitialCommandWatcher();
+  watcher.register();
+  watcher.gate.launchWritten();
+  assert.equal(watcher.timers.size, 1);
+  watcher.gate.suspend();
+  assert.equal(watcher.timers.size, 0);
+  watcher.output('READY');
+  assert.deepEqual(watcher.writes, []);
+  // Codex として起動し直すと、Claude 用の ready と時間切れのフォールバックは使わない。
+  watcher.gate.launchWritten('codex', () => true);
+  [...watcher.timers.values()][0].callback();
+  watcher.output('READY');
+  assert.deepEqual(watcher.writes, []);
+  watcher.output('OpenAI Codex');
+  assert.deepEqual(watcher.writes, ['hello\r']);
+});
+
+test('監視を始めた起動回が古くなっていたら、初期指示を送らない（#843）', () => {
+  const watcher = createInitialCommandWatcher();
+  watcher.register();
+  watcher.gate.launchWritten('claude', () => false);
+  [...watcher.timers.values()][0].callback();
+  assert.deepEqual(watcher.writes, []);
+});

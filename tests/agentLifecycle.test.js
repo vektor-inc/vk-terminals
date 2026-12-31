@@ -500,11 +500,31 @@ test('baseline取得失敗と世代変更によるcancelを区別し、旧prepar
   assert.equal(store.get('1', 1), null);
   await store.close();
 
-  const failed = createAgentLifecycleStore({ listProcesses: () => Promise.reject(new Error('ps failed')) });
-  const failedToken = failed.initialize('1', 1);
-  assert.deepEqual(await failed.prepare('1', 1, failedToken, 10, 'claude', '/bin/zsh'), { status: 'passthrough', command: 'claude' });
-  assert.equal(failed.get('1', 1), null);
 });
+
+// 合図に対応するシェルでは、PID やプロセス一覧で追跡できなくても合図を待つ。
+for (const [name, shellPid, listProcesses] of [
+  ['プロセス一覧を取得できない', 10, () => Promise.reject(new Error('ps failed'))],
+  ['一覧に PID が無い', 99, async () => table(row(10, 1, 10, 10))],
+  ['PID が無効', 0, () => { throw new Error('should not run'); }],
+]) {
+  test(`${name}ときも準備の合図を待ち、来なければ起動コマンドを送らせない（#843）`, async () => {
+    const timers = [];
+    const store = createAgentLifecycleStore({
+      listProcesses,
+      setTimer: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+      clearTimer: () => {},
+    });
+    const token = store.initialize('1', 1);
+    const prepared = await store.prepare('1', 1, token, shellPid, 'claude', '/bin/zsh');
+    assert.equal(prepared.status, 'ready');
+    timers[0].callback();
+    assert.equal(await prepared.ready, 'timeout');
+    // 追跡できないときの状態は「不明」。
+    assert.equal(store.get('1', 1), null);
+    await store.close();
+  });
+}
 
 test('Windowsでは監視せずnullを維持する', async () => {
   const store = createAgentLifecycleStore({ platform: 'win32', listProcesses: () => { throw new Error('should not run'); } });
@@ -650,8 +670,8 @@ test('新規起動とrestartの双方が書き込み前baseline取得を通る',
   assert.match(source, /ptyShellExecutables\.set\(id, shell\)[\s\S]*?ptyShellExecutables\.get\(request\.termId\)/);
   assert.match(source, /ptyProcess\.onExit[\s\S]*?ptyShellExecutables\.delete\(id\)/);
   assert.match(source, /async function restartAgentInTerminal[\s\S]*?lifecycleLaunch\.cancelPending\(\);[\s\S]*?await stopAgentChildren/);
-  assert.match(source, /const readiness = await prepared\.ready;[\s\S]*?await lifecycleLaunch\.activate\(launch\);[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
-  assert.match(source, /const prepared = await lifecycleLaunch\.prepareWrite\(launch, command\);[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
+  assert.match(source, /const readiness = await deadline\.race\(prepared\.ready,[\s\S]*?await deadline\.race\(lifecycleLaunch\.activate\(launch\),[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
+  assert.match(source, /const prepared = await deadline\.race\(lifecycleLaunch\.prepareWrite\(launch, command\),[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
 });
 
 for (const [name, settle, expected] of [

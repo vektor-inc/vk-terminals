@@ -217,8 +217,10 @@ test('restart-agent は移動のコマンドを共通の処理で作り、AI を
   const commandAt = handler.indexOf('buildChangeDirectoryCommand(request.cwd, ptyShellExecutables.get(request.termId))');
   const rejectedAt = handler.indexOf('changeDirectoryCommand === null');
   const launchAt = handler.indexOf('launchResolution = resolveCodexLaunchOptions(');
-  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand)');
+  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline })');
   assert.ok(commandAt >= 0 && rejectedAt > commandAt && launchAt > rejectedAt && restartAt > launchAt);
   const restartFunction = mainSource.slice(mainSource.indexOf('async function restartAgentInTerminal'));
   assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\}\\r`\)/);
+  // 準備を確かめたシェルには、移動に成功したときだけ起動する 1 行で送る（issue #843）。
+  assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\} && \$\{prepared\.command\}\\r`\)/);
 });

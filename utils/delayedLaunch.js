@@ -30,11 +30,12 @@ const DEFAULT_RELAUNCH_DELAY_MS = 500;
  * @param {() => void} [params.onLaunchWriteFailed] 起動コマンドの書き込みが例外になったときの通知先（issue #657）
  * @param {number} [params.relaunchDelayMs] 終了を検知してから起動し直すまでの待ち時間
  * @param {() => number} [params.getUserInputRevision] 利用者入力の番号（入力があるたびに進む）
+ * @param {() => {hasUserInput: Function, launched: Function, fail: Function}} [params.beginLaunchRun] 起動回の開始（utils/paneLaunchRun.js。issue #843）
  * @param {(message: string) => void} [params.log] 失敗の記録先
  * @param {Function} [params.setTimer] テスト用の setTimeout 差し替え
  * @returns {unknown} タイマーのハンドル
  */
-function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, log = () => {}, setTimer = setTimeout }) {
+function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, beginLaunchRun = () => ({ hasUserInput: () => false, launched() {}, fail() {} }), log = () => {}, setTimer = setTimeout }) {
   const discardSafely = () => {
     try {
       discard();
@@ -44,7 +45,9 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
   };
   // 起動し直しでは、1 度 Codex が使った専用フォルダを回収しない。
   let relaunching = false;
-  const abandon = () => { if (!relaunching) discardSafely(); };
+  // 起動コマンドを書き終えるまでの起動回。準備コマンドを書く前から、この PTY の入力を起動用に押さえる。
+  let run = beginLaunchRun();
+  const abandon = () => { run.fail(); if (!relaunching) discardSafely(); };
   // 起動後に利用者が入力していたら、起動し直しの書き込み（Ctrl+U・準備・起動コマンド）をしない。
   // 入力中の文字列を消したり、利用者が起動した別のプログラムへ書き込んだりしないため。
   let launchedUserInputRevision = null;
@@ -54,7 +57,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
   return setTimer(() => {
     // 待っている間にペインが閉じた・同じ ID が別の PTY になった場合は、書き込まず回収する。
     if (ptys.get(id) !== ptyProcess) {
-      discardSafely();
+      abandon();
       return;
     }
     // 起動直後に AI が終了したら、同じ起動コマンドで 1 回だけ起動し直す（issue #621）。
@@ -75,6 +78,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       // 終了直後の入力とシェルの再描画が落ち着いてから書き込む。
       setTimer(() => {
         if (!isStillCurrent()) return;
+        run = beginLaunchRun();
         runPrepare();
       }, relaunchDelayMs);
     };
@@ -103,12 +107,32 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         abandon();
         return;
       }
+      const reportShellNotReady = () => {
+        log(`shell was not ready in time for terminal ${id}; launch command was not written`);
+        // 起動し直しの時間切れは、1 度目の起動を記録済みのため通知しない。
+        if (!relaunching) {
+          try { onShellNotReady(); } catch (_error) {}
+        }
+      };
+      // 前の準備コマンドが読まれず、新しい準備コマンドを書けなかった。
+      if (result?.status === 'not-ready') {
+        reportShellNotReady();
+        abandon();
+        return;
+      }
+      // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
+      // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
+      const interruptedByUser = () => {
+        if (result.status !== 'ready' || !run.hasUserInput()) return false;
+        log(`launch cancelled for terminal ${id}: user input while preparing`);
+        return true;
+      };
       if (!result || (result.status !== 'ready' && result.status !== 'passthrough')) {
         log(`failed to prepare launch command for terminal ${id}: invalid result`);
         abandon();
         return;
       }
-      if (!isStillCurrent()) {
+      if (!isStillCurrent() || interruptedByUser()) {
         abandon();
         return;
       }
@@ -117,8 +141,10 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (relaunching) ptyProcess.write('\x15');
         if (result.status === 'ready') {
           ptyProcess.write(`${result.setupCommand}\r`);
+          result.markSetupWritten?.();
           const readiness = await result.ready;
-          cleanupAllowed = readiness !== SHELL_READY.TIMEOUT;
+          // 後始末は、シェルが準備コマンドを読んだと確かめられた場合だけ書く。
+          cleanupAllowed = readiness === SHELL_READY.OK || readiness === SHELL_READY.FAILED;
           // hook の出力待ちの間にも PTY identity・世代を再確認する。失敗時も元行は無加工で送る。
           if (!isStillCurrent()) {
             cleanupPromptHook();
@@ -127,13 +153,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
           }
           // 時間切れ・取り消しでは、起動コマンドを書かない（後から合図が届いても書かない）。
           if (readiness !== SHELL_READY.OK && readiness !== SHELL_READY.FAILED) {
-            if (readiness === SHELL_READY.TIMEOUT) {
-              log(`shell was not ready in time for terminal ${id}; launch command was not written`);
-              // 起動し直しの時間切れは、1 度目の起動を記録済みのため通知しない。
-              if (!relaunching) {
-                try { onShellNotReady(); } catch (_error) {}
-              }
-            }
+            if (readiness === SHELL_READY.TIMEOUT) reportShellNotReady();
             abandon();
             return;
           }
@@ -148,7 +168,8 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
             return;
           }
         }
-        if (!isStillCurrent()) {
+        // 利用者が入力していたら、後始末も書かない（残った hook は次のプロンプトで自分を外す）。
+        if (!isStillCurrent() || interruptedByUser()) {
           abandon();
           return;
         }
@@ -160,6 +181,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         commandWriteStarted = true;
         ptyProcess.write(`${result.command}\r`);
         commandWritten = true;
+        run.launched();
         onLaunchWritten();
         if (relaunching) return;
         launchedUserInputRevision = getUserInputRevision();

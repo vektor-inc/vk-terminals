@@ -3049,10 +3049,12 @@ function wireMainRestart(w) {
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
     RESTART_SHELL_NOT_READY: 'shell-not-ready', SHELL_READY: require('../utils/agentLifecycle').SHELL_READY, paneLaunchGates: new Map(),
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
+    paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
+    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
     claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
     bindHolderBackgroundWork() {}, win: null, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),
     agentGenerations: { get: () => 1, increment: () => 2 },
-    agentLifecycles: { cancelPending() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
+    agentLifecycles: { cancelPending() {}, discardUnreadSetup() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
     RESOLVED_TRUST_WINDOW_MS: 0, RESOLVED_READY_GRACE_MS: 0, workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {} }), isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
     process: { platform: 'darwin', kill: (target, signal) => {
       w.state.signals.push([target, signal]); if (!w.state.unkillable) w.state.cli = false;
@@ -5286,6 +5288,7 @@ function terminalInput(w, termId = '5') {
     get residentRuntime() { return w.runtime; }, notifyResidentHeldInput: id => log.held.push(id),
     launchInputQuiet: createLaunchInputQuietWindow(), silentWriteRefresher: { noteWrite() {} }, userInputRevisions: { note() {} },
     disarmTrustAutomationForUserInput: (id, data) => log.disarmed.push(data),
+    paneLaunchRuns: { noteInput() {} },
     containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, isUnsolicitedTerminalNotification, splitTerminalReports,
   });
   return { log, type: (data, kind) => handler({}, termId, data, kind) };

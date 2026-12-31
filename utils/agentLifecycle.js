@@ -270,6 +270,8 @@ function createAgentLifecycleStore(options = {}) {
   const clearTimer = options.clearTimer || clearTimeout;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const states = new Map();
+  // ペインへ書いたが、シェルが読んだと確かめられていない準備コマンド（issue #843）。
+  const unreadSetups = new Map();
   let closed = false;
   let pollTimer = null;
   let pollDueAt = 0;
@@ -468,31 +470,55 @@ function createAgentLifecycleStore(options = {}) {
       stop(entry);
       Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       // プロンプトフックに未対応のシェルでは、そのまま起動コマンドを送る。
-      if (!Object.hasOwn(PROMPT_HOOK_SHELLS, pathBasename(shellPath)) || platform === 'win32' || !Number.isSafeInteger(shellPid) || shellPid <= 0) return { status: 'passthrough', command };
-      let processes;
-      try { processes = await readProcesses(isCurrent); } catch (_error) {
-        return isCurrent() ? { status: 'passthrough', command } : { status: 'cancelled' };
+      if (!Object.hasOwn(PROMPT_HOOK_SHELLS, pathBasename(shellPath)) || platform === 'win32') return { status: 'passthrough', command };
+      // 前の準備コマンドが未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待ち、待った分は準備待ちの上限から引く。
+      const startedAt = now();
+      const unread = unreadSetups.get(id);
+      if (unread) {
+        let finish;
+        const read = new Promise((resolve) => { finish = resolve; });
+        entry.readyResolve = finish;
+        entry.readyTimer = setTimer(() => settleReady(entry, SHELL_READY.TIMEOUT), readyTimeoutMs);
+        unread.read.then(() => { if (entry.readyResolve === finish) settleReady(entry, SHELL_READY.OK); });
+        const outcome = await read;
+        if (!isCurrent() || outcome === SHELL_READY.CANCELLED) return { status: 'cancelled' };
+        clearTimer(entry.readyTimer);
+        entry.readyTimer = null;
+        if (outcome !== SHELL_READY.OK) return { status: 'not-ready' };
+      }
+      // PID が無効・プロセス一覧を取れないときも、準備の合図は待つ。AI の生死は追跡できないため「不明」になる。
+      let processes = null;
+      if (Number.isSafeInteger(shellPid) && shellPid > 0) {
+        try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
       }
       if (!isCurrent()) return { status: 'cancelled' };
-      const shell = processes.get(shellPid);
-      if (!shell) return { status: 'passthrough', command };
-      entry.shellLstart = shell.lstart;
-      for (const process of processes.values()) {
-        entry.baselinePgids.add(process.pgid);
-        entry.baselineIdentities.set(process.pid, process.lstart);
+      const shell = processes?.get(shellPid);
+      if (shell) {
+        entry.shellLstart = shell.lstart;
+        for (const process of processes.values()) {
+          entry.baselinePgids.add(process.pgid);
+          entry.baselineIdentities.set(process.pid, process.lstart);
+        }
       }
-      entry.marker = crypto.randomBytes(24).toString('hex');
+      const setupMarker = crypto.randomBytes(24).toString('hex');
+      entry.marker = setupMarker;
       const ready = new Promise((resolve) => { entry.readyResolve = resolve; });
       entry.readyTimer = setTimer(() => {
         // stop の「取り消し」より先に、時間切れとして解決する。
         settleReady(entry, SHELL_READY.TIMEOUT);
         finishAcquisition(id, entry);
-      }, readyTimeoutMs);
+      }, Math.max(0, readyTimeoutMs - (now() - startedAt)));
       const setupCommand = buildPromptHookCommand(entry.marker, shellPath);
       const cleanupCommand = pathBasename(shellPath) === 'bash'
         ? `type vk_agent_cleanup_${entry.marker} >/dev/null 2>&1 && vk_agent_cleanup_${entry.marker}`
         : null;
-      return { status: 'ready', command, setupCommand, cleanupCommand, ready };
+      // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の準備コマンドを書かせない。
+      const markSetupWritten = () => {
+        let resolve;
+        const read = new Promise((done) => { resolve = done; });
+        unreadSetups.set(id, { marker: setupMarker, read, resolve });
+      };
+      return { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten };
     },
     async activate(termId, generation, launchToken) {
       const id = String(termId);
@@ -601,26 +627,37 @@ function createAgentLifecycleStore(options = {}) {
       const entry = states.get(String(termId));
       return Boolean(entry && !closed && entry.generation === generation && entry.launchToken === launchToken);
     },
+    // 端末の未読入力を捨てた（Ctrl+C を送った）ときに呼ぶ。未読の準備コマンドは残らない。
+    discardUnreadSetup(termId) { unreadSetups.delete(String(termId)); },
     filterOutput(termId, data) {
-      const entry = states.get(String(termId));
-      if (!entry?.marker || typeof data !== 'string') return data;
-      const marker = `${MARKER_PREFIX}${entry.marker}${MARKER_SUFFIX}`;
-      const readyOk = `${READY_MARKER_PREFIX}${entry.marker}:ok${MARKER_SUFFIX}`;
-      const readyFail = `${READY_MARKER_PREFIX}${entry.marker}:fail${MARKER_SUFFIX}`;
-      const combined = entry.markerBuffer + data;
+      const id = String(termId);
+      const entry = states.get(id);
+      const unread = unreadSetups.get(id);
+      if (!entry || (!entry.marker && !unread) || typeof data !== 'string') return data;
+      const readyMarkers = (value) => [`${READY_MARKER_PREFIX}${value}:ok${MARKER_SUFFIX}`, `${READY_MARKER_PREFIX}${value}:fail${MARKER_SUFFIX}`];
+      const marker = entry.marker ? `${MARKER_PREFIX}${entry.marker}${MARKER_SUFFIX}` : null;
+      const [readyOk, readyFail] = entry.marker ? readyMarkers(entry.marker) : [null, null];
+      // 取り消し・時間切れのあとに読まれた準備コマンドの合図も、読まれた確認として受け取る。
+      const unreadMarkers = unread ? readyMarkers(unread.marker) : [];
+      const combined = (entry.markerBuffer || '') + data;
       entry.markerBuffer = '';
       let visible = combined;
-      if (visible.includes(readyOk) || visible.includes(readyFail)) {
+      if (unreadMarkers.some((value) => visible.includes(value))) {
+        unreadSetups.delete(id);
+        unread.resolve();
+        if (unread.marker !== entry.marker) for (const value of unreadMarkers) visible = visible.replaceAll(value, '');
+      }
+      if (entry.marker && (visible.includes(readyOk) || visible.includes(readyFail))) {
         const ok = visible.includes(readyOk);
         visible = visible.replaceAll(readyOk, '').replaceAll(readyFail, '');
         settleReady(entry, ok ? SHELL_READY.OK : SHELL_READY.FAILED);
         if (entry.readyTimer) clearTimer(entry.readyTimer);
         entry.readyTimer = null;
         if (!ok) {
-          finishAcquisition(String(termId), entry);
+          finishAcquisition(id, entry);
         }
       }
-      if (visible.includes(marker)) {
+      if (marker && visible.includes(marker)) {
         entry.watchRevision = Symbol('watch');
         entry.completionReceived = true;
         entry.fastUntil = Math.max(entry.fastUntil || 0, now() + 3000);
@@ -635,7 +672,7 @@ function createAgentLifecycleStore(options = {}) {
         visible = visible.replaceAll(marker, '');
       }
       // PTY は任意の位置でデータを分割するため、正しいマーカーの接頭辞だけを次回へ持ち越す。
-      const markers = [marker, readyOk, readyFail];
+      const markers = [marker, readyOk, readyFail, ...unreadMarkers].filter(Boolean);
       for (let length = Math.min(Math.max(...markers.map((value) => value.length)) - 1, visible.length); length > 0; length -= 1) {
         const suffix = visible.slice(-length);
         if (markers.some((value) => value.startsWith(suffix))) {
@@ -647,8 +684,8 @@ function createAgentLifecycleStore(options = {}) {
     },
     getEntry(termId, generation) { const entry = states.get(String(termId)); return entry?.generation === generation ? entry : null; },
     get(termId, generation) { const entry = states.get(String(termId)); return entry && entry.generation === generation ? entry.state : null; },
-    delete(termId) { const id = String(termId); const entry = states.get(id); if (entry) stop(entry); states.delete(id); },
-    async close() { closed = true; for (const entry of states.values()) stop(entry); states.clear(); },
+    delete(termId) { const id = String(termId); const entry = states.get(id); if (entry) stop(entry); states.delete(id); unreadSetups.delete(id); },
+    async close() { closed = true; for (const entry of states.values()) stop(entry); states.clear(); unreadSetups.clear(); },
   };
 }
 

@@ -281,8 +281,10 @@ const {
   checkGitHubReachability,
   resolveE2EGitHubReachabilityOverride,
   runGitHubReachabilityGate,
+  DEFAULT_TIMEOUT_MS: GITHUB_REACHABILITY_TIMEOUT_MS,
 } = require('./utils/githubReachability');
 const { scheduleLaunchCommand } = require('./utils/delayedLaunch');
+const { createPaneLaunchRuns, createDeadline } = require('./utils/paneLaunchRun');
 const launchAttempts = require('./utils/launchAttempts');
 const { createLaunchInputQuietWindow } = require('./utils/launchInputQuiet');
 const { createSetupShellInput } = require('./utils/setupShellInput');
@@ -586,6 +588,14 @@ const RESTART_HANDOVER_FAILED = 'handover-failed';
 const RESTART_GUARDED = 'guarded';
 // restartAgentInTerminal の戻り値の 1 つ。AI は停止したが、シェルの準備を確かめられず起動コマンドを書かなかった（issue #843）。
 const RESTART_SHELL_NOT_READY = 'shell-not-ready';
+// restartAgentInTerminal の戻り値の 1 つ。AI は停止したが、準備中に利用者が入力したため起動コマンドを書かなかった。
+const RESTART_INPUT_CANCELLED = 'input-cancelled';
+// restartAgentInTerminal の戻り値の 1 つ。残り時間が足りないため、何も停止せずにやめた。
+const RESTART_OUT_OF_TIME = 'out-of-time';
+// POST /api/restart-agent 全体の期限。VK Orchestrator が応答を打ち切る 30 秒より短くする（issue #843）。
+const RESTART_AGENT_DEADLINE_MS = 25000;
+// 動いている AI を止めてよい残り時間の下限（停止・準備の確認・起動コマンドの書き込みに使う分）。
+const RESTART_AGENT_MIN_BEFORE_STOP_MS = 10000;
 const silentWriteRefresher = createSilentWriteRefresher({
   guard: conditionalTerminalInput,
   getGeneration: (termId) => agentGenerations.get(termId),
@@ -607,8 +617,9 @@ const restartTrustResponders = new Map();
 // termId ごとに保持する（安藤の指摘・MEDIUM-E）。restartAgentInTerminal は自分の
 // responder を取り付ける前にこれを呼び、作成時の watcher とのプロンプト二重応答を防ぐ。
 const paneCreationTrustWatchers = new Map();
-// ペイン作成時の起動の結果（起動コマンドを書いた・書かないと決まった）を、initialCommand の監視へ伝える窓口（issue #843）。
+// ペイン作成時の initialCommand の監視を、起動回（utils/paneLaunchRun.js）から止める・作り直す・中止する窓口（issue #843）。
 const paneLaunchGates = new Map();
+const paneLaunchRuns = createPaneLaunchRuns();
 // 直列化の待ち行列に積まれたまま応答が返らない状態を避けるための、リクエスト単位の上限。
 // /api/new-pane の待機タイムアウトと揃えている。
 const RESTART_AGENT_QUEUE_TIMEOUT_MS = 15000;
@@ -3874,6 +3885,12 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // 一生止まらなくなる（安藤の指摘・LOW）。警告のみで諦めたことを示すこのフラグを
     // 別に持ち、initialCommandPending の算出に加える。
     let initialCommandGaveUp = false;
+    // 起動コマンドを書かないと決まったら中止する。中止は終端で、後の再起動でも initialCommand を送らない。
+    let initialCommandAborted = false;
+    // 起動完了を待っている AI。再起動で initialCommand を引き継ぐときは、実際に起動したエンジンと起動回へ置き換える。
+    let watchedEngine = resolvedEngine;
+    let readyPattern = READY_PATTERN;
+    let isWatchedLaunchCurrent = () => true;
     // 起動コマンドを書くまでは、シェルへ何も送らない（initialCommand・信頼確認への Enter・起動完了の検知を始めない。issue #843）。
     let agentLaunchWritten = false;
     let buffer = '';
@@ -3899,7 +3916,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // 読む）。promptWatcher 内は既に読んだ now をそのまま渡すことで、1回の呼び出しで
     // 時刻を二重に読まないようにしている（安藤の指摘・LOW）。
     const stopWatchingIfDone = (now = performance.now()) => {
-      const initialCommandPending = isFirstTerminal && !!config.initialCommand && !sent && !initialCommandGaveUp;
+      const initialCommandPending = isFirstTerminal && !!config.initialCommand && !sent && !initialCommandGaveUp && !initialCommandAborted;
       if (trustGate.shouldStopWatching(now, { initialCommandPending })) {
         if (promptWatcherTimeoutId) {
           clearTimeout(promptWatcherTimeoutId);
@@ -3910,9 +3927,10 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     };
 
     const sendInitialCommand = (reason) => {
-      if (sent || !config.initialCommand) return;
+      if (sent || initialCommandAborted || !config.initialCommand) return;
       sent = true;
-      if (ptys.has(id)) {
+      // 同じ PTY の、監視を始めたときと同じ起動回にだけ送る。
+      if (ptys.get(id) === ptyProcess && isWatchedLaunchCurrent()) {
         // initialCommand 後に過去の表示を根拠として猶予後の例外応答をしない。
         // ready 猶予内の通常応答は、分割された信頼確認画面を処理するため維持する。
         trustGate.disableDelayedRestrictedResponse();
@@ -3932,17 +3950,15 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // 送られないケースで警告ログも一切出ないと、司や利用者が切り分けにくくなる。
     // 従来（claude 専用実装）は必ず warn が残っていたのと同じ可観測性を保つため、
     // 「送信はしない・警告だけ出す」タイマーを engine 問わず設定する。
-    // AI を起動しないと決まったペインでは、監視をやめる。
-    const stopLaunchWatch = () => {
+    const clearInitialCommandTimer = () => {
       if (promptWatcherTimeoutId) {
         clearTimeout(promptWatcherTimeoutId);
         promptWatcherTimeoutId = null;
       }
-      promptWatcher = null;
     };
     const startInitialCommandTimer = () => {
       if (isFirstTerminal && config.initialCommand) {
-        if (resolvedEngine === 'claude') {
+        if (watchedEngine === 'claude') {
           promptWatcherTimeoutId = setTimeout(() => {
             if (!sent) {
               console.warn(`${LOG_PREFIX} Claude ready prompt not detected within ${WATCH_TIMEOUT_MS}ms, sending initialCommand as fallback`);
@@ -3953,7 +3969,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         } else {
           promptWatcherTimeoutId = setTimeout(() => {
             if (!sent) {
-              console.warn(`${LOG_PREFIX} ready prompt not detected within ${WATCH_TIMEOUT_MS}ms for engine '${resolvedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
+              console.warn(`${LOG_PREFIX} ready prompt not detected within ${WATCH_TIMEOUT_MS}ms for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
               // 盲打ちを諦めた（＝以後 initialCommand が送られる見込みが無い）ことを記録する。
               initialCommandGaveUp = true;
             }
@@ -3964,19 +3980,28 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     };
     // Claude の起動待ちは、起動コマンドを書いた時点から数える（シェルの準備待ちとは別）。
     paneLaunchGates.set(id, {
-      launchWritten() {
-        if (agentLaunchWritten) return;
+      // 次の起動回の準備が始まる。前の起動回のタイマーを解除し、起動コマンドを書くまで何も送らない。
+      suspend() {
+        agentLaunchWritten = false;
+        clearInitialCommandTimer();
+        buffer = '';
+        recentChunks = [];
+      },
+      launchWritten(engine = resolvedEngine, isLaunchCurrent = () => true) {
+        if (agentLaunchWritten || initialCommandAborted) return;
         agentLaunchWritten = true;
+        if (engine !== watchedEngine) readyPattern = getReadyPatternForEngine(engine);
+        watchedEngine = engine;
+        isWatchedLaunchCurrent = isLaunchCurrent;
+        initialCommandGaveUp = false;
         startInitialCommandTimer();
       },
-      shellNotReady: stopLaunchWatch,
+      abort() {
+        initialCommandAborted = true;
+        clearInitialCommandTimer();
+        promptWatcher = null;
+      },
     });
-    // PowerShell の準備待ちが利用者の入力と重なって中止になる場合は、後の再起動でも initialCommand を送らない。
-    if (shellReady) {
-      shellReady.then((readiness) => {
-        if (ptys.get(id) === ptyProcess && readiness?.status === 'timeout' && readiness.userInput) stopLaunchWatch();
-      });
-    }
 
     promptWatcher = (data) => {
       if (!agentLaunchWritten) return;
@@ -4005,7 +4030,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         if (isFirstTerminal && config.initialCommand && !sent) {
           clearTimeout(promptWatcherTimeoutId);
           promptWatcherTimeoutId = null;
-          if (resolvedEngine === 'claude') {
+          if (watchedEngine === 'claude') {
             promptWatcherTimeoutId = setTimeout(() => {
               if (!sent) {
                 console.warn(`${LOG_PREFIX} Claude ready prompt not detected after trust confirmation, sending initialCommand as fallback`);
@@ -4016,7 +4041,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
           } else {
             promptWatcherTimeoutId = setTimeout(() => {
               if (!sent) {
-                console.warn(`${LOG_PREFIX} ready prompt not detected after trust confirmation for engine '${resolvedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
+                console.warn(`${LOG_PREFIX} ready prompt not detected after trust confirmation for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
                 initialCommandGaveUp = true;
               }
               stopWatchingIfDone();
@@ -4033,7 +4058,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       // 送信は従来どおり最初のペインのみに限定したまま（ここを崩すと別の回帰になる）。
       // 同一チャンクで READY_PATTERN.test(buffer) を2回評価しないよう、結果を変数へ
       // まとめて使い回す（安藤の指摘・LOW）。
-      const ready = READY_PATTERN.test(buffer);
+      const ready = readyPattern.test(buffer);
       if (ready) {
         trustGate.markReadyDetected(now);
       }
@@ -4131,7 +4156,6 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         onShellNotReady: () => {
           // 回収の LAUNCH_CANCELLED より先に、時間切れとして記録する。
           ledger.markNotLaunched(claim.attemptId, 'SHELL_NOT_READY', claim);
-          paneLaunchGates.get(id)?.shellNotReady();
         },
       };
     }
@@ -4157,10 +4181,13 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         ? () => agentLifecycles.waitForEarlyExit(id, 1, initialLaunchToken, CODEX_EARLY_EXIT_WINDOW_MS)
         : null,
       onLaunchWritten: () => {
-        paneLaunchGates.get(id)?.launchWritten();
         if (resolvedEngine === 'codex') launchInputQuiet.begin(id);
       },
-      onShellNotReady: () => paneLaunchGates.get(id)?.shellNotReady(),
+      beginLaunchRun: () => {
+        const run = paneLaunchRuns.begin(ptyProcess, paneLaunchGates.get(id));
+        const isLaunchCurrent = () => agentLifecycles.isCurrent(id, 1, initialLaunchToken);
+        return { ...run, launched: () => run.launched(resolvedEngine, isLaunchCurrent) };
+      },
       getUserInputRevision: () => userInputRevisions.get(id),
       log: (message) => console.error(`${LOG_PREFIX} ${message}`),
       // 起動試行のときだけ上書きする（ガイド用ペインとは同時に使わない）。
@@ -4222,6 +4249,7 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
     if (restart) {
       if (restart.route === 'dock') notifyResidentHeldInput(id);
       if (restart.route === 'pass' && !launchInputQuiet.shouldDrop(id, restart.data)) {
+        paneLaunchRuns.noteInput(p, restart.data);
         p.write(restart.data);
         if (isTerminalQueryReplyOnly(restart.data) || isTerminalFocusNotificationOnly(restart.data)) silentWriteRefresher.noteWrite(id);
       }
@@ -4247,6 +4275,8 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
     }
     // Codex の起動直後は、端末が自発的に返すフォーカス・マウス通知を流さない（issue #621）。
     if (launchInputQuiet.shouldDrop(id, data)) return;
+    // 起動の準備中の入力はそのまま通し、その起動回は起動コマンドを書かない（issue #843）。
+    paneLaunchRuns.noteInput(p, data);
     p.write(data);
     // フォーカス通知だけでも画面出力が無ければ識別値が stale のままになる。
     // 通常入力後の出力待ち中は予約できない。マウス通知や通常の入力は予約しない。
@@ -4713,7 +4743,7 @@ function startResidents() {
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
         }
         // 終了のあとの false は、書き込みの前の取り消し（書き込みの例外は、そのまま投げる）。
-        return result === false && stopped ? 'cancelled' : result === true;
+        return (result === false || result === RESTART_INPUT_CANCELLED) && stopped ? 'cancelled' : result === true;
       } finally {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
@@ -5138,6 +5168,7 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
     // 任意。あると、起動コマンドなどを書く前に Ctrl+C でシェルの書きかけを消す（常駐エージェントだけが渡す）。
     ...(hooks.clearInput ? { clearInput: true } : {}),
     activate: launch => agentLifecycles.activate(termId, launch.generation, launch.launchToken),
+    discardUnreadSetup: () => agentLifecycles.discardUnreadSetup(termId),
     isCurrent: launch => (!hooks.isCurrent || hooks.isCurrent()) && agentLifecycles.isCurrent(termId, launch.generation, launch.launchToken),
   };
 }
@@ -5148,146 +5179,157 @@ function claimPaneRestartSlot(termId) {
   return { slot, release };
 }
 
-async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand) {
+async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline = createDeadline(Infinity) } = {}) {
+  // 残り時間が足りなければ、何にも触れずに返す。
+  if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
   // 停止成功まで進めず、内部 token だけを最初の await より前に同期更新して旧 write を止める。
   // 終了の直前の確認（beforeStop）を渡された呼び出しは、確認が通るまで動いている AI の生死の管理（agentLifecycles）に触れない
   // （止めてやめた場合に、動いている AI の追跡を壊さないため）。通った時点で同じ cancelPending を行う。渡さない呼び出し（HTTP）は従来どおり最初に行う。
   let guardPassed = false;
+  // このペインの起動を引き継ぐ。前の起動の監視を解除し、起動コマンドを書き終えるまで入力を起動用に押さえる。
+  let run = null;
+  const takeOver = () => {
+    restartTrustResponders.get(request.termId)?.dispose();
+    restartTrustResponders.delete(request.termId);
+    lifecycleLaunch.cancelPending();
+    run = paneLaunchRuns.begin(ptyProcess, paneLaunchGates.get(request.termId));
+  };
   const guard = lifecycleLaunch.beforeStop ? willSignal => {
     if (!lifecycleLaunch.beforeStop({ willSignal })) return false;
     guardPassed = true;
-    lifecycleLaunch.cancelPending();
+    takeOver();
     return true;
   } : null;
-  if (!guard) lifecycleLaunch.cancelPending();
-  const shellReady = shellStartupReadiness.get(ptyProcess);
-  if (shellReady) {
-    await shellReady;
-    if (ptys.get(request.termId) !== ptyProcess) return false;
-  }
-  const stopped = await stopAgentChildren(ptyProcess.pid, {
-    platform: process.platform,
-    listProcesses: listProcessesForRestart,
-    killProcess: (pid, signal) => { lifecycleLaunch.onSignal?.(); process.kill(pid, signal); },
-    ...(guard ? { beforeFirstSignal: () => guard(true) } : {}),
-  });
-  if (stopped === STOP_GUARDED) return RESTART_GUARDED;
-  if (!stopped) return false;
-  // 終了の対象が居なかった（確認が呼ばれていない）場合も、起動コマンドを書く前に必ず確認する。
-  if (guard && !guardPassed && !guard(false)) return RESTART_GUARDED;
-
-  // 会話の引き継ぎに失敗したら起動コマンドを書かない（新しい会話では起動しない）。AI は停止済みで、世代も進めない。
-  if (!lifecycleLaunch.afterStop()) return RESTART_HANDOVER_FAILED;
-
-  // 再起動後の AI にも、ペイン作成時（terminal:create）と同じ信頼確認プロンプト自動応答を
-  // 効かせる（issue #392 の追加対応。安藤の指摘・HIGH）。この仕組みが無いと、cwd を
-  // 初めて開くディレクトリへ切り替えて再起動した場合に、新しい AI が信頼確認画面で
-  // 静止したまま止まりうる。起点時刻（spawnTime）は「ペイン作成時刻」ではなく
-  // 「再起動した時刻」を使う。ここを終始 performance.now()（単調増加時計）にする理由は
-  // terminal:create の spawnTime と同じ（システム時刻の巻き戻りで時間窓が開きっぱなしに
-  // なるのを防ぐため）。
-  //
-  // 判定ロジック（時間窓・ready 猶予・isTrustPrompt）は utils/trustPromptGate.js を
-  // そのまま再利用しており（utils/trustPromptWatcher.js 経由）、ここで作り直していない。
-  //
-  // 同じペインへ短時間に複数回再起動された場合に古い監視が新しい監視と重なって同じ
-  // プロンプトへ Enter を二重送信しないよう、新しい監視を取り付ける前に前回分を解除する
-  // （restartAgentOperations による直列化で、同じ termId の呼び出しはここへ到達する時点で
-  // 前回の restartAgentInTerminal が完了済みであることが保証されている）。
-  const previousTrustResponder = restartTrustResponders.get(request.termId);
-  if (previousTrustResponder) previousTrustResponder.dispose();
-
-  // terminal:create（ペイン作成時）の watcher がまだ武装している間に再起動が入ると、
-  // 同じ信頼確認プロンプトへ作成時の watcher とこの responder の両方が Enter を送りうる
-  // （安藤の指摘・MEDIUM-E）。自分の監視を取り付ける前に、作成時の watcher の自動 Enter
-  // 送信だけを無効化する（ready 検知・initialCommand 送信は止めない。安藤の指摘・LOW-1）。
-  // 1度無効化すれば以後の再起動では何もしない（Map からも削除し、二度と再武装しない）。
-  const disarmPaneCreationWatcher = paneCreationTrustWatchers.get(request.termId);
-  if (disarmPaneCreationWatcher) {
-    disarmPaneCreationWatcher();
-    paneCreationTrustWatchers.delete(request.termId);
-  }
-
-  if (lifecycleLaunch.clearInput) {
-    ptyProcess.write('\x03');
-    await new Promise(resolve => setTimeout(resolve, RESIDENT_CLEAR_INPUT_DELAY_MS));
-    if (ptys.get(request.termId) !== ptyProcess) return false;
-  }
-
-  const restartSpawnTime = performance.now();
-  const trustResponder = workPaneMark(request.termId) ? { dispose() {} } : attachTrustAutoResponder(ptyProcess, {
-    spawnTime: restartSpawnTime,
-    engine: request.engine,
-    trustWindowMs: RESOLVED_TRUST_WINDOW_MS,
-    readyGraceMs: RESOLVED_READY_GRACE_MS,
-    taskPolicyLaunch: isTaskPolicyCodexLaunch(request.engine, launchOptions),
-    isAlive: () => ptys.get(request.termId) === ptyProcess,
-    log: (message) => console.log(`${LOG_PREFIX} ${message} (terminal ${request.termId})`),
-  });
-  restartTrustResponders.set(request.termId, trustResponder);
-
-  // cwd は制御文字を拒否して存在確認済みでも、この write までに名前が変わる可能性がある。
-  // 残る通常文字は、ペインのシェルに合わせた移動コマンドで一つの引数として扱う。
-  if (changeDirectoryCommand !== null) {
-    ptyProcess.write(`${changeDirectoryCommand}\r`);
-  }
-  // 会話の再開は、起動オプション（承認・サンドボックス・設定プリセット等）に会話 ID を足して組み立てる。
-  const commandOptions = request.resumeConversationId === undefined
-    ? launchOptions
-    : { ...launchOptions, resumeConversationId: request.resumeConversationId };
-  const { command: builtCommand, modelIgnored } = launchOptions.residentCommand
-    ? { command: launchOptions.residentCommand, modelIgnored: false }
-    : buildEngineAwareLaunchCommand(request.engine, request.model, commandOptions);
-  const command = ptyProcess.isTmuxPane ? `env -u TMUX -u TMUX_PANE ${builtCommand}` : builtCommand;
-  if (modelIgnored) {
-    console.warn(`${LOG_PREFIX} model is ignored for engine '${request.engine}'`);
-  }
-  const launch = lifecycleLaunch.beforeWrite();
-  const prepared = await lifecycleLaunch.prepareWrite(launch, command);
-  if (prepared.status === 'cancelled' || !lifecycleLaunch.isCurrent(launch) || ptys.get(request.termId) !== ptyProcess) return false;
-  if (prepared.status === 'ready') {
-    let cleanupAllowed = false;
-    const cleanupPromptHook = () => {
-      if (!cleanupAllowed || !prepared.cleanupCommand || ptys.get(request.termId) !== ptyProcess) return;
-      try { ptyProcess.write(`${prepared.cleanupCommand}\r`); } catch (_error) {}
-    };
-    ptyProcess.write(`${prepared.setupCommand}\r`);
-    const readiness = await prepared.ready;
-    // 合図が時間切れのときは、シェルが準備コマンドを読んでいないため、後始末も書き足さない（issue #843）。
-    cleanupAllowed = readiness !== SHELL_READY.TIMEOUT;
-    if (!lifecycleLaunch.isCurrent(launch) || ptys.get(request.termId) !== ptyProcess) {
-      cleanupPromptHook();
-      return false;
+  try {
+    if (!guard) takeOver();
+    const shellReady = shellStartupReadiness.get(ptyProcess);
+    if (shellReady) {
+      await deadline.race(shellReady, null);
+      if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
+      if (ptys.get(request.termId) !== ptyProcess) return false;
     }
-    if (readiness !== SHELL_READY.OK && readiness !== SHELL_READY.FAILED) {
-      trustResponder.dispose();
-      return readiness === SHELL_READY.TIMEOUT ? RESTART_SHELL_NOT_READY : false;
+    const stopped = await stopAgentChildren(ptyProcess.pid, {
+      platform: process.platform,
+      listProcesses: listProcessesForRestart,
+      killProcess: (pid, signal) => { lifecycleLaunch.onSignal?.(); process.kill(pid, signal); },
+      ...(guard ? { beforeFirstSignal: () => guard(true) } : {}),
+    });
+    if (stopped === STOP_GUARDED) return RESTART_GUARDED;
+    if (!stopped) return false;
+    // 終了の対象が居なかった（確認が呼ばれていない）場合も、起動コマンドを書く前に必ず確認する。
+    if (guard && !guardPassed && !guard(false)) return RESTART_GUARDED;
+
+    // 会話の引き継ぎに失敗したら起動コマンドを書かない（新しい会話では起動しない）。AI は停止済みで、世代も進めない。
+    if (!lifecycleLaunch.afterStop()) return RESTART_HANDOVER_FAILED;
+
+    // terminal:create（ペイン作成時）の watcher がまだ武装している間に再起動が入ると、
+    // 同じ信頼確認プロンプトへ作成時の watcher とこの responder の両方が Enter を送りうる
+    // （安藤の指摘・MEDIUM-E）。自分の監視を取り付ける前に、作成時の watcher の自動 Enter
+    // 送信だけを無効化する（ready 検知・initialCommand 送信は止めない。安藤の指摘・LOW-1）。
+    // 1度無効化すれば以後の再起動では何もしない（Map からも削除し、二度と再武装しない）。
+    const disarmPaneCreationWatcher = paneCreationTrustWatchers.get(request.termId);
+    if (disarmPaneCreationWatcher) {
+      disarmPaneCreationWatcher();
+      paneCreationTrustWatchers.delete(request.termId);
     }
-    if (readiness === SHELL_READY.FAILED) cleanupPromptHook();
-    if (readiness === SHELL_READY.OK) await lifecycleLaunch.activate(launch);
-    if (!lifecycleLaunch.isCurrent(launch) || ptys.get(request.termId) !== ptyProcess) {
-      cleanupPromptHook();
-      return false;
+
+    // ここから先はシェルへの入力。停止させた AI へ打っていた入力は数えない。
+    run?.resetUserInput();
+
+    if (lifecycleLaunch.clearInput) {
+      ptyProcess.write('\x03');
+      lifecycleLaunch.discardUnreadSetup?.();
+      await new Promise(resolve => setTimeout(resolve, RESIDENT_CLEAR_INPUT_DELAY_MS));
+      if (ptys.get(request.termId) !== ptyProcess) return false;
     }
+
+    // 会話の再開は、起動オプション（承認・サンドボックス・設定プリセット等）に会話 ID を足して組み立てる。
+    const commandOptions = request.resumeConversationId === undefined
+      ? launchOptions
+      : { ...launchOptions, resumeConversationId: request.resumeConversationId };
+    const { command: builtCommand, modelIgnored } = launchOptions.residentCommand
+      ? { command: launchOptions.residentCommand, modelIgnored: false }
+      : buildEngineAwareLaunchCommand(request.engine, request.model, commandOptions);
+    const command = ptyProcess.isTmuxPane ? `env -u TMUX -u TMUX_PANE ${builtCommand}` : builtCommand;
+    if (modelIgnored) {
+      console.warn(`${LOG_PREFIX} model is ignored for engine '${request.engine}'`);
+    }
+    const launch = lifecycleLaunch.beforeWrite();
+    const prepared = await deadline.race(lifecycleLaunch.prepareWrite(launch, command), { status: 'not-ready' });
+    const isLaunchStillCurrent = () => lifecycleLaunch.isCurrent(launch) && ptys.get(request.termId) === ptyProcess;
+    if (prepared.status === 'cancelled' || !isLaunchStillCurrent()) return false;
+    if (prepared.status === 'not-ready') return RESTART_SHELL_NOT_READY;
+    // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
+    const interruptedByUser = () => prepared.status === 'ready' && run?.hasUserInput() === true;
+    if (prepared.status === 'ready') {
+      let cleanupAllowed = false;
+      const cleanupPromptHook = () => {
+        if (!cleanupAllowed || !prepared.cleanupCommand || ptys.get(request.termId) !== ptyProcess || interruptedByUser()) return;
+        try { ptyProcess.write(`${prepared.cleanupCommand}\r`); } catch (_error) {}
+      };
+      if (interruptedByUser()) return RESTART_INPUT_CANCELLED;
+      ptyProcess.write(`${prepared.setupCommand}\r`);
+      prepared.markSetupWritten?.();
+      const readiness = await deadline.race(prepared.ready, SHELL_READY.TIMEOUT);
+      // 後始末は、シェルが準備コマンドを読んだと確かめられた場合だけ書く（issue #843）。
+      cleanupAllowed = readiness === SHELL_READY.OK || readiness === SHELL_READY.FAILED;
+      if (!isLaunchStillCurrent()) {
+        cleanupPromptHook();
+        return false;
+      }
+      if (!cleanupAllowed) return readiness === SHELL_READY.TIMEOUT ? RESTART_SHELL_NOT_READY : false;
+      if (readiness === SHELL_READY.FAILED) cleanupPromptHook();
+      if (readiness === SHELL_READY.OK) await deadline.race(lifecycleLaunch.activate(launch), false);
+      if (!isLaunchStillCurrent()) {
+        cleanupPromptHook();
+        return false;
+      }
+      if (interruptedByUser()) return RESTART_INPUT_CANCELLED;
+    }
+    // 期限を過ぎて応答したあとに、起動コマンドを書かない。
+    if (deadline.expired()) return RESTART_SHELL_NOT_READY;
+    // cwd は制御文字を拒否して存在確認済みでも、この write までに名前が変わる可能性がある。
+    // 残る通常文字は、ペインのシェルに合わせた移動コマンドで一つの引数として扱う。
+    // 準備を確かめたシェルには、移動に成功したときだけ起動する 1 行で送る。合図に未対応のシェルには別々の行で送る。
+    if (changeDirectoryCommand !== null && prepared.status === 'ready') {
+      ptyProcess.write(`${changeDirectoryCommand} && ${prepared.command}\r`);
+    } else {
+      if (changeDirectoryCommand !== null) ptyProcess.write(`${changeDirectoryCommand}\r`);
+      ptyProcess.write(`${prepared.command}\r`);
+    }
+    // ペイン作成時の起動を取り消して再起動した場合は、initialCommand の待ちをこの起動へ作り直す。
+    run?.launched(request.engine, () => lifecycleLaunch.isCurrent(launch));
+    if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
+
+    // 再起動後の AI にも、ペイン作成時（terminal:create）と同じ信頼確認プロンプト自動応答を
+    // 効かせる（issue #392 の追加対応。安藤の指摘・HIGH）。この仕組みが無いと、cwd を
+    // 初めて開くディレクトリへ切り替えて再起動した場合に、新しい AI が信頼確認画面で
+    // 静止したまま止まりうる。起点時刻（spawnTime）は「ペイン作成時刻」ではなく
+    // 「再起動した時刻」を使う。ここを終始 performance.now()（単調増加時計）にする理由は
+    // terminal:create の spawnTime と同じ（システム時刻の巻き戻りで時間窓が開きっぱなしに
+    // なるのを防ぐため）。
+    //
+    // 判定ロジック（時間窓・ready 猶予・isTrustPrompt）は utils/trustPromptGate.js を
+    // そのまま再利用しており（utils/trustPromptWatcher.js 経由）、ここで作り直していない。
+    // 監視は起動コマンドを書けたあとに取り付け、時間窓もここから数える。準備中のシェルの出力は見ない。
+    if (!workPaneMark(request.termId)) {
+      restartTrustResponders.set(request.termId, attachTrustAutoResponder(ptyProcess, {
+        spawnTime: performance.now(),
+        engine: request.engine,
+        trustWindowMs: RESOLVED_TRUST_WINDOW_MS,
+        readyGraceMs: RESOLVED_READY_GRACE_MS,
+        taskPolicyLaunch: isTaskPolicyCodexLaunch(request.engine, launchOptions),
+        isAlive: () => ptys.get(request.termId) === ptyProcess && lifecycleLaunch.isCurrent(launch),
+        log: (message) => console.log(`${LOG_PREFIX} ${message} (terminal ${request.termId})`),
+      }));
+    }
+
+    return true;
+  } finally {
+    // 起動コマンドを書かずに終わった起動回は、押さえた入力を解放し、初期指示を中止する。
+    run?.fail();
   }
-  if (!lifecycleLaunch.isCurrent(launch) || ptys.get(request.termId) !== ptyProcess) return false;
-  ptyProcess.write(`${prepared.command}\r`);
-  if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
-  // ペイン作成時の起動を取り消して再起動した場合も、ここから initialCommand の待ちを始める。
-  paneLaunchGates.get(request.termId)?.launchWritten();
-
-  // 既知の未対応事項（issue #392・安藤の指摘・LOW-G）: responder は cd の書き込みより前に
-  // 取り付けているため、シェルがエコーバックする `cd` 行（cwd のディレクトリ名を含む）が
-  // バッファに残る。cwd のディレクトリ名がたまたま信頼確認の文言を含んでいた場合、本物の
-  // プロンプトが出る前に誤って Enter を送り、一発限りの trustHandled を使い切ってしまう
-  // ことがある。かつてここで trustResponder.resetBuffer() を呼んで対策していたが、attach
-  // からこの行までは await を挟まない同期処理であり、エコーが届くのはさらに後（node-pty の
-  // 書き込みは setImmediate 経由）のため、resetBuffer() の時点ではバッファは常に空で
-  // 実効性が無かった（安藤の実機確認）。詳細は utils/trustPromptWatcher.js の
-  // attachTrustAutoResponder の JSDoc を参照。対応不要の判断についても同所参照。
-
-  return true;
 }
 
 // ─── HTTP API ────────────────────────────────────────────────────────────────
@@ -5944,6 +5986,13 @@ function startHttpApi() {
                 return;
               }
               releaseReservation = () => { endExternalSend(); try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
+              // AI の起動の準備中は、起動コマンドとつながらないように何も書かない（issue #843）。
+              if (paneLaunchRuns.isReserved(ptys.get(String(termId)))) {
+                releaseReservation();
+                res.writeHead(409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'agent-launch-in-progress', message: 'このペインでは AI を起動しています。起動してから、もう一度送ってください。' }));
+                return;
+              }
               residentRuntime?.handoff.noteUserInput(String(termId), input);
               const conditionalRequest = validateConditionalEnterRequest(parsed);
               if (conditionalRequest.conditional) {
@@ -6000,6 +6049,7 @@ function startHttpApi() {
                   // 同じ PTY で、CLI の世代も同じときだけ送る（同じ PTY のまま CLI が起動し直された場合に、別の CLI へ Enter を送らない）。
                   // 本文を書いたあとに常駐の AI が終了して起動し直しになったら、Enter を送らない（本文がシェルで実行されるため）。
                   if (ptys.get(String(termId)) === p && agentGenerations.get(String(termId)) === sentGeneration
+                    && !paneLaunchRuns.isReserved(p)
                     && residentRuntime?.handoff.isRestarting(String(termId)) !== true) {
                     try { p.write(trailingNewline[0]); enterSent = true; } catch (writeError) { console.warn('Send Enter failed:', writeError.message); }
                   }
@@ -6724,6 +6774,8 @@ function startHttpApi() {
         res.end(JSON.stringify({ error: 'forbidden origin' }));
         return;
       }
+      // 要求の開始からの期限。各段階の待ちは残り時間で打ち切る（issue #843）。
+      const deadline = createDeadline(RESTART_AGENT_DEADLINE_MS);
       readJsonBody(req, res, 10 * 1024, async (body) => {
         // ここで捕まえられない例外は未処理の Promise の reject になる。
         // 想定外の分岐も 500 で返せるよう全体を try で囲む。
@@ -6799,7 +6851,9 @@ function startHttpApi() {
             }
             resumeRollout = located.rollout || null;
           }
-          const gate = await runGitHubReachabilityGate(policyCheck, { check: githubReachabilityCheck, proceed: async () => {
+          // 到達確認の打ち切り時間は、AI を止める前に残しておく時間を除いた残り時間を超えない。
+          const boundedReachabilityCheck = (options) => githubReachabilityCheck({ ...options, timeoutMs: Math.max(1, Math.min(GITHUB_REACHABILITY_TIMEOUT_MS, Math.floor(deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS))) });
+          const gate = await runGitHubReachabilityGate(policyCheck, { check: boundedReachabilityCheck, proceed: async () => {
             // 到達確認後にだけ直列化・停止・再起動へ進む。待機中に終了状態が変わった場合も再確認する。
             if (ptyShutdownGate.isPaneCreationBlocked()) {
               res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -6824,7 +6878,7 @@ function startHttpApi() {
             // ことを検知できるよう、待ち行列全体にリクエスト単位の上限（/api/new-pane と同じ
             // 秒数）を設ける。タイムアウトで打ち切った場合、このリクエストは何も停止・起動
             // しておらず世代も進めていないため、そのまま 504 を返して終了してよい。
-            const queueDeadline = Date.now() + RESTART_AGENT_QUEUE_TIMEOUT_MS;
+            const queueDeadline = Date.now() + Math.min(RESTART_AGENT_QUEUE_TIMEOUT_MS, Math.max(0, deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS));
             let previousOperation;
             while ((previousOperation = restartAgentOperations.get(request.termId))) {
               const remainingMs = queueDeadline - Date.now();
@@ -6926,7 +6980,7 @@ function startHttpApi() {
             // 最初の非同期待機より前に旧画面の識別値を無効化し、停止処理中のペインへ
             // 直前の確認結果を使った Enter が割り込まないようにする。
             conditionalTerminalInput.markChanged(request.termId);
-            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand);
+            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline });
             // Map に入れるのは operation 自身ではなく「このハンドラーの完了（finally）で解決する
             // Promise」にする。operation は停止と起動コマンドの書き込みで解決するが、その後に
             // 早期終了待ち（会話の再開時は最大 RESUME_EARLY_EXIT_WINDOW_MS）が続く。解決済みの Promise を
@@ -6938,6 +6992,16 @@ function startHttpApi() {
               if (stopped === RESTART_HANDOVER_FAILED) {
                 res.writeHead(500, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: 'conversation could not be handed over' }));
+                return;
+              }
+              if (stopped === RESTART_OUT_OF_TIME) {
+                res.writeHead(504, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'not enough time left to restart; agent was not stopped', stopped: false, generation: currentGeneration }));
+                return;
+              }
+              if (stopped === RESTART_INPUT_CANCELLED) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'launch cancelled by user input; agent was not launched', stopped: true, generation: startedGeneration }));
                 return;
               }
               if (stopped === RESTART_SHELL_NOT_READY) {
@@ -6968,7 +7032,7 @@ function startHttpApi() {
               // 再開した AI が起動直後に終了していたら、新しい会話へ切り替えず再開失敗として返す。
               // 検知できるのは、起動完了検知（プロンプトフック）が有効で、時間窓の中に終了した場合だけ。
               if (request.resumeConversationId !== undefined
-                && await agentLifecycles.waitForEarlyExit(request.termId, startedGeneration, startedLaunchToken, RESUME_EARLY_EXIT_WINDOW_MS)) {
+                && await agentLifecycles.waitForEarlyExit(request.termId, startedGeneration, startedLaunchToken, Math.min(RESUME_EARLY_EXIT_WINDOW_MS, deadline.remaining()))) {
                 res.writeHead(500, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: 'resume failed: agent exited right after launch', generation: startedGeneration }));
                 return;

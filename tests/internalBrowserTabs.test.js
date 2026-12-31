@@ -278,6 +278,50 @@ test('「アプリ内で開く」は上限では開かず、選んでいるタ�
   assert.deepEqual(browser.openUrl('https://example.com/7/'), { result: 'switched', tabId: 8 });
 });
 
+// 「開く」で一致したタブを読み込むのは、指定があるときだけ（取り込みの結果から開くとき）。
+const PAGE = 'https://example.com/';
+for (const [title, current, options, expected] of [
+  ['指定なし × 同じ URL', PAGE, undefined, { result: 'switched', loaded: false }],
+  ['指定なし × ハッシュ違い', `${PAGE}#/login`, undefined, { result: 'switched', loaded: false }],
+  ['指定なし × 一致なし', 'https://example.com/other', undefined, { result: 'opened', loaded: true }],
+  ['指定あり × 同じ URL', PAGE, { reload: true }, { result: 'switched', loaded: true }],
+  ['指定あり × ハッシュ違い', `${PAGE}#/login`, { reload: true }, { result: 'switched', loaded: true }],
+  ['指定あり × 一致なし', 'https://example.com/other', { reload: true }, { result: 'opened', loaded: true }],
+  ['true でない指定は指定なし', PAGE, { reload: 'true' }, { result: 'switched', loaded: false }],
+]) {
+  test(`「アプリ内で開く」の読み込み: ${title}`, async () => {
+    const { browser, views } = setup();
+    browser.navigate(current, false, 1);
+    await flushBrowserLoads();
+    await views[0].webContents.complete(current);
+    browser.newTab();
+    browser.navigate('https://example.com/second', false, 2);
+    await flushBrowserLoads();
+    const before = views.map(view => view.webContents.loads.length);
+    const opened = browser.openUrl(PAGE, options);
+    await flushBrowserLoads();
+    assert.equal(opened.result, expected.result);
+    assert.equal(browser.getActiveTabId(), opened.tabId);
+    const loads = views.flatMap((view, index) => view.webContents.loads.slice(before[index] || 0));
+    assert.deepEqual(loads.map(load => load.url), expected.loaded ? [PAGE] : []);
+  });
+}
+
+for (const options of [undefined, { reload: true }]) {
+  test(`「アプリ内で開く」の上限: ${options ? '指定あり' : '指定なし'}`, async () => {
+    const { browser } = setup();
+    browser.navigate('https://example.com/0', false, 1);
+    for (let index = 1; index < 10; index++) {
+      browser.newTab();
+      browser.navigate(`https://example.com/${index}`, false, 1);
+    }
+    browser.selectTab(4);
+    assert.deepEqual(browser.openUrl('https://example.com/new', options), { result: 'limit', tabId: 4 });
+    assert.equal(browser.getTabIds().length, 10);
+    await flushBrowserLoads();
+  });
+}
+
 test('ページの target="_blank"・window.open は押したタブのすぐ右に開き、Cmd を押しながらのクリックだけ後ろに開く', async () => {
   const { browser, views, states } = setup();
   browser.navigate('https://example.com/a', false, 1);

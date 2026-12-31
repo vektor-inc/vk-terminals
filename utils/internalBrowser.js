@@ -1462,19 +1462,23 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
 
   /**
    * ペインの URL・issue タイトル・PR ボタンの「アプリ内で開く」。
-   * 同じページのタブがあればそのタブを選ぶだけにし（読み込み直さない）、選んでいるタブが空の新規タブならそこに開き、
-   * それ以外は新しいタブを末尾に開いて選ぶ。上限に達しているときは開かない。
+   * 同じページのタブがあればそのタブを選び（読み込み直すのは reload を指定したときだけ）、選んでいるタブが空の
+   * 新規タブならそこに開き、それ以外は新しいタブを末尾に開いて選ぶ。上限に達しているときは開かない。
    *
    * @param {string} url 開く URL（HTTP(S) のみ）
+   * @param {object} [options]
+   * @param {boolean} [options.reload] 一致したタブでも url を読み込む（取り込みの結果の「開く」）
    * @returns {object|false} { result: 'switched' | 'opened' | 'limit', tabId } または受け付けないとき false
    */
-  function openUrl(url) {
+  function openUrl(url, options) {
     if (!isBrowserUrl(url)) return false;
     const key = toTabMatchKey(url);
     const candidates = tabOrder.map(id => tabs.get(id)).filter(tab => tab.matchesUrl(key));
     const matched = candidates.includes(activeTab) ? activeTab : candidates[0];
     if (matched) {
       selectTab(matched.id);
+      // url に # が無ければ、表示中が同じ URL でも # 付きでも、文書を読み直す。
+      if (options?.reload === true && !matched.navigate(url)) return false;
       return { result: 'switched', tabId: matched.id };
     }
     if (activeTab?.isEmpty()) {

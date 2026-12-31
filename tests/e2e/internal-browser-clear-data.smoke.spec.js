@@ -95,7 +95,7 @@ function resaveProfile() {
       catch (_) { return ''; }
     },
     launch: async (resave, executablePath) => launchAppAndWait({
-      port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher, executablePath,
+      port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher, executablePath, findRenderer: true,
       config: { confirmClose: 'never', openInitialPane: false },
       env: { VK_TEST_USER_DATA: userData, VK_TEST_RESAVE: resave ? '1' : '' },
     }),
@@ -186,6 +186,9 @@ test('サイドバー幅 360px でも「⋯」と消す画面が崩れない', a
     // @step アプリ内ブラウザを 360px で開き、タブを上限の 10 個にする
     await win.locator('#internal-browser-toggle').click();
     const sidebar = win.locator('#internal-browser-sidebar');
+    // 開く切り替えは View Transition の更新コールバックで反映されるため、クリック直後はまだ隠れていることがある。
+    // boundingBox() は隠れた要素に null を返し、expect.poll は例外を再試行しないので、表示を待ってから測る。
+    await expect(sidebar).toBeVisible();
     await expect.poll(async () => Math.round((await sidebar.boundingBox()).width)).toBe(360);
     for (let count = 2; count <= 10; count++) await win.locator('.internal-browser-tab-new').click();
     // @check 「⋯」はタブの行の「＋」の右にあり、サイドバーからはみ出さない

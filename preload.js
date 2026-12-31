@@ -92,6 +92,9 @@ const INVOKE_CHANNELS = new Set([
   'internal-browser:release-download',
   'internal-browser:menu',
   'internal-browser:clear-data',
+  'internal-browser:chrome-profiles',
+  'internal-browser:chrome-sites',
+  'internal-browser:chrome-import',
 ]);
 
 // renderer → main（応答なし）

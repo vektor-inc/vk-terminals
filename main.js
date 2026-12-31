@@ -16,6 +16,9 @@ const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
 const { createInternalBrowserData, canEncrypt, STORAGE_LOCK_FILE } = require('./utils/internalBrowserData');
 const { buildInternalBrowserMenuTemplate } = require('./utils/internalBrowserMenu');
+const { createChromeImport, buildConfirmDetail } = require('./utils/internalBrowserChromeImport');
+const { resolveChromeImportSources } = require('./utils/chromeImportSources');
+const { drainForExit } = require('./utils/exitDrain');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
@@ -72,7 +75,7 @@ ipcMain.handle('internal-browser:menu', (event, point) => {
   if (!isInternalBrowserSender(event)) return false;
   const menu = Menu.buildFromTemplate(buildInternalBrowserMenuTemplate((id) => {
     if (win && !win.isDestroyed()) win.webContents.send('internal-browser:menu-command', id);
-  }));
+  }, { chromeImport: isChromeImportAvailable() }));
   const at = Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: Math.round(point.x), y: Math.round(point.y) } : {};
   menu.popup({ window: win, ...at });
   return true;
@@ -80,6 +83,52 @@ ipcMain.handle('internal-browser:menu', (event, point) => {
 ipcMain.handle('internal-browser:clear-data', (event) => {
   if (!isInternalBrowserSender(event)) return { ok: false };
   return internalBrowserData.clear();
+});
+// Chrome からの取り込み（issue #848）。macOS で、組み込み側が Cookie の暗号化を有効にしたときだけ使える。
+// ログイン情報を扱うため、HTTP API からは呼べないようにする。
+const isChromeImportAvailable = () => process.platform === 'darwin'
+  && EMBEDDED_OPTIONS?.internalBrowserCookieEncryption === true;
+let chromeImport = null;
+function getChromeImport() {
+  if (!chromeImport) {
+    chromeImport = createChromeImport({
+      available: isChromeImportAvailable(),
+      sources: resolveChromeImportSources({ env: process.env, isPackaged: app.isPackaged, homedir: os.homedir(), execFile }),
+      data: internalBrowserData,
+      getSession: () => session.fromPartition(PARTITION),
+      getOpenUrls: () => (internalBrowser?.getTabsState().tabs ?? []).map(tab => tab.url),
+      confirm: confirmChromeImport,
+    });
+  }
+  return chromeImport;
+}
+
+// 画面の操作とは別に、実行の直前に OS 標準の確認を出す。
+async function confirmChromeImport({ profileName, sites }) {
+  if (!win || win.isDestroyed()) return false;
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    title: 'Chrome のログイン状態を取り込む',
+    message: `${profileName} から ${sites.length} サイトのログイン状態を取り込みますか？`,
+    detail: buildConfirmDetail(sites),
+    buttons: ['取り込む', 'キャンセル'],
+    defaultId: 1,
+    cancelId: 1,
+  });
+  return response === 0;
+}
+
+ipcMain.handle('internal-browser:chrome-profiles', (event) => {
+  if (!isInternalBrowserSender(event)) return { ok: false, reason: 'unavailable' };
+  return getChromeImport().listProfiles();
+});
+ipcMain.handle('internal-browser:chrome-sites', (event, profileId) => {
+  if (!isInternalBrowserSender(event)) return { ok: false, reason: 'unavailable' };
+  return getChromeImport().listSites(profileId);
+});
+ipcMain.handle('internal-browser:chrome-import', (event, request) => {
+  if (!isInternalBrowserSender(event)) return { ok: false, reason: 'unavailable' };
+  return getChromeImport().run(request);
 });
 // タブの操作（issue #644）。タブ番号の検証は internalBrowser 側で行う。
 ipcMain.handle('internal-browser:get-tabs', (event) => {
@@ -99,9 +148,10 @@ ipcMain.handle('internal-browser:tab-close', (event, tabId) => {
   return internalBrowser.closeTab(tabId);
 });
 // ペインの URL・issue タイトル・PR ボタンの「アプリ内で開く」。同じページのタブがあればそこへ切り替える。
-ipcMain.handle('internal-browser:open-tab', (event, url) => {
+// Chrome から取り込んだ結果の「開く」は、切り替えた先も読み込む（{ reload: true } だけを受け付ける）。
+ipcMain.handle('internal-browser:open-tab', (event, url, options) => {
   if (!isInternalBrowserSender(event) || !internalBrowser) return false;
-  return internalBrowser.openUrl(url);
+  return internalBrowser.openUrl(url, { reload: options?.reload === true });
 });
 // 新しいタブに「ホームを開く」を出すかどうか。押したときに開くページがあるかで決める。
 ipcMain.handle('internal-browser:home-available', (event) => {
@@ -4864,12 +4914,17 @@ ipcMain.handle('resident-room:delete', async (event, threadId) => {
   return result;
 });
 // 終了・再起動のときは、相談ルームの受け付け済みの保存（ワーカーで行う）と、始めた配達の結果の保存がすべて終わるのを待つ（最長 5 秒）。
+// Chrome からの取り込みは中止し、書き換え中のサイトが確定するか元に戻るまで、上限を付けずに待つ（issue #848）。
 // 通常の終了（before-quit）・設定や更新後の再起動（restartApplication）・組み込みのホストの終了前の入口（embedded.js の prepareForExit）が、同じ待ち処理を使う。
 // 相談ルームの終了手続き（close）は 1 回だけ行い、同じ Promise を共有する。OS が終了の待ちを許さない経路（Windows の OS 終了など）は、保存済みの sending を次の起動で unconfirmed にして扱う。
 const RESIDENT_ROOM_DRAIN_LIMIT_MS = 5000;
 function drainResidentRoom() {
-  const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
-  return Promise.race([Promise.all([residentRoom.close(), residentPaneWatch.close()]), limit]).catch(error => console.error('Resident room close:', error.message));
+  return drainForExit({
+    limited: () => Promise.all([residentRoom.close(), residentPaneWatch.close()]),
+    unlimited: () => internalBrowserData.stopImport(),
+    limitMs: RESIDENT_ROOM_DRAIN_LIMIT_MS,
+    onError: error => console.error('Resident room close:', error.message),
+  });
 }
 require('./utils/runtimeOptions').setExitPreparer(() => drainResidentRoom().finally(saveStopRecordsBeforeExit));
 let residentRoomDrained = false;

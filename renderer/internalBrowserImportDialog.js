@@ -386,7 +386,7 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         element('p', '', `「${runLabel}」を押すと内容をもう一度確認し、そのあと macOS の確認が出ます。`),
         element('p', '', 'Chrome の Cookie を読むため、macOS がキーチェーンの「Chrome Safe Storage」を使ってよいか確認します。'),
         steps,
-        element('p', 'chrome-import-sub', '入力したパスワードは macOS が受け取り、VK Terminals には渡りません。'));
+        element('p', 'chrome-import-sub', '入力したパスワードは macOS が受け取り、このアプリには渡りません。'));
 
       const backButton = button('confirm-cancel', '戻る', () => (reload ? reselect() : showSelect(nextButton)));
       const runButton = button('chrome-import-primary', runLabel, async () => {

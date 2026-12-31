@@ -309,6 +309,10 @@ async function findRendererWindow(app, timeoutMs) {
   for (;;) {
     const found = app.windows().find(page => page.url().endsWith('/renderer/index.html'));
     if (found) return found;
+    const { exitCode, signalCode } = app.process();
+    if (exitCode !== null || signalCode !== null) {
+      throw new Error(`app exited before the renderer window was found (code ${exitCode}, signal ${signalCode})`);
+    }
     if (Date.now() >= deadline) throw new Error('renderer window was not found');
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -443,6 +447,7 @@ module.exports = {
   BOOT_TOTAL_BUDGET_MS,
   FAILED_BOOT_CLOSE_OPTIONS,
   closeApp,
+  findRendererWindow,
   getFreePort,
   launchApp,
   launchAppAndWait,

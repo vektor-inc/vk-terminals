@@ -4463,7 +4463,7 @@ body.pane-dragging * {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 18px;
+  padding: 12px 24px;
   border-bottom: 1px solid #30363d;
 }
 .chrome-import-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; }
@@ -4482,14 +4482,14 @@ body.pane-dragging * {
 .chrome-import-body {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 18px;
+  padding: 21px 24px 23px;
   line-height: 1.6;
 }
 .chrome-import-body p { margin: 0; }
-.chrome-import-actions { flex: none; flex-wrap: wrap; padding: 14px 18px; border-top: 1px solid #30363d; }
+.chrome-import-actions { flex: none; flex-wrap: wrap; padding: 14px 24px; border-top: 1px solid #30363d; }
 .chrome-import-actions button:disabled,
 .chrome-import-close:disabled { opacity: 0.6; cursor: default; }
 /* 進める操作のため、保存と同じ緑の塗りにする。 */
@@ -4525,7 +4525,7 @@ body.pane-dragging * {
   display: flex;
   align-items: baseline;
   gap: 10px;
-  padding: 14px;
+  padding: 14px 18px;
   border: 1px solid #30363d;
   border-left: 3px solid #8b949e;
   border-radius: 5px;
@@ -4547,7 +4547,7 @@ body.pane-dragging * {
   cursor: pointer;
 }
 
-/* サイトの一覧 */
+/* サイトの一覧。枠と行の内側の余白は、区切り線を含む中の見た目の間隔以上にする。 */
 .chrome-import-status {
   display: flex;
   flex-wrap: wrap;
@@ -4573,18 +4573,20 @@ body.pane-dragging * {
   border: 1px solid #30363d;
   border-radius: 5px;
 }
-.chrome-import-group { padding: 8px 12px; }
+.chrome-import-group { padding: 14px 18px 10.5px; }
 .chrome-import-group[hidden] { display: none; }
 .chrome-import-group + .chrome-import-group { border-top: 1px solid #30363d; }
 .chrome-import-group-label { color: #8b949e; font-size: 12px; }
-.chrome-import-site { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; cursor: pointer; }
+.chrome-import-site { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; cursor: pointer; }
 .chrome-import-site[hidden] { display: none; }
 .chrome-import-site input { flex: none; margin: 3px 0 0; }
 .chrome-import-site-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .chrome-import-sub { color: #8b949e; font-size: 12px; }
 .chrome-import-caution { color: #d29922; font-size: 12px; font-weight: 600; }
 .chrome-import-failed { color: #f85149; font-size: 12px; }
-.chrome-import-empty { padding: 8px 12px; color: #8b949e; }
+.chrome-import-empty { color: #8b949e; }
+/* 枠の外に出す文は、左端を見出しに揃えるため、内側の余白を付けない。 */
+.chrome-import-list > .chrome-import-empty { padding: 14px 18px; }
 .chrome-import-empty[hidden] { display: none; }
 
 /* 確認と結果の一覧 */
@@ -4597,8 +4599,8 @@ body.pane-dragging * {
 }
 .chrome-import-confirm-list { max-height: 24vh; overflow-y: auto; }
 /* 高さの低いウィンドウでは、手順がスクロールせずに見えるよう一覧をさらに抑える。 */
-@media (height <= 700px) { .chrome-import-confirm-list { max-height: 96px; } }
-.chrome-import-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; }
+@media (height <= 700px) { .chrome-import-confirm-list { max-height: 76px; } }
+.chrome-import-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; }
 .chrome-import-row + .chrome-import-row { border-top: 1px solid #30363d; }
 .chrome-import-row button {
   flex: none;
@@ -4610,7 +4612,7 @@ body.pane-dragging * {
 }
 .chrome-import-steps { margin: 0; padding-left: 20px; }
 .chrome-import-row button:disabled { opacity: 0.6; cursor: default; }
-.chrome-import-limit { color: #f85149; font-size: 12px; }
+.chrome-import-limit { color: #f85149; font-size: 12px; overflow-wrap: anywhere; }
 .chrome-import-max { color: #d29922; font-size: 12px; }
 .chrome-import-site input:disabled,
 .chrome-import-site input:disabled + .chrome-import-site-text { opacity: 0.6; cursor: default; }

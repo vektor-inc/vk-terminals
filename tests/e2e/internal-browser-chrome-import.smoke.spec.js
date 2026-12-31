@@ -147,12 +147,16 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
     expect(await chips(app, false)).toEqual(['example.com previous=synthetic-chip']);
 
     // @step 「開く」を押す
+    const selectedTab = win.locator('.internal-browser-tablist [role="tab"][aria-selected="true"]');
+    const tabId = await selectedTab.getAttribute('data-tab-id');
+    expect(tabId).toBeTruthy();
     await dialog.getByRole('button', { name: 'example.com を開く' }).click();
     // @check 画面が閉じ、開いていたタブで、そのサイトが読み直される
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
       .some(contents => contents.getURL() === 'https://example.com/'))).toBe(true);
     await expect.poll(() => app.evaluate(() => global.__pageRequests)).toBe(2);
+    await expect(selectedTab).toHaveAttribute('data-tab-id', tabId);
   } finally {
     await close();
   }
@@ -203,6 +207,21 @@ test('狭いウィンドウでも取り込む画面が収まり、本文をス�
     const next = await dialog.getByRole('button', { name: '次へ' }).boundingBox();
     expect(next.y + next.height).toBeLessThanOrEqual(modal.y + modal.height);
     expect(await dialog.locator('.chrome-import-body').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+    // @check 一覧の枠の内側の余白は、サイトどうしの見た目の間隔以上で、見出し行と本体の左端は揃う
+    const spacing = await dialog.locator('.chrome-import-list').evaluate(list => {
+      const [first, second] = [...list.querySelectorAll('.chrome-import-site-text')];
+      const style = getComputedStyle(first);
+      // 文字の行の高さのうち、字面（文字の約 9 割）の外側は、見た目の間隔に含まれる。
+      const leading = parseFloat(style.lineHeight) - parseFloat(style.fontSize) * 0.9;
+      return {
+        inset: first.closest('label').querySelector('input').getBoundingClientRect().left - list.getBoundingClientRect().left - list.clientLeft,
+        gap: second.getBoundingClientRect().top - first.getBoundingClientRect().bottom + leading,
+      };
+    });
+    expect(spacing.inset).toBeGreaterThanOrEqual(spacing.gap);
+    const title = await dialog.getByRole('heading', { name: IMPORT_TITLE }).boundingBox();
+    const profile = await dialog.getByRole('combobox').boundingBox();
+    expect(profile.x).toBe(title.x);
   } finally {
     await close();
   }

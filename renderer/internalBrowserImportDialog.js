@@ -21,7 +21,7 @@ const KEY_RETRY = '取り込むには「もう一度取り込む」を押し、m
 const MESSAGES = {
   'chrome-not-found': `Chrome のデータが見つかりません。Chrome をインストールして一度起動してから、${RETRY}`,
   'no-profiles': `Chrome のプロファイルが見つかりません。Chrome を一度起動してから、${RETRY}`,
-  'profile-not-found': '選んだプロファイルが見つかりません。この画面を閉じて、開き直してください。',
+  'profile-not-found': '選んだプロファイルが見つかりません。プロファイルを選び直してください。',
   unreadable: `Chrome の保存ファイルを読めませんでした。Chrome を終了してから、${RETRY}`,
   unsupported: 'Chrome の保存形式にこのアプリが対応していないため、読み込めません。アプリを最新版に更新してください。',
   'key-denied': `キーチェーンの使用が許可されなかったため、取り込みを中止しました。${KEY_RETRY}`,
@@ -31,11 +31,15 @@ const MESSAGES = {
   'in-use': `別に起動しているアプリが、アプリ内ブラウザの保存データを使っています。そちらを終了してから、${RETRY}`,
   clearing: `ログイン情報の消去がまだ終わっていません。消去が終わってから、${RETRY}`,
   busy: `ほかの取り込みが進んでいます。終わってから、${RETRY}`,
-  'sites-changed': 'Chrome のサイトの一覧が変わりました。この画面を閉じて開き直し、サイトを選び直してください。',
+  'sites-changed': 'Chrome のサイトの一覧が変わりました。サイトを選び直してください。',
   cancelled: `取り込みを中止しました。${RETRY}`,
   restart: RESTART,
   storage: RESTART,
 };
+// 同じ画面で押し直しても直らない理由（アプリの更新や再起動が要る）。
+const NO_RETRY = new Set(['unsupported', 'restart', 'storage']);
+// macOS の確認の操作が原因の理由。理由の文面に、次に押すボタンを書いている。
+const KEY_REASONS = new Set(['key-denied', 'key-timeout']);
 const STATUSES = {
   imported: '取り込みました',
   failed: '取り込めませんでした。アプリ内の Cookie は変えていません',
@@ -98,7 +102,13 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
     header.append(title, closeButton);
     const body = element('div', 'chrome-import-body');
     const footer = element('div', 'confirm-actions chrome-import-actions');
-    modal.append(header, body, footer);
+    // 画面の切り替えと状態の変化を読み上げる。中身だけを差し替え、要素は残す。
+    const live = element('p', 'chrome-import-live');
+    live.setAttribute('role', 'status');
+    const announce = text => {
+      if (live.textContent !== text) live.textContent = text;
+    };
+    modal.append(header, body, footer, live);
     overlay.append(modal);
     document.body.append(overlay);
 
@@ -118,13 +128,19 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       open = false;
       if (shouldRestore && canRestoreFocus(restoreFocusElement)) restoreFocusElement.focus();
     };
-    const render = (heading, content, actions, focus) => {
+    const render = (heading, content, actions, focus, message = '') => {
+      announce(message);
       title.textContent = heading;
       body.replaceChildren(...content);
       body.scrollTop = 0;
       footer.replaceChildren(...actions);
       // 消した要素にあったフォーカスが外へ出ないようにする。
       if (releaseStarted) (focus || modal).focus();
+    };
+    // 非同期の読み込みの後は、利用者が別の要素へ移っていなければフォーカスを移す。
+    const moveFocus = target => {
+      const active = document.activeElement;
+      if (!active || active === document.body || active === modal) target.focus();
     };
     let releaseStarted = false;
 
@@ -150,17 +166,27 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       [cancelButton, nextButton], focus || profileSelect);
 
     // 一覧を読めなかったとき、サイトが無いときの表示。
-    const showListProblem = (reason, reload) => {
-      const retry = button('chrome-import-reload', 'もう一度読み込む', reload);
-      siteField.replaceChildren(notice('読み込めません', [messageFor(reason)], 'is-warning'), retry);
+    const showListProblem = (reason, reload, retried) => {
+      // 押したボタンは読み込み中の表示に置き換わるため、先にモーダル本体へフォーカスを移す。
+      const retry = reason === 'unsupported' ? null : button('chrome-import-reload', 'もう一度読み込む', () => {
+        modal.focus();
+        reload(true);
+      });
+      siteField.replaceChildren(notice('読み込めません', [messageFor(reason)], 'is-warning'), ...(retry ? [retry] : []));
       nextButton.disabled = true;
+      announce(`読み込めません。${messageFor(reason)}`);
+      if (retried) moveFocus(retry || cancelButton);
+    };
+    const showLoading = text => {
+      siteField.replaceChildren(element('p', 'chrome-import-loading', text));
+      announce(text);
     };
 
-    const buildSiteList = () => {
+    const buildSiteList = maxSites => {
       const heading = element('h3', 'chrome-import-heading', '取り込むサイト');
       const caution = notice('注意', [
         '銀行・メール・共通ログインのサイトは、アプリ内で使うものだけ選んでください。印は代表的なサイトにだけ付きます。',
-        '取り込んだログイン状態は、ペインで動く AI エージェントが使える可能性があります。',
+        '取り込んだログイン状態は、ペインで動く AI エージェントが使える可能性があります。AI に使われて困るサイトは選ばないでください。',
       ], 'is-warning');
       const search = element('input', 'chrome-import-search');
       search.type = 'search';
@@ -180,6 +206,9 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       });
       links.append(onlyButton, clearButton);
       status.append(count, links);
+      const limitText = `1 回に選べるのは ${maxSites} サイトまでです。ほかのサイトは、取り込んだ後にもう一度この画面を開いて、分けて取り込んでください。`;
+      const limitNote = element('p', 'chrome-import-max', limitText);
+      limitNote.hidden = true;
       const list = element('div', 'chrome-import-list');
       const rows = [];
       const groups = [['アプリ内ブラウザで開いているサイト', true], ['そのほかのサイト（名前順）', false]]
@@ -221,6 +250,11 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         clearButton.disabled = selected.size === 0;
         nextButton.textContent = selected.size ? `次へ（${selected.size} サイト）` : '次へ';
         nextButton.disabled = selected.size === 0;
+        // 上限に達したら、選んでいないサイトは選べないようにする。
+        const full = selected.size >= maxSites;
+        for (const row of rows) row.checkbox.disabled = full && !row.checkbox.checked;
+        if (full !== !limitNote.hidden) announce(full ? limitText : '');
+        limitNote.hidden = !full;
       };
       const filter = () => {
         const query = search.value.trim().toLowerCase();
@@ -230,44 +264,54 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         for (const group of groups) group.hidden = !rows.some(row => row.group === group && !row.node.hidden);
         empty.hidden = rows.some(row => !row.node.hidden);
         update();
+        if (!empty.hidden) announce(empty.textContent);
+        else if (live.textContent === empty.textContent) announce('');
       };
       search.addEventListener('input', filter);
-      siteField.replaceChildren(heading, caution, search, status, list);
+      siteField.replaceChildren(heading, caution, search, status, limitNote, list);
+      announce('サイトの一覧を読み込みました。');
       filter();
+      return search;
     };
 
-    const loadSites = async () => {
+    const loadSites = async retried => {
       const current = ++generation;
       selected = new Set();
       selectedOnly = false;
       sites = [];
-      siteField.replaceChildren(element('p', 'chrome-import-loading', 'サイトの一覧を読み込んでいます…'));
+      showLoading('サイトの一覧を読み込んでいます…');
       nextButton.textContent = '次へ';
       nextButton.disabled = true;
       let result;
       try { result = await invoke('internal-browser:chrome-sites', profileSelect.value); }
       catch (_) { result = null; }
       if (closed || current !== generation) return;
-      if (!result?.ok) return showListProblem(result?.reason, loadSites);
+      if (!result?.ok) {
+        // プロファイルが無い場合は、同じプロファイルを読み直さず、一覧から読み直す。
+        return showListProblem(result?.reason, result?.reason === 'profile-not-found' ? loadProfiles : loadSites, retried);
+      }
       sites = result.sites;
       if (!sites.length) {
-        siteField.replaceChildren(element('p', 'chrome-import-empty',
-          'このプロファイルには、取り込めるサイトがありません。別のプロファイルを選んでください。'));
+        const text = 'このプロファイルには、取り込めるサイトがありません。別のプロファイルを選んでください。';
+        siteField.replaceChildren(element('p', 'chrome-import-empty', text));
+        announce(text);
+        if (retried) moveFocus(profileSelect);
         return;
       }
-      buildSiteList();
+      const search = buildSiteList(result.maxSites ?? Infinity);
+      if (retried) moveFocus(search);
     };
-    profileSelect.addEventListener('change', loadSites);
+    profileSelect.addEventListener('change', () => loadSites());
 
-    const loadProfiles = async () => {
-      siteField.replaceChildren(element('p', 'chrome-import-loading', 'プロファイルを読み込んでいます…'));
+    const loadProfiles = async retried => {
+      showLoading('プロファイルを読み込んでいます…');
       profileField.hidden = true;
       nextButton.disabled = true;
       let result;
       try { result = await invoke('internal-browser:chrome-profiles'); }
       catch (_) { result = null; }
       if (closed) return;
-      if (!result?.ok) return showListProblem(result?.reason, loadProfiles);
+      if (!result?.ok) return showListProblem(result?.reason, loadProfiles, retried);
       profiles = result.profiles;
       profileSelect.replaceChildren(...profiles.map(({ id, name }) => {
         const option = element('option', '', name);
@@ -277,7 +321,7 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       profileField.hidden = false;
       // 読み直しのボタンが消えるときは、フォーカスをプロファイルの欄へ移す。
       if (!modal.contains(document.activeElement) || document.activeElement === modal) profileSelect.focus();
-      await loadSites();
+      await loadSites(retried);
     };
 
     // ─── 確認 ────────────────────────────────────────────────────────────
@@ -303,24 +347,30 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       const target = element('div', 'chrome-import-field');
       target.append(element('h3', 'chrome-import-heading', `${profile.name} から取り込む ${chosen.length} サイト`), list);
       let guide = null;
-      if (problem) {
-        guide = notice('中止しました', [messageFor(problem)], 'is-warning');
-        guide.setAttribute('role', 'alert');
-      }
+      if (problem) guide = notice('中止しました', [messageFor(problem)], 'is-warning');
+      // 一覧が古くなった理由では、取り込み直さずに読み直す。
+      const reload = { 'sites-changed': loadSites, 'profile-not-found': loadProfiles }[problem];
+      const reselect = () => {
+        showSelect(modal);
+        reload(true);
+      };
+      const runLabel = problem ? 'もう一度取り込む' : '取り込む';
       const steps = element('ol', 'chrome-import-steps');
       steps.append(element('li', '', 'Mac のログインパスワードを入力します'),
         element('li', '', '「常に許可」ではなく「許可」を押します'));
       const keychain = element('div', 'chrome-import-field');
       keychain.append(element('h3', 'chrome-import-heading', 'このあと macOS の確認が出ます'),
+        element('p', '', `「${runLabel}」を押すと内容をもう一度確認し、そのあと macOS の確認が出ます。`),
         element('p', '', 'Chrome の Cookie を読むため、macOS がキーチェーンの「Chrome Safe Storage」を使ってよいか確認します。'),
         steps,
         element('p', 'chrome-import-sub', '入力したパスワードは macOS が受け取り、VK Terminals には渡りません。'));
 
-      const backButton = button('confirm-cancel', '戻る', () => showSelect(nextButton));
-      const runButton = button('chrome-import-primary', problem ? 'もう一度取り込む' : '取り込む', async () => {
+      const backButton = button('confirm-cancel', '戻る', () => (reload ? reselect() : showSelect(nextButton)));
+      const runButton = button('chrome-import-primary', runLabel, async () => {
         running = true;
         backButton.disabled = runButton.disabled = closeButton.disabled = true;
         runButton.textContent = '取り込んでいます…';
+        announce('取り込んでいます…');
         // 無効にしたボタンからフォーカスが外れないよう、モーダル本体へ移す。
         modal.focus();
         let result;
@@ -334,8 +384,17 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         // main の確認で取りやめたときは、何も知らせずに確認の画面へ戻る。
         showConfirm(result?.reason === 'declined' ? '' : (result?.reason || 'failed'));
       });
-      // 理由の知らせは中止したときだけ出し、拒否の画面では手順より先に理由を読めるようにする。
-      render('取り込む内容の確認', problem ? [guide, target] : [target, keychain], [backButton, runButton], backButton);
+      let primary = runButton;
+      if (reload) {
+        primary = button('chrome-import-primary',
+          problem === 'sites-changed' ? 'サイトを選び直す' : 'プロファイルを選び直す', reselect);
+      } else if (NO_RETRY.has(problem)) primary = null;
+      // 理由の知らせは中止したときだけ出し、手順より先に読めるようにする。
+      // 鍵の確認が原因の場合は、理由の文面に次の操作があるため、手順の区画を重ねない。
+      const content = [guide, target, primary === runButton && !KEY_REASONS.has(problem) ? keychain : null].filter(Boolean);
+      const heading = '取り込む内容の確認';
+      render(heading, content, [backButton, primary].filter(Boolean), backButton,
+        problem ? `中止しました。${messageFor(problem)}` : heading);
     };
 
     // ─── 結果 ────────────────────────────────────────────────────────────
@@ -373,14 +432,16 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       }));
       const summaryBlock = element('div', 'chrome-import-field');
       summaryBlock.append(element('h3', 'chrome-import-heading', summary), list, limit,
+        ...(rest ? [element('p', 'chrome-import-sub', '取り込めなかったサイトは、もう一度取り込むか、アプリ内でログインしてください。')] : []),
         element('p', 'chrome-import-sub', '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。'));
       const logout = notice('補足', [
         'サイトのログアウトを使うと、Chrome もログアウトすることがあります。アプリ内だけログアウトするには、タブの行の「⋯」から「アプリ内ブラウザのログイン情報を消す」を選んでください。',
       ]);
       const done = button('confirm-cancel', '閉じる', close);
       const content = [summaryBlock, logout];
-      if (restart) content.unshift(notice('注意', [`アプリ内ブラウザのページを開くには、アプリを再起動してください。`], 'is-warning'));
-      render('取り込みの結果', content, [done], done);
+      const restartText = 'アプリ内ブラウザのページを開くには、アプリを再起動してください。';
+      if (restart) content.unshift(notice('注意', [restartText], 'is-warning'));
+      render('取り込みの結果', content, [done], done, `取り込みの結果。${summary}${restart ? restartText : ''}`);
     };
 
     overlay.addEventListener('mousedown', event => {

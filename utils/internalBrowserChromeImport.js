@@ -7,10 +7,10 @@ const { toSetCookieParams } = require('./internalBrowserData');
 const {
   createChromeCookieReader, deriveCookieKey, toCookie, isKnownEncryption, ChromeReadError,
 } = require('./chromeCookieReader');
-const { siteOfHost, cautionOfSite } = require('./siteDomain');
+const { siteOfHost, cautionOfSite, CAUTION_LABELS } = require('./siteDomain');
 
-// 1 回に選べるサイトの数の上限（画面側の値を信用しないための上限）。
-const MAX_SITES = 5000;
+// 1 回に選べるサイトの数の上限。実行の直前の OS 標準の確認に、全サイトの名前を出せる数にする。
+const MAX_SITES = 20;
 
 // 置き換えるのは、区切り（CHIPS）の無い Cookie だけ。区切りのある Cookie は消さず、書き換えない。
 const isReplaceable = cookie => !cookie.partitionKey && !cookie.partitionKeyOpaque;
@@ -24,6 +24,7 @@ async function siteCookies(send, site) {
   return cookies.filter(cookie => isReplaceable(cookie) && siteOfHost(cookie.domain) === site);
 }
 
+// partitionKey を渡さない削除は、区切りの無い Cookie だけを消す（Electron 44 の実物で確認。CHIPS は残る）。
 async function removeCookies(send, cookies) {
   for (const { name, domain, path } of cookies) await send('Network.deleteCookies', { name, domain, path });
 }
@@ -52,33 +53,53 @@ function isRestored(current, saved) {
  * @param {Function} send CDP の呼び出し
  * @param {string} site
  * @param {object[]} cookies 取り込む Cookie（同じ名前・ドメイン・パスは 1 件）
- * @returns {Promise<'imported'|'failed'|'restore-failed'>} failed は元のまま、restore-failed は元に戻せたと確かめられない
+ * @returns {Promise<'imported'|'no-cookies'|'failed'|'restore-failed'>} no-cookies と failed は元のまま、
+ *   restore-failed は元に戻せたと確かめられない
  */
 async function replaceSiteCookies(send, site, cookies) {
   let saved;
   try { saved = await siteCookies(send, site); }
   catch (_) { return 'failed'; }
+  // 登録する予定は削除の直前に確定する。有効なものが無ければ、今の Cookie に触れない。
+  const planned = cookies.filter(isAlive);
+  if (!planned.length) return 'no-cookies';
   try {
     await removeCookies(send, saved);
     // 消し残すと、別のアカウントの Cookie が混ざる。
     if ((await siteCookies(send, site)).length) throw new Error('cookie not removed');
-    await addCookies(send, cookies);
+    await addCookies(send, planned);
     const current = await siteCookies(send, site);
-    // 登録は成功を返しても保存されないことがある。読み戻して、実際に入ったものだけを数える。
-    const missing = cookies.filter(cookie => isAlive(cookie)
-      && !current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
+    // 登録は成功を返しても保存されないことがある。読み戻して、予定の全件が入ったことを確かめる。
+    // 途中で期限が切れて欠けた場合も、元に戻す。
+    const missing = planned.filter(cookie => !current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
     if (missing.length) throw new Error('cookie missing');
     return 'imported';
   } catch (_) {
     try {
       await removeCookies(send, await siteCookies(send, site));
       await addCookies(send, saved.filter(isAlive));
-      const restored = await siteCookies(send, site);
-      return saved.filter(isAlive).every(cookie => isRestored(restored, cookie)) ? 'failed' : 'restore-failed';
+      // 件数もそろえる。取り込み途中の Cookie が残っていれば、元に戻せたことにしない。
+      const restored = (await siteCookies(send, site)).filter(isAlive);
+      const originals = saved.filter(isAlive);
+      return restored.length === originals.length && originals.every(cookie => isRestored(restored, cookie))
+        ? 'failed' : 'restore-failed';
     } catch (_error) {
       return 'restore-failed';
     }
   }
+}
+
+/**
+ * 実行の直前の確認に出す本文。全サイトの名前を、注意の印が付くサイトを先頭にして 1 行ずつ並べる。
+ *
+ * @param {string[]} sites
+ * @returns {string}
+ */
+function buildConfirmDetail(sites) {
+  const listed = sites.map(site => ({ site, kind: cautionOfSite(site) }))
+    .sort((a, b) => Boolean(b.kind) - Boolean(a.kind) || (a.site < b.site ? -1 : 1))
+    .map(({ site, kind }) => (kind ? `${site}（${CAUTION_LABELS[kind]}）` : site));
+  return [...listed, '', 'アプリ内ブラウザにある同じサイトの Cookie は置き換わります。'].join('\n');
 }
 
 // 選んだサイトの行を復号する。復号できない Cookie があるサイトは、何も書き換えずに失敗にする。
@@ -153,7 +174,7 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
       const sites = names.map(site => ({
         site, caution: cautionOfSite(site), inApp: inApp.has(site), open: open.has(site),
       })).sort((a, b) => b.open - a.open || (a.site < b.site ? -1 : 1));
-      return { ok: true, sites };
+      return { ok: true, sites, maxSites: MAX_SITES };
     } catch (error) { return failure(error); }
   }
 
@@ -202,7 +223,7 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
       // 画面からの名前は、確認の文面に出す前に Chrome 側の一覧と照合する。
       const known = new Set(await reader.listSites(profileId));
       if (!selected.every(site => known.has(site))) return { ok: false, reason: 'sites-changed' };
-      if (await confirm({ profileName: profile.name, sites: selected }) !== true) {
+      if (await confirm({ profileName: profile.name, sites: [...selected] }) !== true) {
         return { ok: false, reason: 'declined' };
       }
       if (job.signal.aborted) return { ok: false, reason: 'cancelled' };
@@ -227,4 +248,4 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
   return { listProfiles, listSites, run };
 }
 
-module.exports = { createChromeImport, replaceSiteCookies };
+module.exports = { createChromeImport, replaceSiteCookies, buildConfirmDetail, MAX_SITES };

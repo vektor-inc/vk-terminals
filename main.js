@@ -16,8 +16,9 @@ const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
 const { createInternalBrowserData, canEncrypt, STORAGE_LOCK_FILE } = require('./utils/internalBrowserData');
 const { buildInternalBrowserMenuTemplate } = require('./utils/internalBrowserMenu');
-const { createChromeImport } = require('./utils/internalBrowserChromeImport');
+const { createChromeImport, buildConfirmDetail } = require('./utils/internalBrowserChromeImport');
 const { resolveChromeImportSources } = require('./utils/chromeImportSources');
+const { drainForExit } = require('./utils/exitDrain');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
@@ -105,13 +106,11 @@ function getChromeImport() {
 // 画面の操作とは別に、実行の直前に OS 標準の確認を出す。
 async function confirmChromeImport({ profileName, sites }) {
   if (!win || win.isDestroyed()) return false;
-  const listed = sites.slice(0, 10);
-  if (sites.length > listed.length) listed.push(`ほか ${sites.length - listed.length} サイト`);
   const { response } = await dialog.showMessageBox(win, {
     type: 'warning',
     title: 'Chrome のログイン状態を取り込む',
     message: `${profileName} から ${sites.length} サイトのログイン状態を取り込みますか？`,
-    detail: [...listed, '', 'アプリ内ブラウザにある同じサイトの Cookie は置き換わります。'].join('\n'),
+    detail: buildConfirmDetail(sites),
     buttons: ['取り込む', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
@@ -4914,14 +4913,17 @@ ipcMain.handle('resident-room:delete', async (event, threadId) => {
   return result;
 });
 // 終了・再起動のときは、相談ルームの受け付け済みの保存（ワーカーで行う）と、始めた配達の結果の保存がすべて終わるのを待つ（最長 5 秒）。
-// Chrome からの取り込みで書き換え中の Cookie も、同じ待ちで扱う。
+// Chrome からの取り込みは中止し、書き換え中のサイトが確定するか元に戻るまで、上限を付けずに待つ（issue #848）。
 // 通常の終了（before-quit）・設定や更新後の再起動（restartApplication）・組み込みのホストの終了前の入口（embedded.js の prepareForExit）が、同じ待ち処理を使う。
 // 相談ルームの終了手続き（close）は 1 回だけ行い、同じ Promise を共有する。OS が終了の待ちを許さない経路（Windows の OS 終了など）は、保存済みの sending を次の起動で unconfirmed にして扱う。
 const RESIDENT_ROOM_DRAIN_LIMIT_MS = 5000;
 function drainResidentRoom() {
-  const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
-  // Chrome からの取り込みは中止し、書き換え中のサイトが終わるのを待つ（issue #848）。
-  return Promise.race([Promise.all([residentRoom.close(), residentPaneWatch.close(), internalBrowserData.stopImport()]), limit]).catch(error => console.error('Resident room close:', error.message));
+  return drainForExit({
+    limited: () => Promise.all([residentRoom.close(), residentPaneWatch.close()]),
+    unlimited: () => internalBrowserData.stopImport(),
+    limitMs: RESIDENT_ROOM_DRAIN_LIMIT_MS,
+    onError: error => console.error('Resident room close:', error.message),
+  });
 }
 require('./utils/runtimeOptions').setExitPreparer(() => drainResidentRoom().finally(saveStopRecordsBeforeExit));
 let residentRoomDrained = false;

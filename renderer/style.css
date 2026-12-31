@@ -4449,6 +4449,7 @@ body.pane-dragging * {
 /* ─── Chrome のログイン状態を取り込む画面（issue #848）──────────────────────
  * 見出しとボタンは固定し、本文だけをスクロールする。 */
 .chrome-import-modal {
+  color-scheme: dark;
   width: min(560px, calc(100vw - 48px));
   display: flex;
   flex-direction: column;
@@ -4607,6 +4608,19 @@ body.pane-dragging * {
 .chrome-import-steps { margin: 0; padding-left: 20px; }
 .chrome-import-row button:disabled { opacity: 0.6; cursor: default; }
 .chrome-import-limit { color: #f85149; font-size: 12px; }
+.chrome-import-max { color: #d29922; font-size: 12px; }
+.chrome-import-site input:disabled,
+.chrome-import-site input:disabled + .chrome-import-site-text { opacity: 0.6; cursor: default; }
+.chrome-import-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 /* 内側の余白は、本文とボタンの間以上にする（本文の margin を広げるときは合わせて見直す）。 */
 .confirm-start-task-modal {

@@ -207,8 +207,174 @@ test('Chrome が無い・読めないときは理由と読み直しを出し、�
     const { text, button, click, $ } = setup({ profiles });
     await settle();
     assert.match(text(), expected);
-    assert.ok(button('もう一度読み込む'));
+    // 未対応の形式は、読み直しても直らないためボタンを出さない。
+    assert.equal(Boolean(button('もう一度読み込む')), profiles.reason !== 'unsupported');
     await click('キャンセル');
     assert.equal($('.confirm-overlay'), null);
   }
+});
+
+// 画面の切り替えと状態の変化は、常に残る 1 つの要素で読み上げる。
+const spoken = $ => $('[role=status]').textContent;
+
+test('読み込み・絞り込み 0 件・確認・取り込み中・結果を読み上げる', async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const { window, $, check, click, button } = setup({ imports: [pending] });
+  const live = $('[role=status]');
+  assert.match(spoken($), /読み込んでいます/);
+  await settle();
+  assert.equal(spoken($), 'サイトの一覧を読み込みました。');
+  const search = $('.chrome-import-search');
+  const type = value => { search.value = value; search.dispatchEvent(new window.Event('input')); };
+  type('zzz');
+  assert.equal(spoken($), '一致するサイトがありません。');
+  type('');
+  assert.equal(spoken($), '');
+  await check('example.com');
+  await click('次へ（1 サイト）');
+  assert.equal(spoken($), '取り込む内容の確認');
+  button('取り込む').click();
+  assert.equal(spoken($), '取り込んでいます…');
+  release(result({ 'example.com': 'imported' }));
+  await settle();
+  assert.equal(spoken($), '取り込みの結果。1 サイトを取り込みました。');
+  assert.equal($('[role=status]'), live);
+});
+
+test('読めないときと 0 件のときも読み上げる', async () => {
+  for (const [sites, expected] of [
+    [{ ok: false, reason: 'unreadable' }, /^読み込めません。Chrome の保存ファイルを読めませんでした/],
+    [{ ok: true, sites: [] }, /取り込めるサイトがありません/],
+  ]) {
+    const { $ } = setup({ sites: [sites] });
+    await settle();
+    assert.match(spoken($), expected);
+  }
+});
+
+test('「もう一度読み込む」の後は、成功なら検索欄、また失敗なら新しいボタンへフォーカスを移す', async () => {
+  const failed = { ok: false, reason: 'unreadable' };
+  const { document, $, click, button } = setup({ sites: [failed, failed, SITES] });
+  await settle();
+  const first = button('もう一度読み込む');
+  first.focus();
+  await click('もう一度読み込む');
+  assert.notEqual(button('もう一度読み込む'), first);
+  assert.equal(document.activeElement, button('もう一度読み込む'));
+  await click('もう一度読み込む');
+  assert.equal(document.activeElement, $('.chrome-import-search'));
+});
+
+test('プロファイルの読み直しの後も、フォーカスは画面の中の次の操作先へ移る', async () => {
+  const { document, $, click, button } = setup({ profiles: { ok: false, reason: 'unreadable' } });
+  await settle();
+  await click('もう一度読み込む');
+  assert.equal(document.activeElement, button('もう一度読み込む'));
+  assert.ok($('.chrome-import-modal').contains(document.activeElement));
+});
+
+test('一覧の段階でプロファイルが無くなっていたら、プロファイルの一覧から読み直す', async () => {
+  const { document, $, calls, click } = setup({ sites: [{ ok: false, reason: 'profile-not-found' }, SITES] });
+  await settle();
+  calls.length = 0;
+  await click('もう一度読み込む');
+  assert.deepEqual(calls.map(([channel]) => channel),
+    ['internal-browser:chrome-profiles', 'internal-browser:chrome-sites']);
+  assert.ok($('select').contains(document.activeElement) || document.activeElement === $('.chrome-import-search'));
+});
+
+const failImport = async reason => {
+  const context = setup({ imports: [{ ok: false, reason }] });
+  await settle();
+  await context.check('example.com');
+  await context.click('次へ（1 サイト）');
+  await context.click('取り込む');
+  return context;
+};
+const primaries = $ => [...$('.chrome-import-actions').querySelectorAll('.chrome-import-primary')].map(node => node.textContent);
+
+test('一覧が古くなった失敗では、取り込み直さずに読み直して選び直す', async () => {
+  for (const [reason, label, channels] of [
+    ['sites-changed', 'サイトを選び直す', ['internal-browser:chrome-sites']],
+    ['profile-not-found', 'プロファイルを選び直す', ['internal-browser:chrome-profiles', 'internal-browser:chrome-sites']],
+  ]) {
+    for (const pressed of [label, '戻る']) {
+      const { $, calls, click, boxes, document } = await failImport(reason);
+      assert.deepEqual(primaries($), [label], reason);
+      calls.length = 0;
+      await click(pressed);
+      assert.deepEqual(calls.map(([channel]) => channel), channels, `${reason} ${pressed}`);
+      assert.equal(boxes().some(box => box.checked), false);
+      assert.ok($('.chrome-import-modal').contains(document.activeElement));
+    }
+  }
+});
+
+test('押し直しても直らない失敗では、主ボタンも macOS の確認の手順も出さない', async () => {
+  for (const reason of ['unsupported', 'restart', 'storage']) {
+    const { $, button, text } = await failImport(reason);
+    assert.deepEqual(primaries($), [], reason);
+    assert.ok(button('戻る'));
+    assert.doesNotMatch(text(), /このあと macOS の確認が出ます/);
+  }
+});
+
+test('鍵以外の理由で中止した場合は、macOS の確認の手順を残す', async () => {
+  for (const reason of ['unreadable', 'in-use', 'busy', 'clearing', 'cancelled', 'failed']) {
+    const { text, $ } = await failImport(reason);
+    assert.match(text(), /「常に許可」ではなく「許可」を押します/, reason);
+    assert.match(text(), /「もう一度取り込む」を押すと内容をもう一度確認し、そのあと macOS の確認が出ます。/);
+    assert.match(spoken($), /^中止しました。/);
+  }
+  for (const reason of ['key-denied', 'key-timeout']) {
+    const { text } = await failImport(reason);
+    assert.doesNotMatch(text(), /このあと macOS の確認が出ます/, reason);
+  }
+});
+
+test('確認の画面は、アプリの確認の後に macOS の確認が出ることを伝える', async () => {
+  const { check, click, text } = setup();
+  await settle();
+  await check('example.com');
+  await click('次へ（1 サイト）');
+  assert.match(text(), /「取り込む」を押すと内容をもう一度確認し、そのあと macOS の確認が出ます。/);
+});
+
+test('失敗があるときだけ、次の行動を添える', async () => {
+  for (const status of ['imported', 'failed']) {
+    const { check, click, text } = setup({ imports: [result({ 'example.com': status })] });
+    await settle();
+    await check('example.com');
+    await click('次へ（1 サイト）');
+    await click('取り込む');
+    assert.equal(text().includes('取り込めなかったサイトは、もう一度取り込むか、アプリ内でログインしてください。'), status === 'failed');
+  }
+});
+
+test('AI エージェントの注意には、選ばないでほしいサイトを続ける', async () => {
+  const { text } = setup();
+  await settle();
+  assert.match(text(), /AI エージェントが使える可能性があります。AI に使われて困るサイトは選ばないでください。/);
+});
+
+test('上限に達したら、分けて取り込むことを表示して読み上げ、ほかのサイトは選べない', async () => {
+  const { $, check, boxes, click, text } = setup({ sites: [{ ...SITES, maxSites: 2 }] });
+  await settle();
+  const note = $('.chrome-import-max');
+  assert.equal(note.hidden, true);
+  await check('example.com', 'google.com');
+  assert.equal(note.hidden, false);
+  assert.match(note.textContent, /2 サイトまで.*分けて取り込んでください/);
+  assert.equal(spoken($), note.textContent);
+  assert.deepEqual(boxes().map(box => box.disabled), [true, false, false]);
+  await check('google.com');
+  assert.equal(note.hidden, true);
+  assert.equal(spoken($), '');
+  assert.deepEqual(boxes().map(box => box.disabled), [false, false, false]);
+  await check('google.com');
+  await click('選択を解除');
+  assert.equal(note.hidden, true);
+  assert.deepEqual(boxes().map(box => box.disabled), [false, false, false]);
+  assert.doesNotMatch(text(), /undefined/);
 });

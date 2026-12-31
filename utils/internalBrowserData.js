@@ -629,7 +629,10 @@ function createInternalBrowserData({
     // 書き換える前に送った通信の応答が、取り込んだ Cookie を上書きしないようにする。
     for (const id of inFlight) stale.add(id);
     update();
-    try { return { value: await runImport(work) }; }
+    const written = runImport(work);
+    // 終了は、ここから先（書き換え）だけを待つ。
+    job.writing = written.catch(() => {});
+    try { return { value: await written }; }
     finally {
       importing = false;
       leaveStorage();
@@ -655,6 +658,7 @@ function createInternalBrowserData({
       controller,
       signal: controller.signal,
       replacing: null,
+      writing: null,
       replace(work) {
         const result = replaceCookies(job, work);
         job.replacing = result.catch(() => {});
@@ -667,10 +671,12 @@ function createInternalBrowserData({
   }
 
   // 終了の直前に呼ぶ。新しい取り込みを受け付けず、書き換え中のサイトが終わるのを待つ。
+  // 書き換える前の待ち（確認・鍵・保存し直し）は、中止で何も書き換えないため待たない。
+  // 書き換えの命令はすべて打ち切りがあり、応答が無ければ残りのサイトをやめるので、有限の時間で終わる。
   function stopImport() {
     quitting = true;
     importJob?.controller.abort();
-    return Promise.resolve(importJob?.replacing);
+    return Promise.resolve(importJob?.writing);
   }
 
   async function runClear(run) {

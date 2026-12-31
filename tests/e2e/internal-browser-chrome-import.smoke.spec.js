@@ -66,11 +66,36 @@ const cookieKeys = app => app.evaluate(async ({ session }, partition) => (
   (await session.fromPartition(partition).cookies.get({})).map(cookie => `${cookie.domain} ${cookie.name}`).sort()
 ), PARTITION);
 
+// モーダルの名前は段階の見出しで変わるため、段階をまたいで同じ要素を指す Locator を返し、段階は見出しで確かめる。
+const heading = (dialog, name) => dialog.getByRole('heading', { name, exact: true });
 async function openImport(win) {
   await win.locator('#internal-browser-toggle').click();
   await win.getByRole('button', { name: MENU_NAME }).click();
-  return win.getByRole('dialog', { name: IMPORT_TITLE });
+  const dialog = win.locator('.chrome-import-modal');
+  await expect(heading(dialog, IMPORT_TITLE)).toBeVisible();
+  return dialog;
 }
+
+// 区切り（CHIPS）のある Cookie を、アプリ内の previous と同じ名前・ドメイン・パスで登録し、区切りのあるものの値を返す。
+const chips = (app, seed) => app.evaluate(async ({ WebContentsView }, { partition, seed }) => {
+  const view = new WebContentsView({ webPreferences: { partition } });
+  const contents = view.webContents;
+  try {
+    await contents.loadURL('about:blank');
+    contents.debugger.attach('1.3');
+    if (seed) {
+      await contents.debugger.sendCommand('Network.setCookie', {
+        url: 'https://example.com/', name: 'previous', value: 'synthetic-chip', path: '/', secure: true, sameSite: 'None',
+        expires: Math.floor(Date.now() / 1000) + 3600,
+        partitionKey: { topLevelSite: 'https://top.example', hasCrossSiteAncestor: true },
+      });
+    }
+    const { cookies } = await contents.debugger.sendCommand('Network.getAllCookies');
+    return cookies.filter(cookie => cookie.partitionKey).map(cookie => `${cookie.domain} ${cookie.name}=${cookie.value}`);
+  } finally {
+    contents.close();
+  }
+}, { partition: PARTITION, seed });
 
 // @title 「⋯」から選んだサイトだけを取り込み、「開く」でそのサイトを開ける
 test('「⋯」から選んだサイトだけを Chrome から取り込み、「開く」でそのサイトを開ける', async () => {
@@ -78,9 +103,9 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
   const { app, win, close } = await start();
   try {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    expect(await chips(app, true)).toEqual(['example.com previous=synthetic-chip']);
     // @step アプリ内ブラウザの「⋯」から取り込む画面を開く
     const dialog = await openImport(win);
-    await expect(dialog).toBeVisible();
     // @check メニューは「取り込む」「消す」の順で、どのサイトも選ばれていない
     expect(await app.evaluate(() => global.__menuLabels))
       .toEqual(['Chrome のログイン状態を取り込む…', 'アプリ内ブラウザのログイン情報を消す…']);
@@ -94,6 +119,7 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
     await dialog.getByRole('checkbox', { name: /google\.com/ }).check();
     await dialog.getByRole('button', { name: '次へ（2 サイト）' }).click();
     // @check 置き換わるサイトと、macOS の確認の手順が出る
+    await expect(heading(dialog, '取り込む内容の確認')).toBeVisible();
     await expect(dialog).toContainText('アプリ内の今のログイン状態は置き換わります');
     await expect(dialog).toContainText('「常に許可」ではなく「許可」を押します');
 
@@ -102,13 +128,15 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
     // @check OS 標準の確認が 1 回出て、結果の画面になる
     await expect(dialog).toContainText('2 サイトを取り込みました。', { timeout: 30_000 });
     expect(await app.evaluate(() => global.__confirms.length)).toBe(1);
-    // @check 選んだサイトは置き換わり、選ばないサイトは入らない
-    expect(await cookieKeys(app)).toEqual(['.google.com sid', 'login.example.com session']);
+    await expect(heading(dialog, '取り込みの結果')).toBeVisible();
+    // @check 選んだサイトは置き換わり、選ばないサイトは入らない。区切りのある Cookie は残る
+    expect(await cookieKeys(app)).toEqual(['.google.com sid', 'example.com previous', 'login.example.com session']);
+    expect(await chips(app, false)).toEqual(['example.com previous=synthetic-chip']);
 
     // @step 「開く」を押す
     await dialog.getByRole('button', { name: 'example.com を開く' }).click();
     // @check 画面が閉じ、そのサイトがアプリ内ブラウザで開く
-    await expect(dialog).toBeHidden();
+    await expect(dialog).toHaveCount(0);
     await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
       .some(contents => contents.getURL() === 'https://example.com/'))).toBe(true);
   } finally {
@@ -128,7 +156,8 @@ test('macOS の確認を拒否すると理由を出して何も変えず、も�
     await dialog.getByRole('button', { name: '次へ（1 サイト）' }).click();
     await dialog.getByRole('button', { name: '取り込む', exact: true }).click();
     // @check 中止の理由とやり直し方が出て、Cookie は変わらない
-    await expect(dialog.getByRole('alert')).toContainText('キーチェーンの使用が許可されなかったため、取り込みを中止しました。');
+    await expect(heading(dialog, '取り込む内容の確認')).toBeVisible();
+    await expect(dialog.getByRole('status')).toContainText('キーチェーンの使用が許可されなかったため、取り込みを中止しました。');
     expect(await cookieKeys(app)).toEqual(['example.com previous']);
 
     // @step 許可した状態にして、もう一度取り込む

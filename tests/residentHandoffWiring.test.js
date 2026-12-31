@@ -226,6 +226,7 @@ test('配線: 相談ルームの終了の待ちは、通常の終了・再起動
   const path = require('node:path');
   const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
   assert.match(main, /function drainResidentRoom\(\)/);
+  assert.match(main, /unlimited: \(\) => internalBrowserData\.stopImport\(\),/, '取り込みは、上限を付けずに待つ');
   assert.match(main, /drainRoom: \(\) => drainResidentRoom\(\)/, '設定・自己更新からの再起動');
   assert.match(main, /setExitPreparer\(\(\) => drainResidentRoom\(\)\.finally\(saveStopRecordsBeforeExit\)\)/, '組み込みのホストの入口');
   assert.match(main, /drainResidentRoom\(\)\.finally\(\(\) => \{ residentRoomDrained = true; app\.quit\(\); \}\)/, '通常の終了');

@@ -22,16 +22,22 @@ function siteOfHost(host) {
 const CAUTION_SITES = {
   sso: [
     'google.com', 'microsoftonline.com', 'microsoft.com', 'live.com', 'apple.com', 'github.com', 'facebook.com',
-    'okta.com', 'onelogin.com', 'auth0.com',
+    'okta.com', 'onelogin.com', 'auth0.com', 'google.co.jp', 'youtube.com',
   ],
-  mail: ['outlook.com', 'office.com', 'office365.com', 'yahoo.co.jp', 'yahoo.com', 'icloud.com', 'proton.me', 'zoho.com'],
+  mail: [
+    'outlook.com', 'office.com', 'office365.com', 'yahoo.co.jp', 'yahoo.com', 'icloud.com', 'proton.me', 'zoho.com',
+    'cloud.microsoft',
+  ],
   bank: [
     'mufg.jp', 'smbc.co.jp', 'mizuhobank.co.jp', 'resonabank.co.jp', 'japanpost.jp', 'rakuten-bank.co.jp',
     'netbk.co.jp', 'sonybank.co.jp', 'paypay-bank.co.jp', 'sbisec.co.jp', 'rakuten-sec.co.jp', 'monex.co.jp',
     'smbc-card.com', 'rakuten-card.co.jp', 'jcb.co.jp', 'saisoncard.co.jp', 'paypay.ne.jp', 'paypal.com',
-    'stripe.com', 'wise.com',
+    'stripe.com', 'wise.com', 'amazon.co.jp', 'amazon.com', 'rakuten.co.jp', 'jibunbank.co.jp', 'aeon.co.jp',
+    'americanexpress.com', 'matsui.co.jp', 'nomura.co.jp',
   ],
 };
+
+const CAUTION_LABELS = { sso: '共通ログイン', mail: 'メール', bank: '銀行・決済' };
 
 /**
  * 注意の印の種類を返す。
@@ -43,4 +49,4 @@ function cautionOfSite(site) {
   return Object.keys(CAUTION_SITES).find(kind => CAUTION_SITES[kind].includes(site)) || null;
 }
 
-module.exports = { siteOfHost, cautionOfSite };
+module.exports = { siteOfHost, cautionOfSite, CAUTION_LABELS };

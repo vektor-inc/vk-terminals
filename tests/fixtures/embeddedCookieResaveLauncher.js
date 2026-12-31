@@ -26,6 +26,7 @@ require(path.join(repoRoot, 'embedded')).start({
   appTitle: 'VK Orchestrator',
   resourceRoot: repoRoot,
   selfUpdate: false,
-  singleInstance: false,
+  // 保存し直しは二重起動を止める指定が必要。ロックは保存領域（一時フォルダ）ごと。
+  singleInstance: true,
   internalBrowserCookieEncryption: process.env.VK_TEST_RESAVE === '1',
 });

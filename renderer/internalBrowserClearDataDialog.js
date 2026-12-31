@@ -8,39 +8,47 @@
   }
 })(typeof self !== 'undefined' ? self : this, function () {
 
+const CLEAR_ACTION = ['confirm-clear-data', 'すべて消す'];
+// message は、ページを閉じたタブがあるかで変わる。action が無い画面は「閉じる」だけにする。
 const VIEWS = {
   confirm: {
-    message: [
+    message: () => [
       'すべてのサイトの Cookie と保存データ（ログイン状態や設定など）を消します。',
       'アプリ内ブラウザだけがログアウトします。Chrome のログイン状態は変わりません。',
       'GitHub など、アプリ内ブラウザで直接ログインしたサイトもログアウトします。',
+      '開いているタブは、消した後に自動で読み込み直します。入力中の内容は失われます。',
     ],
     cancel: 'キャンセル',
-    action: ['clear', 'confirm-clear-data', 'すべて消す'],
+    action: CLEAR_ACTION,
   },
   done: {
-    message: [
-      'ログイン情報を消しました。',
-      '開いているタブは、再読み込みするまで前の表示のままです。再読み込みすると、入力中の内容は失われます。',
-    ],
+    message: reloaded => [reloaded ? 'ログイン情報を消し、開いていたタブを読み込み直しました。' : 'ログイン情報を消しました。'],
     cancel: '閉じる',
-    action: ['reload', 'confirm-start-task', '開いているタブを再読み込み'],
   },
   failed: {
-    message: [
+    message: reloaded => [
       'ログイン情報を消せなかった可能性があります。',
+      ...(reloaded ? ['開いていたタブは読み込み直しました。'] : []),
       'もう一度「すべて消す」を押してください。繰り返し失敗する場合は、アプリを再起動してから消してください。',
     ],
     cancel: '閉じる',
-    action: ['clear', 'confirm-clear-data', 'すべて消す'],
+    action: CLEAR_ACTION,
   },
   pending: {
-    message: [
+    message: closed => [
       '消去がまだ終わっていません。',
-      'しばらく待ってから、もう一度「すべて消す」を押してください。この表示が続く場合は、アプリを再起動してから消してください。',
+      ...(closed ? ['開いていたタブは、消去が終わると読み込み直します。'] : []),
+      'しばらく待ってから、もう一度「すべて消す」を押してください。',
     ],
     cancel: '閉じる',
-    action: ['clear', 'confirm-clear-data', 'すべて消す'],
+    action: CLEAR_ACTION,
+  },
+  restart: {
+    message: () => [
+      'ログイン情報を消せなかった可能性があります。',
+      'アプリを再起動してから、もう一度消してください。',
+    ],
+    cancel: '閉じる',
   },
 };
 
@@ -104,12 +112,13 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       open = false;
       if (shouldRestore && canRestoreFocus(restoreFocusElement)) restoreFocusElement.focus();
     };
-    const show = name => {
+    const show = (name, tabs = 0) => {
       const view = VIEWS[name];
-      message.replaceChildren(...view.message.map(text => element('p', '', text)));
+      message.replaceChildren(...view.message(tabs > 0).map(text => element('p', '', text)));
       cancelButton.textContent = view.cancel;
-      const [kind, className, label] = view.action;
-      actionButton.dataset.kind = kind;
+      actionButton.hidden = !view.action;
+      if (!view.action) return;
+      const [className, label] = view.action;
       actionButton.className = className;
       actionButton.textContent = label;
     };
@@ -127,18 +136,16 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       try { result = await invoke('internal-browser:clear-data'); }
       catch (_) { result = null; }
       setRunning(false);
-      if (result?.ok === true) show('done');
-      else show(result?.pending === true ? 'pending' : 'failed');
-      // 再読み込みは入力中の内容を失うため、既定は閉じる側にする。
+      let name = 'failed';
+      if (result?.ok === true) name = 'done';
+      else if (result?.restart === true) name = 'restart';
+      else if (result?.pending === true) name = 'pending';
+      show(name, result?.tabs);
       cancelButton.focus();
     };
 
     cancelButton.addEventListener('click', close);
-    actionButton.addEventListener('click', () => {
-      if (actionButton.dataset.kind === 'clear') { clear(); return; }
-      close();
-      invoke('internal-browser:reload-tabs').catch(() => {});
-    });
+    actionButton.addEventListener('click', clear);
     overlay.addEventListener('mousedown', event => {
       if (event.target !== overlay) return;
       event.preventDefault();

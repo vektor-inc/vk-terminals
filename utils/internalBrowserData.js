@@ -13,16 +13,19 @@ const RESAVE_TIMEOUT_MS = 10_000;
 const RESAVE_CANCEL_RATIO = 0.8;
 // 画面へ結果を返すまでの時間。
 const CLEAR_TIMEOUT_MS = 30_000;
-// この時間を過ぎても終わらない消去は、残りの工程を打ち切ったうえで、次の消去を始められるようにする。
-const CLEAR_ABANDON_MS = 5 * 60_000;
+// この時間を過ぎても終わらない消去は、画面の案内をアプリの再起動に切り替える。
+const CLEAR_RESTART_AFTER_MS = 5 * 60_000;
 // 消した後に Cookie が残っていたときに、消し直す回数の上限。
 const CLEAR_COOKIE_RETRIES = 3;
+// ページと Service Worker の停止を待つ時間。
+const PAGE_STOP_TIMEOUT_MS = 3_000;
+// 保存ファイルに行が揃わなかったときに、もう一度登録するまでの時間（最初と上限）。
+const RESAVE_RETRY_MS = 60_000;
+const RESAVE_RETRY_MAX_MS = 10 * 60_000;
 // Chromium の Cookie の保存ファイルの場所（保存領域からの相対パス）。OS と版で異なる。
 const COOKIE_STORE_PATHS = [['Network', 'Cookies'], ['Cookies']];
 // Chromium の時刻（1601 年からのマイクロ秒）と UNIX 時刻の差（秒）。
 const CHROMIUM_EPOCH_OFFSET_SECONDS = 11_644_473_600;
-// 保存し直しの間に期限を迎える Cookie は、件数の比較から外す。
-const EXPIRY_MARGIN_SECONDS = 60;
 // 「downloads」はログイン情報ではないうえ、ダウンロード中の処理へ影響しうるため指定しない。
 const CLEAR_DATA_TYPES = ['backgroundFetch', 'cache', 'cookies', 'fileSystems', 'indexedDB', 'localStorage', 'serviceWorkers', 'webSQL'];
 
@@ -56,11 +59,19 @@ function toSetCookieParams(cookie) {
   return params;
 }
 
+// Cookie を見分ける項目（ホスト、名前、パス、区切り）。値は含めない。
+function cookieKey(host, name, cookiePath, topLevelSite, hasCrossSiteAncestor) {
+  return JSON.stringify([host, name, cookiePath, topLevelSite || '', topLevelSite ? !!hasCrossSiteAncestor : null]);
+}
+const keyOfCookie = cookie => cookieKey(cookie.domain, cookie.name, cookie.path,
+  cookie.partitionKey?.topLevelSite, cookie.partitionKey?.hasCrossSiteAncestor);
+
 /**
- * Cookie の保存ファイルを読み取り専用で開き、件数だけを数える。値の列は取り出さない。
+ * Cookie の保存ファイルを読み取り専用で開き、件数と Cookie を見分ける項目を読む。値の列は取り出さない。
  *
  * @param {string} storagePath 保存領域のフォルダ
- * @returns {{kept: number, plain: number}|null} 期限内の行数と、暗号化されていない行数。ファイルが無ければ null
+ * @returns {{valid: number, plain: number, keys: Set<string>}|null} 期限内の行数、暗号化されていない行数、
+ *   行を見分ける項目。ファイルが無ければ null
  * @throws 読めないとき
  */
 function inspectCookieStore(storagePath) {
@@ -69,12 +80,17 @@ function inspectCookieStore(storagePath) {
   const { DatabaseSync } = require('node:sqlite');
   const database = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
   try {
-    const threshold = BigInt(Math.floor(Date.now() / 1000) + CHROMIUM_EPOCH_OFFSET_SECONDS + EXPIRY_MARGIN_SECONDS) * 1_000_000n;
-    const row = database.prepare(`SELECT
-      coalesce(sum(has_expires = 0 OR expires_utc > ?), 0) AS kept,
+    const now = BigInt(Math.floor(Date.now() / 1000) + CHROMIUM_EPOCH_OFFSET_SECONDS) * 1_000_000n;
+    const counts = database.prepare(`SELECT
+      coalesce(sum(has_expires = 0 OR expires_utc > ?), 0) AS valid,
       coalesce(sum(length(value) > 0 OR length(encrypted_value) = 0), 0) AS plain
-      FROM cookies`).get(threshold);
-    return { kept: Number(row.kept), plain: Number(row.plain) };
+      FROM cookies`).get(now);
+    const rows = database.prepare('SELECT host_key, name, path, top_frame_site_key, has_cross_site_ancestor FROM cookies').all();
+    return {
+      valid: Number(counts.valid),
+      plain: Number(counts.plain),
+      keys: new Set(rows.map(row => cookieKey(row.host_key, row.name, row.path, row.top_frame_site_key, row.has_cross_site_ancestor))),
+    };
   } finally {
     database.close();
   }
@@ -94,6 +110,15 @@ function recordResave(markerPath) {
   fs.renameSync(temporary, markerPath);
 }
 
+// 条件が満たされるまで待つ。時間内に満たされなければ例外にする。
+async function waitUntil(condition, ms) {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error('timeout');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
 // 指定した時間で打ち切る。打ち切ったときは onTimeout の戻り値で解決する。
 function withTimeout(promise, ms, onTimeout) {
   let timer;
@@ -109,19 +134,28 @@ function withTimeout(promise, ms, onTimeout) {
  * @param {Function} deps.WebContentsView Electron の WebContentsView
  * @param {string} deps.partition アプリ内ブラウザの保存領域の名前
  * @param {Function} deps.isEncryptionAvailable Cookie の暗号化に使う鍵が使えるかを返す（Promise 可）
- * @param {Function} [deps.inspectStore] 保存ファイルの件数を返す
+ * @param {object} [deps.tabs] タブのページを閉じる suspend()（開いていた数を返す）と、読み込み直す resume()
+ * @param {Function} [deps.getPages] アプリ内ブラウザの保存領域を使っている webContents の一覧を返す
+ * @param {Function} [deps.inspectStore] 保存ファイルの中身を確かめる
  * @param {object} [deps.log] warn を持つログ出力先
  * @returns {object} { startCookieResave, pendingCookieResave, clear, requestGuard }
  */
 function createInternalBrowserData({
   getSession, WebContentsView, partition, isEncryptionAvailable, inspectStore = inspectCookieStore, log = console,
-  resaveTimeoutMs = RESAVE_TIMEOUT_MS, clearTimeoutMs = CLEAR_TIMEOUT_MS, clearAbandonMs = CLEAR_ABANDON_MS,
+  tabs = { suspend: () => 0, resume: () => {} }, getPages = () => [],
+  resaveTimeoutMs = RESAVE_TIMEOUT_MS, clearTimeoutMs = CLEAR_TIMEOUT_MS, clearRestartAfterMs = CLEAR_RESTART_AFTER_MS,
+  pageStopTimeoutMs = PAGE_STOP_TIMEOUT_MS, resaveRetryMs = RESAVE_RETRY_MS,
 }) {
   // 通信を待たせている間の Promise。期限が来たら、保存し直しが終わっていなくても解決する。
   let resaving = null;
-  // 保存し直しの処理そのものがまだ終わっていないか。
-  let resaveUnsettled = false;
   let cancelResave = () => {};
+  // 発行した Cookie の書き込みの状態。応答を待っている数と、結果が分からなくなったものがあるか。
+  const writes = { outstanding: 0, unknown: false };
+  const writesUnsettled = () => writes.outstanding > 0 || writes.unknown;
+  // 保存し直しに使う画面に出さないページ（消すときに閉じる対象から外す）。
+  let resaveContents = null;
+  let retryTimer = null;
+  let retryDelay = resaveRetryMs;
   // 実行中の消去。期限切れの応答を返した後も、処理が終わるまで残す。
   let clearing = null;
   // 応答を待っている通信と、そのうち消去より前に送ったもの（応答の Set-Cookie を取り除く）。
@@ -131,8 +165,10 @@ function createInternalBrowserData({
   /**
    * 保存済みの Cookie を読み出して、同じ内容で登録し直す。
    * session.cookies は区切り（CHIPS）や保存元の情報を返さないため、画面に出さないページ経由の CDP を使う。
+   *
+   * @param {Set<string>} [only] 登録し直す Cookie を絞るときの、見分ける項目
    */
-  async function resave(state, markerPath, storagePath) {
+  async function resave(state, markerPath, storagePath, only) {
     // 暗号化の鍵が使えることを確かめてから書き換える。
     const available = await isEncryptionAvailable();
     if (state.cancelled) return;
@@ -141,65 +177,87 @@ function createInternalBrowserData({
       return;
     }
     const view = new WebContentsView({ webPreferences: { partition } });
-    state.close = () => {
-      if (!view.webContents.isDestroyed?.()) view.webContents.close({ waitForBeforeUnload: false });
-    };
+    const contents = view.webContents;
+    resaveContents = contents;
     try {
-      await view.webContents.loadURL('about:blank');
-      view.webContents.debugger.attach('1.3');
-      const send = (method, params) => view.webContents.debugger.sendCommand(method, params);
+      await contents.loadURL('about:blank');
+      contents.debugger.attach('1.3');
+      const send = (method, params) => contents.debugger.sendCommand(method, params);
       const { cookies } = await send('Network.getAllCookies');
       // 区切りを復元できない Cookie はメモリー上だけにあるもの。期限切れは登録すると消える。
-      const targets = () => cookies.filter(cookie => !cookie.partitionKeyOpaque
-        && (cookie.session || cookie.expires * 1000 > Date.now()));
-      // 書き込みを終えたら件数を返す。取り消されたら null。
-      const rewrite = async () => {
-        let failed = 0;
-        for (const cookie of targets()) {
+      const alive = cookie => !cookie.partitionKeyOpaque && (cookie.session || cookie.expires * 1000 > Date.now());
+      // 保存ファイルに行があるはずの Cookie のうち、行が無いもの。
+      const missing = stored => cookies.filter(cookie => alive(cookie) && !cookie.session)
+        .map(keyOfCookie).filter(key => !stored?.keys.has(key));
+
+      // 保存ファイルを読めることを確かめてから書き換える。
+      await getSession().cookies.flushStore();
+      if (state.cancelled) return;
+      if (!inspectStore(storagePath) && cookies.some(cookie => alive(cookie) && !cookie.session)) {
+        throw new Error('Cookie store unavailable');
+      }
+
+      let failed = 0;
+      // 登録して書き込み、保存ファイルの中身を返す。取り消されたら null。
+      const register = async keys => {
+        for (const cookie of cookies.filter(alive)) {
+          if (keys && !keys.has(keyOfCookie(cookie))) continue;
           if (state.cancelled) return null;
+          writes.outstanding++;
           try {
             const result = await send('Network.setCookie', toSetCookieParams(cookie));
             if (result?.success !== true) failed++;
-          } catch (_) { failed++; }
+          } catch (error) {
+            failed++;
+            // 接続が切れたときの書き込みは、結果が不明なものとして扱う。
+            if (contents.isDestroyed?.() || contents.debugger.isAttached?.() === false
+              || /closed|detached|destroyed/i.test(error?.message)) writes.unknown = true;
+          } finally { writes.outstanding--; }
         }
         if (state.cancelled) return null;
         await getSession().cookies.flushStore();
         if (state.cancelled) return null;
-        return { failed, stored: inspectStore(storagePath) };
+        return { stored: inspectStore(storagePath) };
       };
 
-      // 書き換える前の件数を数えられたときだけ書き換える。
-      await getSession().cookies.flushStore();
-      if (state.cancelled) return;
-      const before = inspectStore(storagePath);
-      if (!before && targets().some(cookie => !cookie.session)) throw new Error('Cookie store unavailable');
-
-      // ここから先は、終わったと確かめられるまで消去を成功にしない。
-      resaveUnsettled = true;
-      let result = await rewrite();
+      let result = await register(only);
       if (!result) return;
-      const lost = stored => !!before && (!stored || stored.kept < before.kept);
-      // 保存ファイルから行が欠けていれば、読み出しておいた Cookie でもう一度登録する。
-      if (lost(result.stored)) result = await rewrite();
-      if (!result) return;
-      const { failed, stored } = result;
-      if (failed > 0 || lost(stored) || (stored?.plain ?? 0) > 0) {
-        log.warn(`[vk-terminals] internal browser cookie re-save incomplete (failed ${failed}, not encrypted ${stored?.plain ?? 'unknown'}, of ${cookies.length}); will retry on next start`);
+      let lost = missing(result.stored);
+      // 保存ファイルに無い Cookie は、読み出しておいた内容でもう一度登録する。
+      if (lost.length) {
+        result = await register(new Set(lost));
+        if (!result) return;
+        lost = missing(result.stored);
+      }
+      const plain = result.stored?.plain ?? 0;
+      if (failed > 0 || lost.length || plain > 0) {
+        log.warn(`[vk-terminals] internal browser cookie re-save incomplete (failed ${failed}, missing ${lost.length}, not encrypted ${plain}, of ${cookies.length}); will retry`);
+        // アプリが動いている間は、行が無い Cookie だけを間隔を空けて登録し直す。
+        if (lost.length && !writes.unknown) scheduleRetry(new Set(lost));
         return;
       }
       recordResave(markerPath);
     } finally {
-      state.close();
+      if (!contents.isDestroyed?.()) contents.close({ waitForBeforeUnload: false });
+      if (resaveContents === contents) resaveContents = null;
     }
+  }
+
+  function scheduleRetry(keys) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { if (!clearing) startCookieResave(keys); }, retryDelay);
+    retryTimer.unref?.();
+    retryDelay = Math.min(retryDelay * 2, RESAVE_RETRY_MAX_MS);
   }
 
   /**
    * 保存し直しがまだなら始める。終わるまで pendingCookieResave() が Promise を返し、
-   * 呼び出し側はその間ページの読み込みと通信を止める（読み出した後にサイトが更新した値を、古い値で上書きしないため）。
+   * 呼び出し側はその間ページの読み込みと通信を止める。
    *
+   * @param {Set<string>} [only] 登録し直す Cookie を絞るときの、見分ける項目
    * @returns {Promise<void>} 終了（失敗・打ち切りを含む）で解決する
    */
-  function startCookieResave() {
+  function startCookieResave(only) {
     if (resaving) return resaving;
     let storagePath;
     let markerPath;
@@ -214,19 +272,15 @@ function createInternalBrowserData({
       return Promise.resolve();
     }
 
-    const state = { cancelled: false, close: () => {} };
+    const state = { cancelled: false };
     cancelResave = () => { state.cancelled = true; };
     const cancelTimer = setTimeout(cancelResave, resaveTimeoutMs * RESAVE_CANCEL_RATIO);
-    const work = resave(state, markerPath, storagePath).catch(() => {
+    const work = resave(state, markerPath, storagePath, only).catch(() => {
       log.warn('[vk-terminals] internal browser cookie re-save failed; will retry on next start');
-    }).finally(() => {
-      resaveUnsettled = false;
-      clearTimeout(cancelTimer);
-    });
-    // 応答が返らないときは、ページを閉じてから通信を再開する。
+    }).finally(() => clearTimeout(cancelTimer));
+    // 応答が返らないときも通信は再開する。発行済みの書き込みの結果は、ページを閉じずに待ち続ける。
     resaving = withTimeout(work, resaveTimeoutMs, () => {
       state.cancelled = true;
-      try { state.close(); } catch (_) {}
       log.warn('[vk-terminals] internal browser cookie re-save timed out; will retry on next start');
     }).finally(() => { resaving = null; });
     return resaving;
@@ -235,9 +289,14 @@ function createInternalBrowserData({
   // 保存し直しの途中なら、終了（または打ち切り）を待つ Promise を返す。
   function pendingCookieResave() { return resaving; }
 
+  // 保存領域を使ってサイトの内容を読み込んでいるページ。
+  const openPages = () => getPages().filter(contents => contents !== resaveContents && !contents.isDestroyed?.()
+    && !['', 'about:blank'].includes(contents.getURL()));
+
   async function runClear(run) {
     for (const id of inFlight) stale.add(id);
-    // 消した後に古い Cookie が登録し直されないよう、保存し直しを取り消して終了を待つ。
+    // 保存し直しを取り消して、終了（または打ち切り）を待つ。
+    clearTimeout(retryTimer);
     cancelResave();
     if (resaving) await resaving;
     const browserSession = getSession();
@@ -252,6 +311,16 @@ function createInternalBrowserData({
         return undefined;
       }
     };
+    // 先にページと Service Worker を止めてから消す。
+    await attempt('suspendTabs', () => { run.tabs = tabs.suspend() || 0; });
+    await attempt('closePages', async () => {
+      for (const contents of openPages()) contents.close({ waitForBeforeUnload: false });
+      await waitUntil(() => openPages().length === 0, pageStopTimeoutMs);
+    });
+    await attempt('unregisterServiceWorkers', () => browserSession.clearData({ dataTypes: ['serviceWorkers'] }));
+    await attempt('stopServiceWorkers', () => waitUntil(
+      () => Object.keys(browserSession.serviceWorkers.getAllRunning()).length === 0, pageStopTimeoutMs,
+    ));
     const steps = [
       ['closeAllConnections', () => browserSession.closeAllConnections()],
       ['clearData', () => browserSession.clearData({ dataTypes: CLEAR_DATA_TYPES })],
@@ -262,52 +331,65 @@ function createInternalBrowserData({
       ['flushStorageData', () => browserSession.flushStorageData()],
     ];
     for (const [name, step] of steps) await attempt(name, step);
-    // Cookie が無いことを確かめてから結果を返す。
+    // 起動中の Cookie と保存ファイルの両方に残っていないことを確かめてから結果を返す。
     for (let retry = 0; ; retry++) {
       await attempt('flushStore', () => browserSession.cookies.flushStore());
       const left = await attempt('verify', () => browserSession.cookies.get({}));
-      if (!left || left.length === 0) break;
+      const stored = await attempt('inspect', () => {
+        const result = inspectStore(browserSession.storagePath);
+        if (!result) throw new Error('Cookie store unavailable');
+        return result;
+      });
+      if (!left || !stored || (left.length === 0 && stored.valid === 0)) break;
       if (retry === CLEAR_COOKIE_RETRIES) {
         ok = false;
-        log.warn(`[vk-terminals] internal browser data clear left cookies (${left.length})`);
+        log.warn(`[vk-terminals] internal browser data clear left cookies (${left.length} in memory, ${stored.valid} on disk)`);
         break;
       }
       await attempt('clearData', () => browserSession.clearData({ dataTypes: ['cookies'] }));
     }
-    // 保存し直しの書き込みが終わったと確かめられないときは、成功にしない。
-    if (resaveUnsettled) ok = false;
+    // 保存し直しの書き込みが終わったと確かめられないときは、成功にせず、アプリの再起動を案内する。
+    if (writesUnsettled()) return { ok: false, restart: true };
     return { ok };
   }
 
   /**
-   * 全サイトの Cookie・保存データ・HTTP 認証の記憶・キャッシュを消す。消している間は新しい通信を止める。
+   * 開いているページを閉じ、全サイトの Cookie・保存データ・HTTP 認証の記憶・キャッシュを消して、タブを読み込み直す。
+   * 消している間は新しいページの読み込みと通信を止める。
    *
-   * @returns {Promise<{ok: boolean, pending?: boolean}>} 消し残した可能性があれば ok: false。
-   *   処理がまだ終わっていなければ pending: true
+   * @returns {Promise<{ok: boolean, tabs: number, pending?: boolean, restart?: boolean}>}
+   *   消し残した可能性があれば ok: false。tabs はページを閉じたタブの数。
+   *   処理がまだ終わっていなければ pending: true、アプリの再起動が必要なら restart: true
    */
   function clear() {
-    const unfinished = { ok: false, pending: true };
-    if (clearing) return clearing.expired ? Promise.resolve(unfinished) : clearing.response;
-    const run = { expired: false, blocking: true, response: null };
+    const unfinished = run => ({ ok: false, pending: true, tabs: run.tabs, ...(run.overdue ? { restart: true } : {}) });
+    if (clearing) return clearing.expired ? Promise.resolve(unfinished(clearing)) : clearing.response;
+    const run = { expired: false, overdue: false, blocking: true, tabs: 0, gate: null, open: null, response: null };
+    run.gate = new Promise(resolve => { run.open = resolve; });
     clearing = run;
-    const expire = () => { run.expired = true; run.blocking = false; };
+    const unblock = () => { run.blocking = false; run.open(); };
+    const expire = () => { run.expired = true; unblock(); };
+    const restartTimer = setTimeout(() => { run.overdue = true; expire(); }, clearRestartAfterMs);
+    restartTimer.unref?.();
+    // 排他を解くのは、処理が終わったときだけ。タブはここで（成否によらず）読み込み直す。
     const release = () => {
-      run.blocking = false;
-      if (clearing === run) clearing = null;
+      clearTimeout(restartTimer);
+      unblock();
+      clearing = null;
+      try { tabs.resume(); }
+      catch (_) { log.warn('[vk-terminals] internal browser tab reload failed'); }
     };
-    const abandonTimer = setTimeout(() => { expire(); release(); }, clearAbandonMs);
-    abandonTimer.unref?.();
-    const work = runClear(run).catch(() => ({ ok: false })).finally(() => {
-      clearTimeout(abandonTimer);
-      release();
-    });
-    run.response = withTimeout(work, clearTimeoutMs, () => { expire(); return unfinished; });
+    const work = runClear(run).catch(() => ({ ok: false })).finally(release)
+      .then(result => ({ ...result, tabs: run.tabs }));
+    run.response = withTimeout(work, clearTimeoutMs, () => { expire(); return unfinished(run); });
     return run.response;
   }
 
-  // アプリ内ブラウザの通信を扱う側（utils/internalBrowser.js）へ渡す。
+  // アプリ内ブラウザの通信と読み込みを扱う側（utils/internalBrowser.js）へ渡す。
   const requestGuard = {
     pending: pendingCookieResave,
+    // ページの読み込みは、保存し直しと消去が終わるまで始めない。
+    pageLoad: () => resaving || (clearing?.blocking ? clearing.gate : null),
     blocked: () => !!clearing?.blocking,
     sent: id => { inFlight.add(id); },
     stripsCookies: id => stale.has(id),

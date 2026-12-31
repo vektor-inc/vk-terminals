@@ -492,7 +492,7 @@ test('同一文書の URL 更新と読み込み停止は再検索せず、文書
 
 // ─── ログイン情報と Cookie の保存し直し（issue #847）───────────────────────
 const guard = (overrides = {}) => ({
-  pending: () => null, blocked: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
+  pending: () => null, pageLoad: () => null, blocked: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
 });
 
 test('Cookie の保存し直しの間は通信の判定を待たせ、終わったら通常どおり判定する', async () => {
@@ -538,10 +538,10 @@ test('消している間は新しい通信を止め、消す前の通信の応�
   assert.deepEqual(finished, [1, 2]);
 });
 
-test('Cookie の保存し直しが終わるまで、ページの読み込みを始めない', async () => {
+test('保存し直しや消去が終わるまで、ページの読み込みを始めない', async () => {
   let release;
   let pending = new Promise(resolve => { release = resolve; });
-  const { browser, views } = setup({ requestGuard: guard({ pending: () => pending }) });
+  const { browser, views } = setup({ requestGuard: guard({ pageLoad: () => pending }) });
   browser.navigate('https://example.com/a', false, 1);
   await flushBrowserLoads();
   assert.equal(views[0].webContents.loads.length, 0);
@@ -551,25 +551,51 @@ test('Cookie の保存し直しが終わるまで、ページの読み込みを�
   assert.equal(views[0].webContents.loads.length, 1);
 });
 
-test('「開いているタブを再読み込み」は、ページのある全タブを読み込み直す', async () => {
-  const { browser, views } = setup();
+test('ログイン情報を消すときは全タブのページを閉じ、並び・選択・URL を保って読み込み直す', async () => {
+  const { browser, views, sent } = setup();
   browser.navigate('https://example.com/a', false, 1);
   browser.newTab();
   browser.navigate('https://example.com/b', false, 2);
   // 何も開いていないタブは対象にしない
   browser.newTab();
+  browser.selectTab(2);
   await flushBrowserLoads();
-  const reloaded = [];
   for (const view of views) {
-    // ページの表示が確定した状態にする
     const load = view.webContents.loads[0];
     load.resolve({ frameId: 'main', loaderId: load.loaderId });
     view.webContents.commitDocument(load.url, load.loaderId);
     view.webContents.loadDocument(load.loaderId);
-    view.webContents.reload = () => reloaded.push(view);
   }
   await flushBrowserLoads();
-  assert.equal(browser.reloadTabs(), true);
+  const summary = () => browser.getTabsState().tabs.map(tab => [tab.id, tab.url]);
+  const expected = [[1, 'https://example.com/a'], [2, 'https://example.com/b'], [3, '']];
+
+  assert.equal(browser.suspendTabs(), 2);
+  assert.equal(views.every(view => view.webContents.closed), true);
+  assert.deepEqual(summary(), expected);
+  assert.equal(browser.getActiveTabId(), 2);
+  assert.ok(sent.length);
+  // 閉じたページの終了通知は後から届く。読み込み直すページの状態には反映しない
+  for (const view of views) {
+    view.webContents.debugger.emit('detach');
+    view.webContents.emit('destroyed');
+  }
+
+  browser.resumeTabs();
+  await flushBrowserLoads();
+  assert.deepEqual(views.slice(2).map(view => view.webContents.loads[0].url), ['https://example.com/a', 'https://example.com/b']);
+  assert.deepEqual(summary().map(([id]) => id), [1, 2, 3]);
+  assert.equal(browser.getActiveTabId(), 2);
+});
+
+test('ページを閉じている間に別のページを開いたタブは、そのページを残す', async () => {
+  const { browser, views } = setup();
+  browser.navigate('https://example.com/a', false, 1);
+  await flushBrowserLoads();
+  browser.suspendTabs();
+  browser.navigate('https://example.com/new', false, 2);
+  browser.resumeTabs();
+  await flushBrowserLoads();
   assert.equal(views.length, 2);
-  assert.equal(reloaded.length, 2);
+  assert.deepEqual(views[1].webContents.loads.map(load => load.url), ['https://example.com/new']);
 });

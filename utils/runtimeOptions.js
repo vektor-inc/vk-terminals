@@ -74,6 +74,10 @@ function normalizeEmbeddedOptions(raw) {
   if (options.internalBrowserCookieEncryption !== undefined && typeof options.internalBrowserCookieEncryption !== 'boolean') {
     throw new TypeError('embedded options: internalBrowserCookieEncryption must be a boolean');
   }
+  // 保存し直しは、同じ保存領域を 1 つのプロセスだけが使う状態で行う。
+  if (options.internalBrowserCookieEncryption === true && options.singleInstance === false) {
+    throw new TypeError('embedded options: internalBrowserCookieEncryption requires singleInstance');
+  }
   if (options.paneHolder != null && options.paneHolder !== 'tmux') {
     throw new TypeError('embedded options: paneHolder must be tmux');
   }

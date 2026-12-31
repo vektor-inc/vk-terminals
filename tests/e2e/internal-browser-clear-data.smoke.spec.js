@@ -42,88 +42,6 @@ const cookieNames = app => app.evaluate(async ({ session }, partition) => (
   (await session.fromPartition(partition).cookies.get({})).map(cookie => cookie.name).sort()
 ), PARTITION);
 
-// @title 「⋯」からログイン情報をすべて消し、開いているタブを再読み込みする
-test('「⋯」からログイン情報をすべて消し、開いているタブを再読み込みする', async () => {
-  const launched = await start('vk-terminals-e2e-clear-data-');
-  const { app, win } = launched;
-  try {
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
-    // @step アプリ内ブラウザでページを開き、ページに Cookie と保存データを作る
-    await win.locator('#internal-browser-toggle').click();
-    const address = win.locator('.internal-browser-toolbar').getByRole('textbox', { name: 'URL または検索語を入力' });
-    await address.fill('https://login.example/');
-    await address.press('Enter');
-    await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
-      .some(contents => contents.getURL().startsWith('https://login.example/') && !contents.isLoading()))).toBe(true);
-    await inPage(app, `document.cookie = 'token=synthetic; max-age=3600; secure';
-      localStorage.setItem('token', 'synthetic'); sessionStorage.setItem('token', 'synthetic');`);
-    await expect.poll(() => cookieNames(app)).toEqual(['token']);
-
-    // @step タブの行の「⋯」を押す
-    await win.getByRole('button', { name: MENU_NAME }).click();
-    // @check メニューの項目は「アプリ内ブラウザのログイン情報を消す…」だけで、消す画面が開く
-    const dialog = win.getByRole('alertdialog', { name: 'アプリ内ブラウザのログイン情報を消す' });
-    await expect(dialog).toBeVisible();
-    expect(await app.evaluate(() => global.__menuLabels)).toEqual(['アプリ内ブラウザのログイン情報を消す…']);
-    await expect(dialog).toContainText('Chrome のログイン状態は変わりません');
-    await expect(dialog).toContainText('直接ログインしたサイトもログアウトします');
-    await expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
-
-    // @step 「すべて消す」を押す
-    await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    // @check 2 回目の確認は出ずに結果になり、Cookie と保存データが消えている
-    await expect(dialog).toContainText('ログイン情報を消しました。');
-    expect(await cookieNames(app)).toEqual([]);
-    expect(await inPage(app, '[localStorage.getItem("token"), sessionStorage.getItem("token")]')).toEqual([null, null]);
-
-    // @step ページの入力欄に書き込んでから「開いているタブを再読み込み」を押す
-    await inPage(app, 'document.querySelector("input").value = "再読み込みで消える"');
-    await dialog.getByRole('button', { name: '開いているタブを再読み込み' }).click();
-    // @check 画面が閉じ、ページが読み込み直される
-    await expect(dialog).toHaveCount(0);
-    await expect.poll(() => inPage(app, 'document.querySelector("input")?.value')).toBe('');
-  } finally {
-    await closeApp(launched);
-  }
-});
-
-// @title サイドバー幅 360px でも「⋯」と消す画面が崩れない
-test('サイドバー幅 360px でも「⋯」と消す画面が崩れない', async () => {
-  const launched = await start('vk-terminals-e2e-clear-data-narrow-');
-  const { app, win } = launched;
-  try {
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(700, 600));
-    await expect.poll(() => win.evaluate(() => innerWidth)).toBe(700);
-    await win.evaluate(() => localStorage.setItem('vk-terminals.internalBrowserWidth', '360'));
-    await win.reload();
-    await win.waitForSelector('#sidebar', { state: 'attached' });
-    // @step アプリ内ブラウザを 360px で開き、タブを上限の 10 個にする
-    await win.locator('#internal-browser-toggle').click();
-    const sidebar = win.locator('#internal-browser-sidebar');
-    await expect.poll(async () => Math.round((await sidebar.boundingBox()).width)).toBe(360);
-    for (let count = 2; count <= 10; count++) await win.locator('.internal-browser-tab-new').click();
-    // @check 「⋯」はタブの行の「＋」の右にあり、サイドバーからはみ出さない
-    const box = await sidebar.boundingBox();
-    const plus = await win.locator('.internal-browser-tab-new').boundingBox();
-    const menu = await win.getByRole('button', { name: MENU_NAME }).boundingBox();
-    expect(menu.x).toBeGreaterThanOrEqual(plus.x + plus.width);
-    expect(menu.x + menu.width).toBeLessThanOrEqual(box.x + box.width);
-    expect(menu.width).toBe(26);
-    // @step 「⋯」から消す画面を開く
-    await win.getByRole('button', { name: MENU_NAME }).click();
-    const dialog = win.getByRole('alertdialog');
-    // @check 画面がウィンドウに収まり、2 つのボタンが同じ段に並ぶ
-    const modal = await dialog.boundingBox();
-    expect(modal.x).toBeGreaterThanOrEqual(0);
-    expect(modal.x + modal.width).toBeLessThanOrEqual(700);
-    const cancel = await dialog.getByRole('button', { name: 'キャンセル' }).boundingBox();
-    const clear = await dialog.getByRole('button', { name: 'すべて消す' }).boundingBox();
-    expect(Math.abs(cancel.y - clear.y)).toBeLessThan(1);
-  } finally {
-    await closeApp(launched);
-  }
-});
-
 // 属性は区切り（CHIPS）まで比べるため、CDP で読む。
 const readCookies = app => app.evaluate(async ({ WebContentsView }, partition) => {
   const view = new WebContentsView({ webPreferences: { partition } });
@@ -173,6 +91,90 @@ async function writeCookies(app) {
   }, PARTITION);
   return readCookies(app);
 }
+
+// @title 「⋯」からログイン情報をすべて消し、開いているタブが読み込み直される
+test('「⋯」からログイン情報をすべて消し、開いているタブが読み込み直される', async () => {
+  const launched = await start('vk-terminals-e2e-clear-data-');
+  const { app, win } = launched;
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    // @step アプリ内ブラウザでページを開き、ページに Cookie と保存データを作る
+    await win.locator('#internal-browser-toggle').click();
+    const address = win.locator('.internal-browser-toolbar').getByRole('textbox', { name: 'URL または検索語を入力' });
+    await address.fill('https://login.example/');
+    await address.press('Enter');
+    await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
+      .some(contents => contents.getURL().startsWith('https://login.example/') && !contents.isLoading()))).toBe(true);
+    await inPage(app, `document.cookie = 'token=synthetic; max-age=3600; secure';
+      localStorage.setItem('token', 'synthetic'); sessionStorage.setItem('token', 'synthetic');`);
+    await expect.poll(() => cookieNames(app)).toEqual(['token']);
+    // 離れる前の確認を出すページでも、閉じて消せることを確かめる。
+    await inPage(app, `window.onbeforeunload = event => { event.preventDefault(); return 'x'; };
+      document.querySelector("input").value = "読み込み直しで消える";`);
+
+    // @step タブの行の「⋯」を押す
+    await win.getByRole('button', { name: MENU_NAME }).click();
+    // @check メニューの項目は「アプリ内ブラウザのログイン情報を消す…」だけで、消す画面が開く
+    const dialog = win.getByRole('alertdialog', { name: 'アプリ内ブラウザのログイン情報を消す' });
+    await expect(dialog).toBeVisible();
+    expect(await app.evaluate(() => global.__menuLabels)).toEqual(['アプリ内ブラウザのログイン情報を消す…']);
+    await expect(dialog).toContainText('Chrome のログイン状態は変わりません');
+    await expect(dialog).toContainText('直接ログインしたサイトもログアウトします');
+    await expect(dialog).toContainText('開いているタブは、消した後に自動で読み込み直します。入力中の内容は失われます。');
+    await expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+
+    // @step 「すべて消す」を押す
+    await dialog.getByRole('button', { name: 'すべて消す' }).click();
+    // @check 2 回目の確認は出ずに結果になり、ボタンは「閉じる」だけになる
+    await expect(dialog).toContainText('ログイン情報を消し、開いていたタブを読み込み直しました。');
+    await expect(dialog.getByRole('button')).toHaveText(['閉じる']);
+    // @check Cookie と保存データが消え、ページは読み込み直されている
+    expect(await cookieNames(app)).toEqual([]);
+    await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
+      .some(contents => contents.getURL() === 'https://login.example/' && !contents.isLoading()))).toBe(true);
+    expect(await inPage(app, '[localStorage.getItem("token"), sessionStorage.getItem("token"), document.querySelector("input").value]'))
+      .toEqual([null, null, '']);
+  } finally {
+    await closeApp(launched);
+  }
+});
+
+// @title サイドバー幅 360px でも「⋯」と消す画面が崩れない
+test('サイドバー幅 360px でも「⋯」と消す画面が崩れない', async () => {
+  const launched = await start('vk-terminals-e2e-clear-data-narrow-');
+  const { app, win } = launched;
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(700, 600));
+    await expect.poll(() => win.evaluate(() => innerWidth)).toBe(700);
+    await win.evaluate(() => localStorage.setItem('vk-terminals.internalBrowserWidth', '360'));
+    await win.reload();
+    await win.waitForSelector('#sidebar', { state: 'attached' });
+    // @step アプリ内ブラウザを 360px で開き、タブを上限の 10 個にする
+    await win.locator('#internal-browser-toggle').click();
+    const sidebar = win.locator('#internal-browser-sidebar');
+    await expect.poll(async () => Math.round((await sidebar.boundingBox()).width)).toBe(360);
+    for (let count = 2; count <= 10; count++) await win.locator('.internal-browser-tab-new').click();
+    // @check 「⋯」はタブの行の「＋」の右にあり、サイドバーからはみ出さない
+    const box = await sidebar.boundingBox();
+    const plus = await win.locator('.internal-browser-tab-new').boundingBox();
+    const menu = await win.getByRole('button', { name: MENU_NAME }).boundingBox();
+    expect(menu.x).toBeGreaterThanOrEqual(plus.x + plus.width);
+    expect(menu.x + menu.width).toBeLessThanOrEqual(box.x + box.width);
+    expect(menu.width).toBe(26);
+    // @step 「⋯」から消す画面を開く
+    await win.getByRole('button', { name: MENU_NAME }).click();
+    const dialog = win.getByRole('alertdialog');
+    // @check 画面がウィンドウに収まり、2 つのボタンが同じ段に並ぶ
+    const modal = await dialog.boundingBox();
+    expect(modal.x).toBeGreaterThanOrEqual(0);
+    expect(modal.x + modal.width).toBeLessThanOrEqual(700);
+    const cancel = await dialog.getByRole('button', { name: 'キャンセル' }).boundingBox();
+    const clear = await dialog.getByRole('button', { name: 'すべて消す' }).boundingBox();
+    expect(Math.abs(cancel.y - clear.y)).toBeLessThan(1);
+  } finally {
+    await closeApp(launched);
+  }
+});
 
 // @title 暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない
 test('暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない', async () => {
@@ -234,8 +236,37 @@ test('暗号化を有効にした Electron で、保存済みの Cookie が暗�
   }
 });
 
-// @title 消す前に送った通信の応答が後から届いても、Cookie は残らない
-test('消す前に送った通信の応答が後から届いても、Cookie は残らない', async () => {
+// @title 消したログイン情報は、アプリを再起動しても戻らない
+test('消したログイン情報は、アプリを再起動しても戻らない', async () => {
+  const profile = resaveProfile();
+  try {
+    // @step Cookie を保存してから、「⋯」の画面で消して終了する
+    let launched = await profile.launch(false);
+    try {
+      expect(await writeCookies(launched.app)).toHaveLength(5);
+      await launched.app.evaluate(({ Menu }) => { Menu.prototype.popup = function popup() { this.items[0].click(); }; });
+      await launched.win.locator('#internal-browser-toggle').click();
+      await launched.win.getByRole('button', { name: MENU_NAME }).click();
+      const dialog = launched.win.getByRole('alertdialog');
+      await dialog.getByRole('button', { name: 'すべて消す' }).click();
+      await expect(dialog).toContainText('ログイン情報を消しました。');
+    } finally { await closeApp(launched); }
+    // @check 保存ファイルに行が無い
+    expect(inspectCookieStore(profile.storagePath).valid).toBe(0);
+
+    // @step 同じ保存領域で起動し直す
+    launched = await profile.launch(false);
+    try {
+      // @check Cookie は戻らない
+      expect(await readCookies(launched.app)).toEqual([]);
+    } finally { await closeApp(launched); }
+  } finally {
+    fs.rmSync(profile.userData, { recursive: true, force: true });
+  }
+});
+
+// @title 消すと開いているページを閉じるため、応答待ちの通信があっても Cookie は残らない
+test('消すと開いているページを閉じるため、応答待ちの通信があっても Cookie は残らない', async () => {
   let respond;
   const server = http.createServer((request, response) => {
     if (request.url !== '/slow') {
@@ -248,35 +279,42 @@ test('消す前に送った通信の応答が後から届いても、Cookie は�
       response.end('ok');
     };
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${server.address().port}/`;
-  const launched = await start('vk-terminals-e2e-clear-data-late-');
-  const { app, win } = launched;
-  const run = code => app.evaluate(({ webContents }, [url, script]) => webContents.getAllWebContents()
-    .find(contents => contents.getURL() === url).executeJavaScript(script), [origin, code]);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  let launched;
   try {
+    const origin = `http://127.0.0.1:${server.address().port}/`;
+    launched = await start('vk-terminals-e2e-clear-data-late-');
+    const { app, win } = launched;
+    const loaded = () => app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+      .some(contents => contents.getURL() === url && !contents.isLoading()), origin);
     // @step ページを開き、応答を返さないままの通信を始める
     await win.locator('#internal-browser-toggle').click();
     const address = win.locator('.internal-browser-toolbar').getByRole('textbox', { name: 'URL または検索語を入力' });
     await address.fill(origin);
     await address.press('Enter');
-    await expect.poll(() => app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
-      .some(contents => contents.getURL() === url && !contents.isLoading()), origin)).toBe(true);
-    await run('window.slow = fetch("/slow").then(response => response.text()); true');
+    await expect.poll(loaded).toBe(true);
+    await app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+      .find(contents => contents.getURL() === url).executeJavaScript('fetch("/slow").catch(() => {}); true'), origin);
     await expect.poll(() => typeof respond).toBe('function');
 
     // @step ログイン情報を消してから、Cookie を付けた応答を返す
     await win.getByRole('button', { name: MENU_NAME }).click();
     const dialog = win.getByRole('alertdialog');
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    await expect(dialog).toContainText('ログイン情報を消しました。');
+    await expect(dialog).toContainText('ログイン情報を消し、開いていたタブを読み込み直しました。');
     respond();
-    // @check 応答は届き、Cookie は保存されない
-    expect(await run('window.slow')).toBe('ok');
+    // @check ページは読み込み直され、Cookie は保存されない
+    await expect.poll(loaded).toBe(true);
     expect(await cookieNames(app)).toEqual([]);
   } finally {
-    await closeApp(launched);
-    server.closeAllConnections();
-    server.close();
+    try {
+      if (launched) await closeApp(launched);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
   }
 });

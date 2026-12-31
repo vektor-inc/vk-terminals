@@ -7,7 +7,7 @@ const { publicPaneStates } = require('./renderer/statusState');
 const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
-const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification, safeStorage, webContents } = require('electron');
 const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
@@ -28,6 +28,8 @@ const isInternalBrowserSender = event => isAllowedBrowserSender(event, win);
 const internalBrowserData = createInternalBrowserData({
   getSession: () => session.fromPartition(PARTITION), WebContentsView, partition: PARTITION,
   isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
+  tabs: { suspend: () => internalBrowser?.suspendTabs(), resume: () => internalBrowser?.resumeTabs() },
+  getPages: () => webContents.getAllWebContents().filter(contents => contents.session === session.fromPartition(PARTITION)),
 });
 
 // 末尾の tabId は省略可能で、省略時は選んでいるタブが対象になる（番号の検証は internalBrowser 側で行う）。
@@ -72,10 +74,6 @@ ipcMain.handle('internal-browser:menu', (event, point) => {
 ipcMain.handle('internal-browser:clear-data', (event) => {
   if (!isInternalBrowserSender(event)) return { ok: false };
   return internalBrowserData.clear();
-});
-ipcMain.handle('internal-browser:reload-tabs', (event) => {
-  if (!isInternalBrowserSender(event) || !internalBrowser) return false;
-  return internalBrowser.reloadTabs();
 });
 // タブの操作（issue #644）。タブ番号の検証は internalBrowser 側で行う。
 ipcMain.handle('internal-browser:get-tabs', (event) => {

@@ -72,6 +72,8 @@ function createBrowserTab(id, host) {
   let activeLoad = null;
   let navigationReady = null;
   let navigationInitialized = false;
+  // ログイン情報を消すためにページを閉じたときの、読み込み直す URL。
+  let suspendedUrl = '';
   function syncBounds() {
     host.syncBounds();
   }
@@ -191,6 +193,8 @@ function createBrowserTab(id, host) {
         load.completeIfLoaded();
       });
       contents.debugger?.on('detach', () => {
+        // 閉じたページの切断は、作り直すページの状態に反映しない。
+        if (view?.webContents !== contents) return;
         debuggerAvailable = false;
         if (!activeLoad?.help) activeLoad?.finish?.(new Error('Navigation debugger detached'));
       });
@@ -332,6 +336,8 @@ function createBrowserTab(id, host) {
     if (navigationReady) return;
     const contents = view.webContents;
     contents.on('destroyed', () => {
+      // 閉じたページの終了は、作り直すページの状態に反映しない。
+      if (view?.webContents !== contents) return;
       debuggerAvailable = false;
       activeLoad?.finish?.(new Error('Navigation contents destroyed'));
     });
@@ -356,7 +362,7 @@ function createBrowserTab(id, host) {
           navigationInitialized = true;
         });
       // 初期化中に閉じても未処理の rejection を残さない。
-      navigationReady.catch(() => { debuggerAvailable = false; });
+      navigationReady.catch(() => { if (view?.webContents === contents) debuggerAvailable = false; });
     } catch (error) {
       debuggerAvailable = false;
       navigationReady = Promise.reject(error);
@@ -731,9 +737,45 @@ function createBrowserTab(id, host) {
     view = null;
   }
 
+  /**
+   * ページを閉じる。タブの並びと URL は残し、resume() で読み込み直す。
+   *
+   * @returns {boolean} 読み込み直すページがあったか
+   */
+  function suspend() {
+    if (!view) return false;
+    const url = getTabUrl();
+    destroy();
+    navigationReady = null;
+    navigationInitialized = false;
+    debuggerAvailable = true;
+    mainFrameId = null;
+    documentLoaderId = null;
+    document404Url = '';
+    retiredLoaders.clear();
+    pendingUrl = '';
+    failedUrl = '';
+    github404Url = '';
+    navigationResult = null;
+    navigationRequestId = null;
+    currentUrl = url;
+    suspendedUrl = url;
+    publish();
+    return !!url;
+  }
+
+  function resume() {
+    const url = suspendedUrl;
+    suspendedUrl = '';
+    // 閉じている間に別のページを開いた場合は、そのページを残す。
+    if (!url || view) return;
+    if (isHelpUrl(url)) loadHelp(url).catch(() => {});
+    else navigate(url, true);
+  }
+
   const tab = {
     id,
-    navigate, openHelp, action, destroy, publish, pageFind,
+    navigate, openHelp, action, destroy, publish, pageFind, suspend, resume,
     externalUrl(source) {
       if (source !== 'current' && source !== 'failed') return null;
       const url = source === 'failed' ? failedUrl : currentUrl;
@@ -852,8 +894,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const host = {
     win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
-    // Cookie の保存し直しが終わるまで、ページの読み込みも始めない。
-    pendingPageLoad: () => requestGuard?.pending() || null,
+    // Cookie の保存し直しと消去が終わるまで、ページの読み込みを始めない。
+    pendingPageLoad: () => requestGuard?.pageLoad() || null,
     sendFind(tab, payload) {
       if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
     },
@@ -1222,10 +1264,15 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     // 画面の起動時に、その時点のタブの一覧を渡す（作成時の通知は画面の読み込み前で届かないため）。
     getTabsState,
     getTabIds() { return [...tabOrder]; },
-    // ログイン情報を消した後の「開いているタブを再読み込み」。何も開いていないタブは何もしない。
-    reloadTabs() {
-      for (const id of tabOrder) tabs.get(id).action('reload');
-      return true;
+    // ログイン情報を消す前に、全タブのページを閉じる。戻り値は、後で読み込み直すタブの数。
+    suspendTabs() {
+      return tabOrder.filter(id => tabs.get(id).suspend()).length;
+    },
+    resumeTabs() {
+      if (destroyed) return;
+      for (const id of tabOrder) tabs.get(id).resume();
+      syncBounds();
+      sendTabs();
     },
     getActiveTabId() { return activeTab?.id ?? null; },
     destroy,

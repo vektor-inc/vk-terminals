@@ -45,45 +45,73 @@ test('確認の画面は影響の範囲を書き、キャンセルを既定に�
   assert.deepEqual(calls, []);
 });
 
-test('「すべて消す」は 2 回目の確認なしで消し、消している間は閉じられない', async () => {
-  const { document, calls, open, opener, buttons, texts, escape } = setup();
+const messageOf = document => document.querySelector('.confirm-message').textContent;
+const visible = buttons => buttons().filter(button => !button.hidden).map(button => button.textContent);
+
+test('「すべて消す」は 2 回目の確認なしで消し、消している間は閉じられず、終わったら「閉じる」だけを出す', async () => {
+  const { document, calls, open, opener, buttons, escape } = setup([{ ok: true, tabs: 2 }]);
   open(opener);
+  assert.match(messageOf(document), /開いているタブは、消した後に自動で読み込み直します。入力中の内容は失われます。/);
   buttons()[1].click();
   assert.deepEqual(calls, ['internal-browser:clear-data']);
   assert.equal(buttons().every(button => button.disabled), true);
   escape();
   assert.ok(document.querySelector('.confirm-overlay'));
   await settle();
-  assert.deepEqual(texts(), ['閉じる', '開いているタブを再読み込み']);
-  // 再読み込みは自動では行わない
-  assert.deepEqual(calls, ['internal-browser:clear-data']);
-  buttons()[1].click();
-  assert.deepEqual(calls, ['internal-browser:clear-data', 'internal-browser:reload-tabs']);
+  assert.equal(messageOf(document), 'ログイン情報を消し、開いていたタブを読み込み直しました。');
+  assert.deepEqual(visible(buttons), ['閉じる']);
+  assert.equal(document.activeElement, buttons()[0]);
+  buttons()[0].click();
   assert.equal(document.querySelector('.confirm-overlay'), null);
+  assert.deepEqual(calls, ['internal-browser:clear-data']);
 });
 
-test('消去がまだ終わっていないときは、そのことと次の行動を出す', async () => {
-  const { document, open, opener, buttons, texts } = setup([{ ok: false, pending: true }]);
-  open(opener);
-  buttons()[1].click();
-  await settle();
-  assert.match(document.querySelector('.confirm-message').textContent, /消去がまだ終わっていません/);
-  assert.match(document.querySelector('.confirm-message').textContent, /アプリを再起動してから消してください/);
-  assert.deepEqual(texts(), ['閉じる', 'すべて消す']);
-});
-
-test('失敗したら消えていない可能性と次の行動を出し、もう一度消せる', async () => {
-  for (const failure of [{ ok: false }, new Error('ipc')]) {
-    const { document, calls, open, opener, buttons, texts } = setup([failure, { ok: true }]);
+test('開いているタブが無ければ、読み込み直したとは書かない', async () => {
+  for (const [result, expected] of [[{ ok: true, tabs: 0 }, /^ログイン情報を消しました。$/],
+    [{ ok: false, tabs: 0 }, /消せなかった可能性/], [{ ok: false, pending: true, tabs: 0 }, /まだ終わっていません/]]) {
+    const { document, open, opener, buttons } = setup([result]);
     open(opener);
     buttons()[1].click();
     await settle();
-    assert.match(document.querySelector('.confirm-message').textContent, /消せなかった可能性があります/);
-    assert.match(document.querySelector('.confirm-message').textContent, /もう一度「すべて消す」を押してください/);
-    assert.deepEqual(texts(), ['閉じる', 'すべて消す']);
+    assert.match(messageOf(document), expected);
+    assert.doesNotMatch(messageOf(document), /読み込み直/);
+  }
+});
+
+test('失敗したら読み込み直したことと次の行動を出し、もう一度消せる', async () => {
+  for (const failure of [{ ok: false, tabs: 1 }, new Error('ipc')]) {
+    const { document, calls, open, opener, buttons } = setup([failure, { ok: true, tabs: 1 }]);
+    open(opener);
+    buttons()[1].click();
+    await settle();
+    assert.match(messageOf(document), /消せなかった可能性があります/);
+    assert.match(messageOf(document), /もう一度「すべて消す」を押してください/);
+    assert.equal(/開いていたタブは読み込み直しました/.test(messageOf(document)), !(failure instanceof Error));
+    assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
     buttons()[1].click();
     await settle();
     assert.deepEqual(calls, ['internal-browser:clear-data', 'internal-browser:clear-data']);
-    assert.equal(texts()[1], '開いているタブを再読み込み');
+    assert.deepEqual(visible(buttons), ['閉じる']);
+  }
+});
+
+test('消去がまだ終わっていないときは、終わったら読み込み直すことと次の行動を出す', async () => {
+  const { document, open, opener, buttons } = setup([{ ok: false, pending: true, tabs: 1 }]);
+  open(opener);
+  buttons()[1].click();
+  await settle();
+  assert.match(messageOf(document), /消去がまだ終わっていません/);
+  assert.match(messageOf(document), /消去が終わると読み込み直します/);
+  assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
+});
+
+test('再起動が必要なときは、再起動を案内して「閉じる」だけを出す', async () => {
+  for (const result of [{ ok: false, restart: true, tabs: 1 }, { ok: false, pending: true, restart: true, tabs: 1 }]) {
+    const { document, open, opener, buttons } = setup([result]);
+    open(opener);
+    buttons()[1].click();
+    await settle();
+    assert.match(messageOf(document), /アプリを再起動してから、もう一度消してください/);
+    assert.deepEqual(visible(buttons), ['閉じる']);
   }
 });

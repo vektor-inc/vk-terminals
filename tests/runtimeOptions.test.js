@@ -102,6 +102,11 @@ test('normalizeEmbeddedOptions: 型違い・相対パスは例外にする', () 
     assert.throws(() => normalizeEmbeddedOptions({ internalBrowserCookieEncryption: value }), TypeError);
   }
   assert.equal(normalizeEmbeddedOptions({ internalBrowserCookieEncryption: true }).internalBrowserCookieEncryption, true);
+  // 保存し直しは、二重起動を止めない指定と一緒には使えない
+  assert.throws(() => normalizeEmbeddedOptions({ internalBrowserCookieEncryption: true, singleInstance: false }), TypeError);
+  assert.equal(normalizeEmbeddedOptions({ internalBrowserCookieEncryption: false, singleInstance: false }).singleInstance, false);
+  // 有効にすると二重起動を止める対象になる（main.js は起動時にロックを取る）
+  assert.equal(shouldGuardAlreadyRunning({ embedded: normalizeEmbeddedOptions({ internalBrowserCookieEncryption: true }) }), true);
   assert.throws(() => normalizeEmbeddedOptions({ paneHolder: 'screen' }), TypeError);
 });
 

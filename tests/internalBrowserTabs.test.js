@@ -1157,62 +1157,51 @@ test('開き直す URL から対象の項目を除く（表示・読み込み中
   }
 });
 
-test('開き直す URL の項目は名前全体で判定し、残る部分の文字列を変えない', async () => {
-  const base = 'https://example.com/a';
-  const removed = [
-    // 対象の名前のすべて。大文字と小文字は区別せず、同じ名前は全部除く。
-    ['?token=1&access_token=2&id_token=3&refresh_token=4&auth_token=5', ''],
-    ['?Token=1&x=1&TOKEN=2&token=3', '?x=1'],
-    ['?token', ''],
-    ['?%74oken=1&y=%2F+%20&empty=&flag', '?y=%2F+%20&empty=&flag'],
-    ['?token=1&&x=1', '?&x=1'],
-    ['?x=1&token=1#section', '?x=1#section'],
-    ['#access_token=1&token_type=bearer&expires_in=60', '#token_type=bearer&expires_in=60'],
-    ['#state=a%20b&id_token=1', '#state=a%20b'],
-    ['#token=1', ''],
-    ['#/path?token=1', '#/path'],
-    ['#!/path?x=1&token=1', '#!/path?x=1'],
-    ['#/access_token=1&state=2', '#/state=2'],
-    ['#/access_token=1', '#/'],
-    ['#/callback#access_token=1', '#/callback'],
-    ['#redirect=/b?x=1&access_token=1', '#redirect=/b?x=1'],
-    ['?token=1#/path?token=2&x=1', '#/path?x=1'],
-    // 追加の名前。
-    ['?oauth_token=1&id_token_hint=2&jwt=3&private_token=4&job_token=5&feed_token=6&x=1', '?x=1'],
-    ['?PHPSESSID=1&jsessionid=2&CGISESSID=3&CFTOKEN=4&wstoken=5&X-Amz-Security-Token=6&x=1', '?x=1'],
-    ['?Private_Token=1&private_token=2', ''],
-    ['#phpsessid=1&x=1', '#x=1'],
-    ['#/path?jwt=1', '#/path'],
-  ];
-  const unchanged = [
-    '?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token',
-    '??token=1',
-    '?q=a%20b+c&&x=',
-    '?code=1&key=2&ticket=3&sid=4&session=5&api_key=6&apikey=7&SAMLart=8&SAMLResponse=9&cfid=10',
-    '?',
-    '#',
-    '#section',
-    '#token',
-    '#/token',
-    '#/path?pageToken=1',
-    '#/users/token=1',
-    '/token=1',
-  ];
-  const reopen = async url => {
-    const context = suspendable();
-    context.browser.navigate(url, false, 5);
-    await flushBrowserLoads();
-    return reopenedUrl(context);
-  };
-  for (const [suffix, expected] of removed) assert.equal(await reopen(base + suffix), base + expected, suffix);
-  for (const suffix of unchanged) assert.equal(await reopen(base + suffix), base + suffix, suffix);
-  // ユーザー名とパスワードの除去と重なる場合。
-  assert.equal(await reopen('https://user:synthetic@example.com/a?token=1&x=1'), `${base}?x=1`);
-});
+// 開き直す URL の表。1 件は [入力, 開き直す URL]。1 要素だけの件は、1 文字も変えない URL。
+// 値はすべて合成の値。
+const HEX_KEY = '0123456789abcdef0123456789abcdef';
+const UUID = '01234567-89ab-cdef-0123-456789abcdef';
+const SITE = 'https://example.com';
+const siteRows = rows => rows.map(([input, expected = input]) => [SITE + input, SITE + expected]);
+const STORAGE_OBJECT = 'https://firebasestorage.googleapis.com/v0/b/synthetic.appspot.com/o/a%2Fb.png';
+const SIGNED_V4 = 'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=synthetic%2F20260101%2Fregion%2Fs3%2Faws4_request';
 
-test('開き直す URL のパスから対象の項目を除き、ほかの区切りとホストを変えない', async () => {
-  const origin = 'https://example.com';
-  const removed = [
+const REOPEN_URL_TABLE = {
+  '項目の名前で除く': siteRows([
+    // 名前全体で判定する。大文字と小文字は区別せず、同じ名前は全部除く。
+    ['/a?token=1&access_token=2&id_token=3&refresh_token=4&auth_token=5', '/a'],
+    ['/a?Token=1&x=1&TOKEN=2&token=3', '/a?x=1'],
+    ['/a?token', '/a'],
+    ['/a?%74oken=1&y=%2F+%20&empty=&flag', '/a?y=%2F+%20&empty=&flag'],
+    ['/a?token=1&&x=1', '/a?&x=1'],
+    ['/a?x=1&token=1#section', '/a?x=1#section'],
+    ['/a?oauth_token=1&id_token_hint=2&jwt=3&private_token=4&job_token=5&feed_token=6&x=1', '/a?x=1'],
+    ['/a?PHPSESSID=1&jsessionid=2&CGISESSID=3&CFTOKEN=4&wstoken=5&X-Amz-Security-Token=6&x=1', '/a?x=1'],
+    ['/a?Private_Token=1&private_token=2', '/a'],
+    ['/a?zenid=1&x=1', '/a?x=1'],
+    ['/a?ZenID=1&zenid=2', '/a'],
+    ['/a?osCsid=1&x=1', '/a?x=1'],
+    ['/a?OSCSID=1', '/a'],
+  ]),
+  'フラグメント': siteRows([
+    ['/a#access_token=1&token_type=bearer&expires_in=60', '/a#token_type=bearer&expires_in=60'],
+    ['/a#state=a%20b&id_token=1', '/a#state=a%20b'],
+    ['/a#token=1', '/a'],
+    ['/a#/path?token=1', '/a#/path'],
+    ['/a#!/path?x=1&token=1', '/a#!/path?x=1'],
+    ['/a#/access_token=1&state=2', '/a#/state=2'],
+    ['/a#/access_token=1', '/a#/'],
+    ['/a#/callback#access_token=1', '/a#/callback'],
+    ['/a#redirect=/b?x=1&access_token=1', '/a#redirect=/b?x=1'],
+    ['/a?token=1#/path?token=2&x=1', '/a#/path?x=1'],
+    ['/a#phpsessid=1&x=1', '/a#x=1'],
+    ['/a#/path?jwt=1', '/a#/path'],
+    ['/a#zenid=1&osCsid=2&x=1', '/a#x=1'],
+  ]),
+  'ユーザー名とパスワード': [
+    ['https://user:synthetic@example.com/a?token=1&x=1', `${SITE}/a?x=1`],
+  ],
+  'パスの区切り': siteRows([
     ['/a;jsessionid=1', '/a'],
     ['/a;JSessionID=1/b;jsessionid=2?x=%2F', '/a/b?x=%2F'],
     ['/a;v=1;jsessionid=2;w=3/b%20c;x', '/a;v=1;w=3/b%20c;x'],
@@ -1230,34 +1219,140 @@ test('開き直す URL のパスから対象の項目を除き、ほかの区切
     ['/(S(abc))', '/'],
     ['/a/..;jsessionid=1/b', '/a/..;/b'],
     ['/a/.;jsessionid=1/b', '/a/.;/b'],
+  ]),
+  '特定のパスの sid': siteRows([
     ['/secur/frontdoor.jsp?sid=1&retURL=%2Fhome', '/secur/frontdoor.jsp?retURL=%2Fhome'],
     ['/site/secur/frontdoor.jsp?SID=1', '/site/secur/frontdoor.jsp'],
-  ];
-  const unchanged = [
-    '//other.example/a',
-    '/a%3Bjsessionid=1',
-    '/a;%6Asessionid=1',
-    '/a;jsessionids=1;xjsessionid=2',
-    '/a/jsessionid=1',
-    '/(X(1))/a',
-    '/(abc)/a',
-    '/(S(abc))x/a',
-    '/(Q(abc))/a',
-    '/f(S(abc))/a',
-    '/wiki/A_(B(c))',
-    '/page.jsp?sid=1',
-    '/frontdoor.jsp?sid=1',
-  ];
-  const reopen = async url => {
-    const context = suspendable();
-    context.browser.navigate(url, false, 5);
-    await flushBrowserLoads();
-    return reopenedUrl(context);
-  };
-  for (const [suffix, expected] of removed) {
-    const result = await reopen(origin + suffix);
-    assert.equal(result, origin + expected, suffix);
-    assert.equal(new URL(result).host, 'example.com', suffix);
+    ...['ucp', 'mcp', 'viewtopic', 'viewforum', 'viewonline', 'posting', 'memberlist']
+      .map(name => [`/forum/${name}.php?i=1&sid=${HEX_KEY}`, `/forum/${name}.php?i=1`]),
+    [`/adm/index.php?sid=${HEX_KEY}&i=1`, '/adm/index.php?i=1'],
+    [`/forum/download/file.php?id=1&sid=${HEX_KEY}`, '/forum/download/file.php?id=1'],
+    [`/UCP.php?SID=${HEX_KEY.toUpperCase()}`, '/UCP.php'],
+    // 形式の合う値が 1 つでもあれば、同じ名前は全部除く。
+    [`/ucp.php?sid=1&sid=${HEX_KEY}&x=1`, '/ucp.php?x=1'],
+  ]),
+  'cfid': siteRows([
+    [`/a.cfm?CFID=${UUID}&x=1`, '/a.cfm?x=1'],
+    [`/a.cfm?cfid=${UUID.toUpperCase()}`, '/a.cfm'],
+    // CFTOKEN と組の場合は、値の形を問わない。
+    ['/a.cfm?CFID=123&CFTOKEN=456&x=1', '/a.cfm?x=1'],
+    ['/a.cfm?cftoken=0&cfid=abc', '/a.cfm'],
+    ['/a.cfm?cfid=1&cfid=2&CFTOKEN', '/a.cfm'],
+    [`/a.cfm?cfid=1&cfid=${UUID}`, '/a.cfm'],
+    ['/a#CFID=123&CFTOKEN=456&x=1', '/a#x=1'],
+    [`/a#/path?cfid=${UUID}`, '/a#/path'],
+  ]),
+  'パスに含むキー': siteRows([
+    [`/tokenpluginfile.php/${HEX_KEY}/12/component/content/1/a%20b.pdf`, '/pluginfile.php/12/component/content/1/a%20b.pdf'],
+    [`/lms/tokenpluginfile.php/${HEX_KEY}/12/user/icon/f1?forcedownload=1#p`, '/lms/pluginfile.php/12/user/icon/f1?forcedownload=1#p'],
+    [`/tokenpluginfile.php/${HEX_KEY}/12/a/b?token=1&x=1`, '/pluginfile.php/12/a/b?x=1'],
+    // スラッシュ引数を使わない形。キーはクエリの token にある。
+    [`/tokenpluginfile.php?token=${HEX_KEY}&file=%2F12%2Fcomponent%2Fcontent%2Fa.pdf`, '/pluginfile.php?file=%2F12%2Fcomponent%2Fcontent%2Fa.pdf'],
+    [`/lms/tokenpluginfile.php?file=/12/a/b/c.png&token=${HEX_KEY}`, '/lms/pluginfile.php?file=/12/a/b/c.png'],
+  ]),
+  // ここから下は、どちらにするか迷う形と、その決定。
+  '署名付きのクエリは、パスとクエリを変えない': [
+    [`${SITE}/a.pdf?${SIGNED_V4}&X-Amz-Security-Token=synthetic%2Ftoken%3D%3D&X-Amz-Signature=synthetic`],
+    // 項目の名前の大文字と小文字は区別しない。
+    [`${SITE}/a?x-amz-algorithm=1&x-amz-credential=2&x-amz-signature=3&x-amz-security-token=4`],
+    // ほかの対象の項目が混ざっていても、署名の対象なので残す。
+    [`${SITE}/a?${SIGNED_V4}&token=synthetic&X-Amz-Signature=synthetic`],
+    [`${SITE}/a;jsessionid=1?${SIGNED_V4}&X-Amz-Signature=synthetic`],
+    [`${SITE}/a?AWSAccessKeyId=1&Expires=2&Signature=3&x-amz-security-token=4`],
+    [`${SITE}/a?X-Goog-Algorithm=1&X-Goog-Credential=2&X-Goog-Signature=3&token=4`],
+    [`${SITE}/a?token=1&Expires=2&Signature=3&Key-Pair-Id=4`],
+    [`${SITE}/a?token=1&Policy=2&Signature=3&Key-Pair-Id=4`],
+    // フラグメントはサーバーへ送らないので、署名の有無にかかわらず除く。
+    [`${SITE}/a?${SIGNED_V4}&X-Amz-Signature=synthetic#access_token=1`, `${SITE}/a?${SIGNED_V4}&X-Amz-Signature=synthetic`],
+    [`https://user:synthetic@example.com/a?${SIGNED_V4}&X-Amz-Security-Token=1&X-Amz-Signature=2`, `${SITE}/a?${SIGNED_V4}&X-Amz-Security-Token=1&X-Amz-Signature=2`],
+  ],
+  '署名の項目がそろわないクエリは、対象の項目を除く': siteRows([
+    ['/a?X-Amz-Security-Token=1&x=1', '/a?x=1'],
+    ['/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Security-Token=3', '/a?X-Amz-Algorithm=1&X-Amz-Credential=2'],
+    ['/a?X-Amz-Algorithm=1&X-Amz-Signature=2&X-Amz-Security-Token=3', '/a?X-Amz-Algorithm=1&X-Amz-Signature=2'],
+    ['/a?X-Amz-Credential=1&X-Amz-Signature=2&X-Amz-Security-Token=3', '/a?X-Amz-Credential=1&X-Amz-Signature=2'],
+    ['/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=&token=3', '/a?X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature='],
+    ['/a?Signature=1&Expires=2&token=3', '/a?Signature=1&Expires=2'],
+    ['/a?Signature=1&Key-Pair-Id=2&token=3', '/a?Signature=1&Key-Pair-Id=2'],
+    ['/a?x=1#X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=3&X-Amz-Security-Token=4', '/a?x=1#X-Amz-Algorithm=1&X-Amz-Credential=2&X-Amz-Signature=3'],
+  ]),
+  'ファイルの共有用の token は残す': [
+    [`${STORAGE_OBJECT}?alt=media&token=${UUID}`],
+    [`${STORAGE_OBJECT}?alt=media&token=${UUID}&access_token=1`, `${STORAGE_OBJECT}?alt=media&token=${UUID}`],
+    [`${STORAGE_OBJECT}?token=1`, STORAGE_OBJECT],
+    [`${SITE}/v0/b/a/o/b?alt=media&token=1`, `${SITE}/v0/b/a/o/b?alt=media`],
+  ],
+  '除かない形': siteRows([
+    ['/a?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token'],
+    ['/a??token=1'],
+    ['/a?q=a%20b+c&&x='],
+    ['/a?code=1&key=2&ticket=3&sid=4&session=5&api_key=6&apikey=7&SAMLart=8&SAMLResponse=9&cfid=10'],
+    ['/a?zenids=1&xoscsid=2&cftokens=3&cfid=4'],
+    ['/a?'],
+    ['/a#'],
+    ['/a#section'],
+    ['/a#token'],
+    ['/a#/token'],
+    ['/a#/path?pageToken=1'],
+    ['/a#/users/token=1'],
+    ['/a/token=1'],
+    ['//other.example/a'],
+    ['/a%3Bjsessionid=1'],
+    ['/a;%6Asessionid=1'],
+    ['/a;jsessionids=1;xjsessionid=2'],
+    ['/a/jsessionid=1'],
+    ['/(X(1))/a'],
+    ['/(abc)/a'],
+    ['/(S(abc))x/a'],
+    ['/(Q(abc))/a'],
+    ['/f(S(abc))/a'],
+    ['/wiki/A_(B(c))'],
+    ['/page.jsp?sid=1'],
+    ['/frontdoor.jsp?sid=1'],
+    // sid は、決まったパスと値の形がそろわなければ残す。
+    ['/ucp.php?sid=1'],
+    [`/ucp.php?sid=${HEX_KEY}0`],
+    [`/ucp.php?sid=g${HEX_KEY.slice(1)}`],
+    [`/index.php?sid=${HEX_KEY}`],
+    [`/search.php?sid=${HEX_KEY}`],
+    [`/file.php?sid=${HEX_KEY}`],
+    [`/myucp.php?sid=${HEX_KEY}`],
+    [`/ucp.php/a?sid=${HEX_KEY}`],
+    [`/a#/ucp.php?sid=${HEX_KEY}`],
+    // cfid は、UUID の形でも CFTOKEN との組でもなければ残す。
+    ['/a.cfm?cfid=123'],
+    [`/a.cfm?cfid=${HEX_KEY}`],
+    [`/a.cfm?cfid=${UUID}0`],
+    // キーの形が合わない URL と、ファイルのパスが続かない URL。
+    ['/tokenpluginfile.php/12/component/content/a.pdf'],
+    [`/tokenpluginfile.php/${HEX_KEY}0/12/a`],
+    [`/tokenpluginfile.php/${HEX_KEY}`],
+    [`/tokenpluginfile.php/${HEX_KEY}/`],
+    [`/mytokenpluginfile.php/${HEX_KEY}/12/a`],
+    [`/pluginfile.php/${HEX_KEY}/12/a`],
+    ['/tokenpluginfile.php?file=%2F12%2Fa'],
+    // パスの括弧にアプリの名前が付く形。
+    ['/app(c3ludGhldGlj)/a'],
+  ]),
+};
+// スラッシュ引数を使わない形で、キーの形が合わない値は、項目だけを除く。
+REOPEN_URL_TABLE['パスに含むキー'].push(...siteRows([
+  ['/tokenpluginfile.php?token=1&file=%2F12%2Fa', '/tokenpluginfile.php?file=%2F12%2Fa'],
+]));
+
+test('開き直す URL を表の通りにする', async t => {
+  for (const [group, rows] of Object.entries(REOPEN_URL_TABLE)) {
+    await t.test(group, async () => {
+      const failures = [];
+      for (const [input, expected = input] of rows) {
+        const context = suspendable();
+        context.browser.navigate(input, false, 5);
+        await flushBrowserLoads();
+        const actual = await reopenedUrl(context);
+        if (actual !== expected) failures.push({ input, expected, actual });
+        else if (new URL(actual).host !== new URL(input).host) failures.push({ input, actual, host: true });
+      }
+      assert.deepEqual(failures, []);
+    });
   }
-  for (const suffix of unchanged) assert.equal(await reopen(origin + suffix), origin + suffix, suffix);
 });

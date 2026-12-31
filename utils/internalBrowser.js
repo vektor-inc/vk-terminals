@@ -34,11 +34,29 @@ const LOGIN_PARAM_NAMES = new Set([
   'private_token', 'job_token', 'feed_token',
   // サーバーや製品が URL で受け取るセッションとトークン
   'jsessionid', 'phpsessid', 'cgisessid', 'cftoken', 'wstoken', 'x-amz-security-token',
+  'zenid', 'oscsid',
 ]);
 
 // Salesforce の frontdoor.jsp に限り、sid も除く。
 const FRONTDOOR_PATH = /\/secur\/frontdoor\.jsp$/i;
-const FRONTDOOR_PARAM_NAMES = new Set([...LOGIN_PARAM_NAMES, 'sid']);
+// 次のパスでは、値が 32 桁の 16 進数の sid があれば、クエリの sid を除く。
+const HEX_SID_PATH = /\/(?:ucp|mcp|viewtopic|viewforum|viewonline|posting|memberlist|adm\/index|download\/file)\.php$/i;
+const HEX_32 = /^[0-9a-f]{32}$/i;
+const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// パスの tokenpluginfile.php の直後にキーがあり、ファイルのパスが続く形。
+const PATH_FILE_KEY = /(\/)token(pluginfile\.php)\/[0-9a-f]{32}(?=\/[^/])/i;
+// スラッシュ引数を使わない形。キーはクエリの token にあり、ファイルのパスは file にある。
+const QUERY_FILE_KEY_PATH = /(\/)token(pluginfile\.php)$/i;
+
+// 署名付き URL のクエリと判定する項目の組。組の項目すべてに値がある場合に、署名付きとする。
+const SIGNED_QUERY_NAMES = [
+  ['x-amz-algorithm', 'x-amz-credential', 'x-amz-signature'],
+  ['x-goog-algorithm', 'x-goog-credential', 'x-goog-signature'],
+  ['awsaccesskeyid', 'expires', 'signature'],
+  ['key-pair-id', 'expires', 'signature'],
+  ['key-pair-id', 'policy', 'signature'],
+];
 
 // Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。
 const PATH_SESSION_PARAM = /;jsessionid(?=[=;]|$)[^;]*/gi;
@@ -69,6 +87,48 @@ function removeLoginParams(params, { requireValue = false, names = LOGIN_PARAM_N
   return kept.length === items.length ? null : kept.join('&');
 }
 
+// & でつないだ項目を、名前を小文字にした [名前, 値] の並びにする。
+function readParams(params) {
+  return [...new URLSearchParams(`&${params}`)].map(([name, value]) => [name.toLowerCase(), value]);
+}
+
+function isSignedQuery(entries) {
+  const filled = new Set(entries.filter(([, value]) => value).map(([name]) => name));
+  return SIGNED_QUERY_NAMES.some(required => required.every(name => filled.has(name)));
+}
+
+// ファイルの共有 URL の token は、ログインの状態を持たないため残す。
+function isSharedFileUrl({ hostname, pathname }, entries) {
+  return hostname === 'firebasestorage.googleapis.com' && /^\/v0\/b\/[^/]+\/o\//.test(pathname)
+    && entries.some(([name, value]) => name === 'alt' && value === 'media');
+}
+
+// 項目の並びとパスに応じて、除く名前を決める。cfid は、値が UUID の形か、cftoken と組の場合に除く。
+function loginParamNames(entries, path = '') {
+  const names = new Set(LOGIN_PARAM_NAMES);
+  if (entries.some(([name, value]) => name === 'cftoken' || (name === 'cfid' && UUID_VALUE.test(value)))) names.add('cfid');
+  if (FRONTDOOR_PATH.test(path)
+    || (HEX_SID_PATH.test(path) && entries.some(([name, value]) => name === 'sid' && HEX_32.test(value)))) names.add('sid');
+  return names;
+}
+
+// パスとクエリから対象の項目を除く。query は先頭の ? を含み、無ければ undefined。
+// 除くものが無い部分は、受け取った文字列のまま返す。
+function removeLoginRequestParts(parsed, path, query) {
+  const entries = query === undefined ? [] : readParams(query.slice(1));
+  // 署名付き URL は、パスやクエリを変えると開けなくなるため、そのまま返す。
+  if (isSignedQuery(entries)) return { path, query };
+  let keptPath = path ? removeLoginPathParts(path).replace(PATH_FILE_KEY, '$1$2') : path;
+  if (query === undefined) return { path: keptPath, query };
+  const names = loginParamNames(entries, keptPath);
+  if (isSharedFileUrl(parsed, entries)) names.delete('token');
+  if (entries.some(([name]) => name === 'file') && entries.some(([name, value]) => name === 'token' && HEX_32.test(value))) {
+    keptPath = keptPath.replace(QUERY_FILE_KEY_PATH, '$1$2');
+  }
+  const kept = removeLoginParams(query.slice(1), { names });
+  return { path: keptPath, query: kept === null ? query : kept && `?${kept}` };
+}
+
 // URL に書かれたユーザー名・パスワードと、パス・クエリ・フラグメントの対象の項目を除く。
 // 除くものが無い URL と HTTP(S) 以外は、文字列を変えずに返す。
 function removeUrlCredentials(url) {
@@ -85,14 +145,12 @@ function removeUrlCredentials(url) {
   const [, base, query, fragment] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(result);
   // origin はスキームからホスト・ポートまで。パスが // で始まっても、ホストは変わらない。
   const [, origin, path] = /^([^:]*:[/\\]*[^/\\]*)(.*)$/s.exec(base);
-  const keptPath = path ? removeLoginPathParts(path) : path;
-  const names = FRONTDOOR_PATH.test(keptPath) ? FRONTDOOR_PARAM_NAMES : LOGIN_PARAM_NAMES;
-  const keptQuery = query === undefined ? null : removeLoginParams(query.slice(1), { names });
+  const { path: keptPath, query: keptQuery } = removeLoginRequestParts(parsed, path, query);
   // フラグメントは、#/path?名前=値 のようなパスを除いた残りを項目の並びとして扱う。
   const [, route = '', params] = /^([^=&]*[?#]|!?\/)?(.*)$/s.exec(fragment?.slice(1) ?? '');
-  const keptParams = removeLoginParams(params, { requireValue: true });
-  if (keptPath === path && keptQuery === null && keptParams === null) return result;
-  const nextQuery = keptQuery === null ? query ?? '' : keptQuery && `?${keptQuery}`;
+  const keptParams = removeLoginParams(params, { requireValue: true, names: loginParamNames(readParams(params)) });
+  if (keptPath === path && keptQuery === query && keptParams === null) return result;
+  const nextQuery = keptQuery ?? '';
   let nextFragment = fragment ?? '';
   if (keptParams !== null) {
     const body = keptParams ? route + keptParams : route.replace(/[?#]$/, '');

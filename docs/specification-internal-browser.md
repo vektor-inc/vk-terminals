@@ -223,9 +223,19 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
    - 読み込み直すのは、消す直前に表示していたページ（読み込みの途中でも、表示が切り替わっていれば切り替わった先）。URL 欄から指定した読み込みは、表示が切り替わる前なら指定した URL を開く。
    - 開き直す HTTP(S) の URL からは、ユーザー名とパスワードを除く。どちらも無い URL は変えない。使い方ガイドから「戻る」「進む」で移る行き先は持ち越さない。
    - 開き直す HTTP(S) の URL からは、クエリと、名前=値を & でつないだ形のフラグメント（`#/path?名前=値` のようにパスが付く形を含む）にある次の項目も除く。名前全体で判定し、大文字と小文字は区別しない。同じ名前は全部除く。ほかの項目の並びと符号化、ページ内の位置を示すフラグメントは変えない。
-     - `token`・`access_token`・`id_token`・`refresh_token`・`auth_token`・`oauth_token`・`id_token_hint`・`jwt`・`private_token`・`job_token`・`feed_token`・`jsessionid`・`PHPSESSID`・`CGISESSID`・`CFTOKEN`・`wstoken`・`X-Amz-Security-Token`
+     - `token`・`access_token`・`id_token`・`refresh_token`・`auth_token`・`oauth_token`・`id_token_hint`・`jwt`・`private_token`・`job_token`・`feed_token`・`jsessionid`・`PHPSESSID`・`CGISESSID`・`CFTOKEN`・`wstoken`・`X-Amz-Security-Token`・`zenid`・`osCsid`
+     - `CFID` は、値が UUID の形（8-4-4-4-12 桁の 16 進数）のものがあるか、同じ並びに `CFTOKEN` がある場合に除く。それ以外は残す。
      - パスが `/secur/frontdoor.jsp` で終わる URL では、クエリの `sid` も除く。
+     - パスが `/ucp.php`・`/mcp.php`・`/viewtopic.php`・`/viewforum.php`・`/viewonline.php`・`/posting.php`・`/memberlist.php`・`/adm/index.php`・`/download/file.php` のいずれかで終わり、32 桁の 16 進数の `sid` がある URL では、クエリの `sid` を除く。ほかの URL の `sid` は残す。
+     - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` にある `alt=media` 付きの URL では、クエリの `token` を残す。
    - 開き直す HTTP(S) の URL のパスからは、各区切りの `;jsessionid=…` の項目と、区切り全体が ASP.NET の Cookie を使わない形式（`(S(…))`・`(A(…))`・`(F(…))` とその組み合わせ）のものを除く。大文字と小文字は区別しない。`%3B` で符号化された `;` は項目の区切りとして扱わない。項目を除くと `.`・`..` になる区切りは `;` を残す。ほかの区切りの並びと符号化は変えない。
+   - `tokenpluginfile.php/<32 桁の 16 進数>/…` の形の URL は、その 32 桁を除き、`pluginfile.php/…` にする。`tokenpluginfile.php?token=<32 桁の 16 進数>&file=…` の形は、`token` を除き、`pluginfile.php?file=…` にする。形が合わないパスは変えない。
+   - クエリに次の組のいずれかがすべて値つきである URL は、署名付き URL として、パスとクエリを変えない（フラグメントとユーザー名・パスワードは除く）。名前の大文字と小文字は区別しない。
+     - `X-Amz-Algorithm`・`X-Amz-Credential`・`X-Amz-Signature`
+     - `X-Goog-Algorithm`・`X-Goog-Credential`・`X-Goog-Signature`
+     - `AWSAccessKeyId`・`Expires`・`Signature`
+     - `Key-Pair-Id`・`Signature` と、`Expires` または `Policy`
+   - ここに挙げていない名前と形式の値は除かず、開き直す URL に残る。
 3. Service Worker の登録を消し、稼働しているものが無いことを確かめる。
 4. 保存データを消す。
 5. 起動中の Cookie ストアと、Cookie の保存ファイル（読み取り専用で開く）の両方に、有効な Cookie が無いことを確かめる。残っていれば Cookie を 3 回まで消し直す。

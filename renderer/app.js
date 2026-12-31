@@ -844,6 +844,7 @@ function openInternalBrowserMenu(button) {
 const openInternalBrowserClearData = window.VKInternalBrowserClearData.createClearDataDialog({
   document, focusTraps, escapeLayers,
   invoke: (...args) => VKIpc.invoke(...args),
+  on: (channel, listener) => VKIpc.on(channel, listener),
   canRestoreFocus: element => canRestoreModalFocus(element),
 });
 VKIpc.on('internal-browser:menu-command', id => {

@@ -415,12 +415,12 @@ test('期限が来たら取り消し、発行済みの書き込みが返るの�
 test('応答が期限を超えた消去は、残りの工程を続け、終わるまで読み込みと通信を止めたままにする', async t => {
   const hung = deferred();
   const { data, calls, named } = setup(t, { hanging: { clearStorageData: hung.promise }, clearTimeoutMs: 20, openTabs: 1 });
-  assert.deepEqual(await data.clear(), { ok: false, pending: true, tabs: 1 });
+  assert.deepEqual(await data.clear(), { ok: false, pending: true, runId: 1, tabs: 1 });
   assert.equal(data.requestGuard.blocked(), true);
   let loadable = false;
   data.requestGuard.pageLoad().then(() => { loadable = true; });
   const before = calls.length;
-  assert.deepEqual(await data.clear(), { ok: false, pending: true, tabs: 1 });
+  assert.deepEqual(await data.clear(), { ok: false, pending: true, runId: 1, tabs: 1 });
   assert.equal(calls.length, before);
   assert.equal(named('resumeTabs').length, 0);
   assert.equal(loadable, false);
@@ -436,10 +436,10 @@ test('応答が期限を超えた消去は、残りの工程を続け、終わ�
 test('時間が経っても終わらない消去は再起動を案内し、終わるまで新しい消去を始めない', async t => {
   const hung = deferred();
   const { data, calls } = setup(t, { hanging: { clearStorageData: hung.promise }, clearTimeoutMs: 10, clearRestartAfterMs: 30 });
-  assert.deepEqual(await data.clear(), { ok: false, pending: true, tabs: 0 });
+  assert.deepEqual(await data.clear(), { ok: false, pending: true, runId: 1, tabs: 0 });
   await sleep(40);
   const before = calls.length;
-  assert.deepEqual(await data.clear(), { ok: false, pending: true, restart: true, tabs: 0 });
+  assert.deepEqual(await data.clear(), { ok: false, pending: true, restart: true, runId: 1, tabs: 0 });
   assert.equal(calls.length, before);
   hung.resolve();
   await sleep(5);
@@ -605,9 +605,9 @@ const STATES = [
   },
   { name: '消去中', make: t => clearHeld(t, {}, 5), open: 'wait', network: 'cancel', clear: 'proceed', steps: 1 },
   { name: '消去が 30 秒超過', make: t => clearHeld(t, { clearTimeoutMs: 10 }, 30), open: 'wait', network: 'cancel',
-    clear: { ok: false, pending: true, tabs: 0 }, steps: 1 },
+    clear: { ok: false, pending: true, runId: 1, tabs: 0 }, steps: 1 },
   { name: '消去が 5 分超過', make: t => clearHeld(t, { clearTimeoutMs: 10, clearRestartAfterMs: 20 }, 40), open: 'wait', network: 'cancel',
-    clear: { ok: false, pending: true, restart: true, tabs: 0 }, steps: 1 },
+    clear: { ok: false, pending: true, restart: true, runId: 1, tabs: 0 }, steps: 1 },
   {
     name: '別のプロセスが保存領域を使用中',
     make: async t => {
@@ -932,4 +932,54 @@ test('実際の 2 つのプロセスで、共有は両立して占有は取れ�
   await occupying.kill();
   assert.equal(mine.share(), 'ok');
   assert.equal(mine.occupy(), 'ok');
+});
+
+test('途中経過を返した消去は、時間切れと結果を同じ実行の番号で知らせる', async t => {
+  const hung = deferred();
+  const states = [];
+  const { data } = setup(t, {
+    hanging: { clearStorageData: hung.promise }, clearTimeoutMs: 10, clearRestartAfterMs: 30, openTabs: 2,
+    onClearStateChange: state => states.push(state),
+  });
+  assert.deepEqual(await data.clear(), { ok: false, pending: true, runId: 1, tabs: 2 });
+  assert.deepEqual(states, []);
+  await sleep(40);
+  assert.deepEqual(states, [{ ok: false, pending: true, restart: true, runId: 1, tabs: 2 }]);
+  hung.resolve();
+  await sleep(5);
+  assert.deepEqual(states.slice(1), [{ ok: true, runId: 1, tabs: 2 }]);
+});
+
+test('途中経過を返した消去が失敗した場合も知らせ、次の実行は別の番号にする', async t => {
+  let failFirst;
+  const first = new Promise((_, reject) => { failFirst = reject; });
+  const hung = [{ promise: first }, deferred()];
+  let next = 0;
+  const states = [];
+  const hanging = { get clearStorageData() { return hung[next].promise; } };
+  const { data } = setup(t, { hanging, clearTimeoutMs: 10, onClearStateChange: state => states.push(state) });
+  assert.equal((await data.clear()).runId, 1);
+  failFirst(new Error('synthetic'));
+  await sleep(5);
+  next = 1;
+  assert.equal((await data.clear()).runId, 2);
+  hung[1].resolve();
+  await sleep(5);
+  assert.deepEqual(states, [{ ok: false, runId: 1, tabs: 0 }, { ok: true, runId: 2, tabs: 0 }]);
+});
+
+test('期限内に終わる消去は、状態を知らせない', async t => {
+  const states = [];
+  const { data } = setup(t, { onClearStateChange: state => states.push(state) });
+  assert.deepEqual(await data.clear(), { ok: true, tabs: 0 });
+  assert.deepEqual(states, []);
+});
+
+test('消去の状態は、アプリの画面にだけ送る', () => {
+  const root = path.join(__dirname, '..');
+  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+  assert.equal(source.split("'internal-browser:clear-state'").length - 1, 1);
+  assert.match(source, /win\.webContents\.send\('internal-browser:clear-state', state\)/);
+  const preload = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
+  assert.match(preload.match(/const ON_CHANNELS = new Set\(\[([\s\S]*?)\]\)/)[1], /'internal-browser:clear-state'/);
 });

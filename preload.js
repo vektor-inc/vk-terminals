@@ -148,6 +148,7 @@ const ON_CHANNELS = new Set([
   'app:close-shortcut',
   'internal-browser:user-input',
   'internal-browser:menu-command',
+  'internal-browser:clear-state',
 ]);
 
 // clipboard へ渡してよい文字列の上限（issue #325）。定義は utils/clipboardLimits.js の

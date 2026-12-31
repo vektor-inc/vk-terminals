@@ -10,22 +10,27 @@ function setup(results = [{ ok: true }]) {
   const { window } = new JSDOM('<button id="opener">⋯</button>');
   const { document } = window;
   const calls = [];
+  const listeners = [];
   const open = createClearDataDialog({
     document,
     focusTraps: { activate: (_modal, { initialFocus }) => { initialFocus.focus(); return () => {}; } },
     escapeLayers: createEscapeLayerStack(document),
     canRestoreFocus: element => element.isConnected,
+    on: (channel, listener) => { assert.equal(channel, 'internal-browser:clear-state'); listeners.push(listener); },
     invoke: (channel) => {
       calls.push(channel);
       const result = channel === 'internal-browser:clear-data' ? results.shift() : true;
-      return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
+      if (result instanceof Error) return Promise.reject(result);
+      // 関数は、応答の時期をテストから決める場合に使う。
+      return typeof result === 'function' ? result() : Promise.resolve(result);
     },
   });
   const opener = document.getElementById('opener');
   const buttons = () => [...document.querySelectorAll('.confirm-actions button')];
   const texts = () => buttons().map(button => button.textContent);
   const escape = () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  return { document, calls, open, opener, buttons, texts, escape };
+  const notify = state => listeners.forEach(listener => listener(state));
+  return { document, calls, open, opener, buttons, texts, escape, notify, listeners };
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -105,7 +110,9 @@ test('消去がまだ終わっていないときは、終わったら読み込�
   assert.match(messageOf(document), /消去がまだ終わっていません/);
   assert.match(messageOf(document), /消去が終わると読み込み直します/);
   assert.match(messageOf(document), /消去が終わるまで、アプリ内ブラウザのページは開けません。/);
-  assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
+  assert.match(messageOf(document), /終わったら、この画面に結果を表示します。/);
+  assert.deepEqual(visible(buttons), ['閉じる']);
+  assert.equal(document.activeElement, buttons()[0]);
 });
 
 test('再起動が必要なときは、再起動を案内して「閉じる」だけを出す', async () => {
@@ -129,4 +136,101 @@ test('別に起動しているアプリが使っているときは、消して�
     '別に起動しているアプリが、アプリ内ブラウザの保存データを使っています。そちらを終了してから、もう一度「すべて消す」を押してください。',
   ]);
   assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
+});
+
+const pending = { ok: false, pending: true, runId: 1, tabs: 1 };
+const openPending = async (results = [pending]) => {
+  const context = setup(results);
+  context.open(context.opener);
+  context.buttons()[1].click();
+  await settle();
+  return context;
+};
+const titleOf = document => document.querySelector('.confirm-message p').textContent;
+
+test('途中経過の画面は、同じ実行の通知で結果の画面へ切り替わる', async () => {
+  const cases = [
+    [{ ok: true }, /^ログイン情報を消しました。開いていたタブは自動で読み込み直します。$/, ['閉じる']],
+    [{ ok: false }, /消せなかった可能性があります。開いていたタブは/, ['閉じる', 'すべて消す']],
+    [{ ok: false, inUse: true }, /^ログイン情報は消していません。/, ['閉じる', 'すべて消す']],
+    [{ ok: false, restart: true }, /アプリを再起動してから/, ['閉じる']],
+    [{ ok: false, pending: true, restart: true }, /アプリを再起動してから/, ['閉じる']],
+  ];
+  for (const [state, expected, labels] of cases) {
+    const { document, buttons, notify } = await openPending();
+    const live = document.querySelector('[aria-live="polite"]');
+    notify({ ...state, runId: 1, tabs: 1 });
+    assert.equal(document.querySelector('[aria-live="polite"]'), live);
+    assert.match(live.textContent, expected);
+    assert.deepEqual(visible(buttons), labels);
+    assert.equal(document.activeElement, buttons()[0]);
+  }
+});
+
+test('時間切れで再起動の画面になった後に消去が終わったら、結果の画面にする。結果の後の通知は使わない', async () => {
+  const { document, notify } = await openPending();
+  notify({ ...pending, restart: true });
+  assert.match(messageOf(document), /アプリを再起動してから/);
+  notify({ ok: true, runId: 1, tabs: 1 });
+  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+  notify({ ...pending, restart: true });
+  notify({ ok: false, runId: 1, tabs: 1 });
+  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+});
+
+test('別の実行の通知では、画面を変えない', async () => {
+  const { document, notify } = await openPending([{ ...pending, runId: 2 }]);
+  const before = messageOf(document);
+  notify({ ok: true, runId: 1, tabs: 1 });
+  notify({ ok: false, pending: true, restart: true, runId: 3, tabs: 1 });
+  assert.equal(messageOf(document), before);
+});
+
+test('閉じた後と、開き直して確認の画面にいる間の通知では、画面を開かず、フォーカスも変えない', async () => {
+  const { document, open, opener, buttons, notify, listeners } = await openPending();
+  buttons()[0].click();
+  opener.blur();
+  notify({ ok: true, runId: 1, tabs: 1 });
+  assert.equal(document.querySelector('.confirm-overlay'), null);
+  assert.equal(document.activeElement, document.body);
+  open(opener);
+  const before = messageOf(document);
+  buttons()[1].focus();
+  notify({ ok: true, runId: 1, tabs: 1 });
+  assert.equal(messageOf(document), before);
+  assert.equal(document.activeElement, buttons()[1]);
+  assert.equal(listeners.length, 1);
+});
+
+test('開き直して「すべて消す」を押すと実行中の消去の途中経過を出し、その後の結果を受け取る', async () => {
+  const { document, open, opener, buttons, notify } = await openPending([pending, pending]);
+  buttons()[0].click();
+  open(opener);
+  buttons()[1].click();
+  await settle();
+  assert.match(messageOf(document), /消去がまだ終わっていません/);
+  notify({ ok: true, runId: 1, tabs: 1 });
+  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+});
+
+test('消去の応答より先に通知が届いた場合も、後の状態を出す', async () => {
+  const restart = { ...pending, restart: true };
+  const done = { ok: true, runId: 1, tabs: 1 };
+  for (const [states, expected] of [
+    [[done], 'ログイン情報を消しました。'],
+    [[restart, done], 'ログイン情報を消しました。'],
+    [[done, restart], 'ログイン情報を消しました。'],
+    [[{ ok: true, runId: 9, tabs: 1 }], '消去がまだ終わっていません。'],
+  ]) {
+    let respond;
+    const { document, open, opener, buttons, notify } = setup([() => new Promise(resolve => { respond = resolve; })]);
+    open(opener);
+    buttons()[1].click();
+    states.forEach(notify);
+    assert.match(messageOf(document), /開いているタブは、消した後に/);
+    respond(pending);
+    await settle();
+    assert.equal(titleOf(document), expected);
+    assert.equal(document.activeElement, buttons()[0]);
+  }
 });

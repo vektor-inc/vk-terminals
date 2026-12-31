@@ -255,6 +255,8 @@ function withTimeout(promise, ms, onTimeout) {
  * @param {Function} [deps.inspectStore] 保存ファイルの中身を確かめる
  * @param {Function} deps.getLockPath 共有と占有に使うファイルのパスを返す（セッションを作らずに呼べること）
  * @param {Function} [deps.onStalledChange] 画面の案内の種類が変わったときに呼ぶ
+ * @param {Function} [deps.onClearStateChange] 途中経過を返した消去の状態が変わったときに呼ぶ。
+ *   引数は clear() の戻り値の形に実行の番号（runId）を加えたもの
  * @param {object} [deps.log] warn を持つログ出力先
  * @returns {object} { onStorageReady, startCookieResave, pendingCookieResave, clear, requestGuard }
  */
@@ -263,7 +265,7 @@ function createInternalBrowserData({
   tabs = { suspend: () => 0, resume: () => {} }, getPages = () => [],
   resaveTimeoutMs = RESAVE_TIMEOUT_MS, clearTimeoutMs = CLEAR_TIMEOUT_MS, clearRestartAfterMs = CLEAR_RESTART_AFTER_MS,
   pageStopTimeoutMs = PAGE_STOP_TIMEOUT_MS, storageWaitMs = STORAGE_WAIT_MS, storageNoticeMs = STORAGE_NOTICE_MS,
-  getLockPath, onStalledChange = () => {},
+  getLockPath, onStalledChange = () => {}, onClearStateChange = () => {},
 }) {
   // このプロセスが専用のセッションを使ってよいかは、ここの状態だけで決める。
   // ページの読み込み・通信・画面の案内は、すべてこの状態を見る。
@@ -272,6 +274,8 @@ function createInternalBrowserData({
   let resaving = null;
   let cancelResave = () => {};
   let clearing = null;
+  // 消去の実行ごとの番号。画面は、表示中の実行の状態だけを受け取る。
+  let clearRuns = 0;
   // 応答を待っている Cookie の書き込み（同時に 1 件）と、結果が分からなくなった書き込みがあるか。
   let writing = null;
   let writeUnknown = false;
@@ -599,19 +603,30 @@ function createInternalBrowserData({
    * 開いているページを閉じ、全サイトの Cookie・保存データ・HTTP 認証の記憶・キャッシュを消して、タブを読み込み直す。
    * 消す処理がすべて終わるまで、新しいページの読み込みと通信を止める。
    *
-   * @returns {Promise<{ok: boolean, tabs: number, pending?: boolean, restart?: boolean, inUse?: boolean}>}
+   * @returns {Promise<{ok: boolean, tabs: number, runId?: number, pending?: boolean, restart?: boolean, inUse?: boolean}>}
    *   消し残した可能性があれば ok: false。tabs はページを閉じたタブの数。
    *   処理がまだ終わっていなければ pending: true、アプリの再起動が必要なら restart: true、
-   *   別のプロセスが使っていて消していなければ inUse: true
+   *   別のプロセスが使っていて消していなければ inUse: true。
+   *   pending: true の応答には runId を付け、その後の変化は onClearStateChange へ渡す
    */
   function clear() {
-    const unfinished = run => ({ ok: false, pending: true, tabs: run.tabs, ...(run.overdue ? { restart: true } : {}) });
+    const unfinished = run => ({
+      ok: false, pending: true, runId: run.id, tabs: run.tabs, ...(run.overdue ? { restart: true } : {}),
+    });
     if (clearing) return clearing.expired ? Promise.resolve(unfinished(clearing)) : clearing.response;
-    const run = { expired: false, overdue: false, tabs: 0, response: null };
+    const run = { id: ++clearRuns, expired: false, overdue: false, tabs: 0, response: null };
     clearing = run;
     update();
     // 期限が来ても画面へ途中経過を返すだけで、処理は続け、読み込みと通信も止めたままにする。
-    const restartTimer = setTimeout(() => { run.overdue = true; run.expired = true; }, clearRestartAfterMs);
+    const notify = state => {
+      try { onClearStateChange(state); }
+      catch (_) { log.warn('[vk-terminals] internal browser data clear state notification failed'); }
+    };
+    const restartTimer = setTimeout(() => {
+      run.overdue = true;
+      run.expired = true;
+      notify(unfinished(run));
+    }, clearRestartAfterMs);
     restartTimer.unref?.();
     // 読み込みと通信を再開するのは、処理が終わったときだけ。タブはここで（成否によらず）読み込み直す。
     const resume = () => {
@@ -625,7 +640,12 @@ function createInternalBrowserData({
       onStorageReady(resume);
     };
     const work = runClear(run).catch(() => ({ ok: false })).finally(release)
-      .then(result => ({ ...result, tabs: run.tabs }));
+      .then(result => {
+        const finished = { ...result, tabs: run.tabs };
+        // 途中経過を返した後に終わった場合は、結果を画面へ知らせる。
+        if (run.expired) notify({ ...finished, runId: run.id });
+        return finished;
+      });
     run.response = withTimeout(work, clearTimeoutMs, () => { run.expired = true; return unfinished(run); });
     return run.response;
   }

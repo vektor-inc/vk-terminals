@@ -30,6 +30,10 @@ const internalBrowserData = createInternalBrowserData({
   isEncryptionAvailable: () => canEncrypt(safeStorage),
   getLockPath: () => path.join(app.getPath('sessionData'), STORAGE_LOCK_FILE),
   onStalledChange: () => internalBrowser?.refreshTabs(),
+  // 送り先は、消去を受け付けるアプリの画面だけ。
+  onClearStateChange: (state) => {
+    if (win && !win.isDestroyed()) win.webContents.send('internal-browser:clear-state', state);
+  },
   tabs: { suspend: () => internalBrowser?.suspendTabs(), resume: () => internalBrowser?.resumeTabs() },
   getPages: () => webContents.getAllWebContents().filter(contents => contents.session === session.fromPartition(PARTITION)),
 });

@@ -42,10 +42,9 @@ const VIEWS = {
       '消去がまだ終わっていません。',
       '消去が終わるまで、アプリ内ブラウザのページは開けません。',
       ...(closed ? ['開いていたタブは、消去が終わると読み込み直します。'] : []),
-      'しばらく待ってから、もう一度「すべて消す」を押してください。',
+      '終わったら、この画面に結果を表示します。',
     ],
     cancel: '閉じる',
-    action: CLEAR_ACTION,
   },
   inUse: {
     message: () => [
@@ -64,6 +63,15 @@ const VIEWS = {
   },
 };
 
+// main の応答と通知の内容を、画面の種類にする。
+function viewName(result) {
+  if (result?.ok === true) return 'done';
+  if (result?.restart === true) return 'restart';
+  if (result?.pending === true) return 'pending';
+  if (result?.inUse === true) return 'inUse';
+  return 'failed';
+}
+
 /**
  * 画面を開く関数を作る。
  *
@@ -72,11 +80,15 @@ const VIEWS = {
  * @param {object} deps.focusTraps focusTrap.js のスタック
  * @param {object} deps.escapeLayers escapeLayer.js のスタック
  * @param {Function} deps.invoke main の呼び出し
+ * @param {Function} deps.on main からの通知の受け取り
  * @param {Function} deps.canRestoreFocus 閉じた後に元の要素へフォーカスを戻せるか
  * @returns {Function} 画面を開く。開いている間の呼び出しは無視する
  */
-function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, canRestoreFocus }) {
+function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, on, canRestoreFocus }) {
   let open = false;
+  // 開いている画面だけが、消去の状態の通知を受け取る。
+  let receive = () => {};
+  on('internal-browser:clear-state', state => receive(state));
 
   return function openClearDataDialog(restoreFocusElement = document.activeElement) {
     if (open) return;
@@ -111,11 +123,15 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
     document.body.append(overlay);
 
     let running = false;
+    // 途中経過を表示している実行の番号と、消去の応答より先に届いた通知（実行の番号ごと）。
+    let shownRunId = null;
+    const early = new Map();
     let unregisterEscapeLayer = () => {};
     let releaseFocusTrap = () => {};
     const close = () => {
       // 消している間は閉じない（結果を必ず見せる）。
       if (running) return;
+      receive = () => {};
       unregisterEscapeLayer();
       releaseFocusTrap();
       const active = document.activeElement;
@@ -128,6 +144,8 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       const view = VIEWS[name];
       message.replaceChildren(...view.message(tabs > 0).map(text => element('p', '', text)));
       cancelButton.textContent = view.cancel;
+      // 隠すボタンにフォーカスが残らないようにする。
+      if (!view.action && document.activeElement === actionButton) cancelButton.focus();
       actionButton.hidden = !view.action;
       if (!view.action) return;
       const [className, label] = view.action;
@@ -141,6 +159,8 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
     };
     const clear = async () => {
       setRunning(true);
+      shownRunId = null;
+      early.clear();
       actionButton.textContent = '消しています…';
       // 無効にしたボタンからフォーカスが外れないよう、モーダル本体へ移す。
       modal.focus();
@@ -148,13 +168,25 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       try { result = await invoke('internal-browser:clear-data'); }
       catch (_) { result = null; }
       setRunning(false);
-      let name = 'failed';
-      if (result?.ok === true) name = 'done';
-      else if (result?.restart === true) name = 'restart';
-      else if (result?.pending === true) name = 'pending';
-      else if (result?.inUse === true) name = 'inUse';
-      show(name, result?.tabs);
+      // 途中経過の応答より先に結果などの通知が届いていたら、通知の内容を出す。
+      if (result?.pending === true) {
+        result = early.get(result.runId) ?? result;
+        if (result.pending === true) shownRunId = result.runId;
+      }
+      early.clear();
+      show(viewName(result), result?.tabs);
       cancelButton.focus();
+    };
+    receive = state => {
+      if (running) {
+        // 同じ実行の結果が先に届いていれば、途中の状態で上書きしない。
+        const kept = early.get(state.runId);
+        if (!kept || kept.pending === true) early.set(state.runId, state);
+        return;
+      }
+      if (shownRunId === null || state.runId !== shownRunId) return;
+      if (state.pending !== true) shownRunId = null;
+      show(viewName(state), state.tabs);
     };
 
     cancelButton.addEventListener('click', close);

@@ -925,12 +925,66 @@ test('表示中の URL が開けない形式なら、読み込みで追跡して
     context.page().getURL = () => url;
     assert.equal(await reopenedUrl(context), PAGE_A, url);
   }
-  // URL 欄の読み込みとして開き直せない長さのリダイレクト先は、指定した URL を開き直す。
-  const context = await opened();
-  context.browser.navigate(PAGE_B, false, 5);
+});
+
+// URL 欄に入力できる長さを超える URL。
+const LONG_URL = `${PAGE_C}?${'x'.repeat(2048)}`;
+
+test('入力の上限より長いリダイレクト先も開き直し、完了と失敗を元の要求番号で受け取る', async () => {
+  for (const [settle, result] of [['complete', 'completed'], ['fail', 'failed']]) {
+    for (const reload of [false, true]) {
+      const context = await opened();
+      const { browser, states, page } = context;
+      const toolbar = toolbarWaitingFor(5);
+      browser.navigate(PAGE_B, false, 5);
+      await flushBrowserLoads();
+      page().commitDocument(LONG_URL, page().loads.at(-1).loaderId);
+      context.suspend();
+      toolbar.receive(states());
+      assert.equal(toolbar.active(), true);
+      // 閉じている間の手動の再読み込みでも、同じページを開く。
+      if (reload) assert.equal(browser.action('reload'), true);
+      await context.resume();
+      assert.equal(page().requestedUrl, LONG_URL);
+      if (settle === 'complete') await page().complete(LONG_URL);
+      else await page().fail(-105, LONG_URL);
+      toolbar.receive(states());
+      assert.equal(toolbar.active(), false);
+      assert.deepEqual(endings(states(), 5), [result]);
+    }
+  }
+});
+
+test('ページから開いた新しいタブは、表示前に閉じても読み込み先を開き直す', async () => {
+  for (const url of [PAGE_B, LONG_URL]) {
+    const context = await opened();
+    context.page().openHandler({ url, disposition: 'foreground-tab' });
+    await flushBrowserLoads();
+    assert.equal(await reopenedUrl(context), url);
+  }
+});
+
+test('保存領域の共有を待ってから開き直す場合も、長い URL を開く', async () => {
+  let ready = true;
+  const context = setup({ requestGuard: guard({ storageReady: () => ready }) });
+  const page = () => context.views.at(-1).webContents;
+  context.browser.navigate(PAGE_A, false, 1);
   await flushBrowserLoads();
-  context.page().commitDocument(`${PAGE_C}?${'x'.repeat(2048)}`, context.page().loads.at(-1).loaderId);
-  assert.equal(await reopenedUrl(context), PAGE_B);
+  page().commitDocument(LONG_URL, page().loads.at(-1).loaderId);
+  context.browser.suspendTabs();
+  ready = false;
+  context.browser.resumeTabs();
+  assert.equal(context.browser.action('reload'), true);
+  assert.equal(context.views.length, 1);
+  ready = true;
+  context.browser.resumeTabs();
+  await flushBrowserLoads();
+  assert.equal(page().requestedUrl, LONG_URL);
+});
+
+test('長さの制限を外す指定は、アプリ内ブラウザの操作の入口からは渡せない', async () => {
+  const context = await opened();
+  assert.equal(context.browser.navigate(LONG_URL, false, 5, { restore: true }), false);
 });
 
 // 保存領域の共有を待っている状態。ready() で共有を取れたことにする。

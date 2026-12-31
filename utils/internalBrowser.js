@@ -107,11 +107,11 @@ function createBrowserTab(id, host) {
   }
 
   // 開き直せる形式の URL だけを返す（空の文書などは使わない）。
-  function getDocumentUrl(accepts = isNavigationUrl) {
+  function getDocumentUrl() {
     const contents = view?.webContents;
     if (!contents || contents.isDestroyed?.()) return '';
     const url = contents.getURL();
-    return accepts(url) ? url : '';
+    return isNavigationUrl(url) ? url : '';
   }
 
   // 遷移が終わったか、遷移先のメイン文書が確定して表示が切り替わったか。
@@ -393,8 +393,9 @@ function createBrowserTab(id, host) {
     }
   }
 
-  function navigate(url, fromPage = false, requestId, { syntheticHelpBack = false } = {}) {
-    if (!(fromPage ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
+  // restore は閉じたページを開き直すときだけの指定（openSuspended）。一度開いた URL には入力の長さ制限を掛けない。
+  function navigate(url, fromPage = false, requestId, { syntheticHelpBack = false, restore = false } = {}) {
+    if (!(fromPage || restore ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
     if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0)) return false;
     if (isHelpUrl(url)) { loadHelp(url).catch(() => {}); return true; }
     dropSuspended();
@@ -557,7 +558,7 @@ function createBrowserTab(id, host) {
   function openSuspended() {
     const { url, fromPage, requestId } = suspended;
     suspended = null;
-    if (!isHelpUrl(url)) return navigate(url, fromPage, requestId);
+    if (!isHelpUrl(url)) return navigate(url, fromPage, requestId, { restore: true });
     loadHelp(url).catch(() => {});
     return true;
   }
@@ -825,9 +826,9 @@ function createBrowserTab(id, host) {
     const pending = !!activeLoad && !activeLoad.done;
     const requestId = pending ? navigationRequestId ?? undefined : undefined;
     // 消す直前に表示していたページを開き直す。表示が切り替わる前の URL 指定の読み込みは、その指定先にする。
-    const url = (isDocumentSettled()
-      ? failedUrl || getDocumentUrl(requestId === undefined ? isNavigationUrl : isBrowserUrl)
-      : pendingUrl || shownUrl) || getTabUrl();
+    // 表示したページがまだ無いタブは、読み込み先を開き直す。
+    const url = (isDocumentSettled() ? failedUrl || getDocumentUrl() : pendingUrl || shownUrl)
+      || getTabUrl() || (pending ? activeLoad.url : '');
     destroy();
     navigationReady = null;
     navigationInitialized = false;

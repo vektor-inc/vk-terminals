@@ -157,22 +157,25 @@ function createStorageLock(getPath) {
   const share = () => {
     if (mode) return 'ok';
     const result = storage.take(['BEGIN', 'SELECT count(*) FROM sqlite_master']);
-    if (result === 'ok') mode = 'shared';
+    if (result === 'ok') {
+      mode = 'shared';
+      switching.end();
+    }
     return result;
   };
-  // 共有を取り直してから、切り替え用を放す。
+  // 切り替え用は、共有を取り直せたときに share() が放す。
   const restore = () => {
     storage.end();
     mode = null;
-    const result = share();
-    switching.end();
-    return result;
+    return share();
   };
   return {
     share,
     // 切り替え用を取れなければ、共有を保ったまま占有をあきらめる。
     occupy() {
       if (mode === 'exclusive') return 'ok';
+      const shared = share();
+      if (shared !== 'ok') return shared;
       const turn = switching.take(['BEGIN EXCLUSIVE']);
       if (turn !== 'ok') return turn;
       storage.end();
@@ -280,8 +283,9 @@ function createInternalBrowserData({
   let noticeTimer = null;
   let waitedLong = false;
   let lockFailed = false;
-  // 共有を取れた後に呼ぶ処理（登録の順）。
+  // 共有を取れた後に呼ぶ処理（登録の順）と、それを呼んでいる間か。
   const readyQueue = [];
+  let preparing = false;
 
   // 画面に出す案内の種類。'restart'（再起動してほしい） / 'waiting'（別のアプリの処理待ち） / null。
   const notice = () => {
@@ -324,10 +328,7 @@ function createInternalBrowserData({
       poll = null;
       waitedLong = false;
       // 待っている読み込みと通信を確かめ直させる前に、準備を済ませる。
-      for (const ready of readyQueue.splice(0)) {
-        try { ready(); }
-        catch (_) { log.warn('[vk-terminals] internal browser setup failed'); }
-      }
+      prepare();
     } else if (!poll) {
       poll = setInterval(acquire, storageWaitMs);
       poll.unref?.();
@@ -336,6 +337,18 @@ function createInternalBrowserData({
     }
     update();
     return result;
+  }
+
+  // 共有を持っている間だけ順に進め、途中で失ったら残りは取り直すまで待つ。
+  function prepare() {
+    if (preparing) return;
+    preparing = true;
+    while (lock.held() && readyQueue.length) {
+      const ready = readyQueue.shift();
+      try { ready(); }
+      catch (_) { log.warn('[vk-terminals] internal browser setup failed'); }
+    }
+    preparing = false;
   }
 
   // 専用のセッションを作る処理は、ここへ渡す。共有を持っていればすぐ呼び、無ければ取れた後に登録の順で呼ぶ。
@@ -530,6 +543,7 @@ function createInternalBrowserData({
     const browserSession = getSession();
     for (const id of inFlight) stale.add(id);
     let ok = true;
+    let restart = false;
     // 1 つ失敗しても、残りは消す。
     const attempt = async (name, step) => {
       try { return await step(); }
@@ -571,12 +585,14 @@ function createInternalBrowserData({
       if (!left || !stored || (left.length === 0 && stored.valid === 0)) break;
       if (retry === CLEAR_COOKIE_RETRIES) {
         ok = false;
+        // 保存ファイルにだけ行が残る場合は、アプリを再起動してから消すことを案内する。
+        restart = left.length === 0;
         log.warn(`[vk-terminals] internal browser data clear left cookies (${left.length} in memory, ${stored.valid} on disk)`);
         break;
       }
       await attempt('clearData', () => browserSession.clearData({ dataTypes: ['cookies'] }));
     }
-    return { ok };
+    return { ok, ...(restart ? { restart: true } : {}) };
   }
 
   /**

@@ -743,3 +743,169 @@ test('保存領域の共有を取るまではセッションもページも作�
   assert.equal(states().filter(state => state.tabId === 1).at(-1).navigationRequestId, 7);
   browser.destroy();
 });
+
+// 画面の操作列が、要求番号の要求をどう受け取るか。app.js の状態の受け口をそのまま動かす。
+function toolbarWaitingFor(requestId) {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  const handler = source.match(/VKIpc\.on\('internal-browser:state', state => \{[\s\S]*?\n\}\);/)[0];
+  const element = () => ({ dataset: {}, querySelector: element, querySelectorAll: () => [], getAttribute() {}, setAttribute() {}, contains: () => false, replaceChildren() {} });
+  const announced = [];
+  let handle;
+  const context = require('node:vm').createContext({
+    VKIpc: { on: (_channel, listener) => { handle = listener; } }, internalBrowserSidebar: { querySelector: element },
+    setInternalBrowserNavigationStatus: message => announced.push(message), hideInternalBrowserContent() {},
+    syncInternalBrowserLayout() {}, syncInternalBrowserEmptyView() {}, syncInternalBrowserExternalTarget() {},
+    focusInternalBrowserToolbar() {}, formatInternalBrowserDestination: url => url,
+    internalBrowserAddress: { value: '' }, document: { activeElement: null }, URL,
+  });
+  require('node:vm').runInContext(`var internalBrowserUrl = '', internalBrowserPendingUrl = '', internalBrowserFailedUrl = '',
+    internalBrowserAddressHasDraft = false, internalBrowserHasPage = true, internalBrowserNavigationActive = true,
+    internalBrowserActiveRequestId = ${requestId}, internalBrowserOperationId = 0, internalBrowserFinishedOperationId = 0,
+    internalBrowserSubmittedUrl = 'submitted'; ${handler}`, context);
+  let fed = 0;
+  return {
+    // まだ渡していない状態を順に渡し、終了の読み上げだけを返す。
+    receive(states) {
+      for (const state of states.slice(fed)) handle(state);
+      fed = states.length;
+      return announced.filter(message => message !== 'ページを読み込み中' && message !== '');
+    },
+    next(id) {
+      context.internalBrowserNavigationActive = true;
+      context.internalBrowserActiveRequestId = id;
+    },
+    active: () => context.internalBrowserNavigationActive,
+  };
+}
+
+const completed = 'ページの読み込みが完了しました';
+const superseded = '別の操作で読み込みが置き換えられました';
+// その要求番号で終了を知らせた操作の一覧（同じ操作の送り直しは 1 件に数える）。
+const endings = (states, requestId) => [...new Map(states
+  .filter(state => state.navigationRequestId === requestId && state.navigationResult !== null)
+  .map(state => [state.navigationOperationId, state.navigationResult])).values()];
+
+// 消去と同じ順に、止めてからページを閉じ、後で読み込み直す。
+function suspendable() {
+  let gate = null;
+  let open = null;
+  const context = setup({ requestGuard: guard({ pageLoad: () => gate }) });
+  return {
+    ...context,
+    suspend() {
+      context.browser.suspendTabs();
+      gate = new Promise(resolve => { open = resolve; });
+    },
+    async resume() {
+      open();
+      gate = null;
+      context.browser.resumeTabs();
+      await flushBrowserLoads();
+    },
+    page: () => context.views.at(-1).webContents,
+  };
+}
+
+test('応答待ちのページを閉じて読み込み直しても、完了と失敗を操作列が同じ要求番号で受け取る', async () => {
+  for (const [settle, result] of [
+    [page => page.complete('https://example.com/a'), [completed]],
+    [page => page.fail(-105, 'https://example.com/a'), ['']],
+  ]) {
+    for (const reload of [false, true]) {
+      const { browser, states, suspend, resume, page } = suspendable();
+      const toolbar = toolbarWaitingFor(5);
+      browser.navigate('https://example.com/a', false, 5);
+      await flushBrowserLoads();
+      suspend();
+      toolbar.receive(states());
+      assert.equal(toolbar.active(), true);
+      if (reload) assert.equal(browser.action('reload'), true);
+      await resume();
+      await settle(page());
+      toolbar.receive(states());
+      assert.equal(toolbar.active(), false);
+      assert.deepEqual(endings(states(), 5), [result[0] ? 'completed' : 'failed']);
+    }
+  }
+});
+
+test('閉じたページを読み込み直す前に別の操作をしたら、元の要求の終了を 1 回知らせる', async () => {
+  for (const replace of [browser => browser.navigate('https://example.com/b', false, 6), browser => browser.openHelp()]) {
+    const { browser, states, suspend } = suspendable();
+    browser.navigate('https://example.com/a', false, 5);
+    await flushBrowserLoads();
+    suspend();
+    replace(browser)?.catch?.(() => {});
+    assert.deepEqual(endings(states(), 5), ['superseded']);
+  }
+});
+
+// 保存領域の共有を待っている状態。ready() で共有を取れたことにする。
+function waitingStorage() {
+  let run = null;
+  let ready = false;
+  let gate = null;
+  let open = null;
+  const context = setup({ requestGuard: guard({ storageReady: () => ready, onStorageReady: callback => { run = callback; }, pageLoad: () => gate }) });
+  return {
+    ...context,
+    async ready(prepare) {
+      gate = new Promise(resolve => { open = resolve; });
+      ready = true;
+      run();
+      prepare?.(context.views[0]?.webContents);
+      open();
+      gate = null;
+      await flushBrowserLoads();
+    },
+  };
+}
+
+test('共有の取得待ちで URL を入力してから使い方ガイドを開くと、元の要求が終わり、ガイドの結果が操作列に届く', async () => {
+  const { browser, states, views, ready } = waitingStorage();
+  const toolbar = toolbarWaitingFor(5);
+  browser.navigate('https://example.com/a', false, 5);
+  browser.openHelp();
+  assert.deepEqual(toolbar.receive(states()), [superseded]);
+  assert.deepEqual(endings(states(), 5), ['superseded']);
+  await ready(page => {
+    const loadURL = page.loadURL;
+    page.loadURL = async url => {
+      if (url === 'about:blank') return loadURL(url);
+      page.setDocumentUrl(url);
+      page.emit('did-finish-load');
+    };
+  });
+  assert.equal(views.length, 1);
+  assert.deepEqual(toolbar.receive(states()), [superseded, completed]);
+  assert.equal(toolbar.active(), false);
+  assert.equal(states().at(-1).url, 'vk-terminals-help://guide/');
+});
+
+test('共有の取得待ちで URL を続けて入力すると、元の要求が終わり、後の要求の結果が操作列に届く', async () => {
+  const { browser, states, views, ready } = waitingStorage();
+  const toolbar = toolbarWaitingFor(5);
+  browser.navigate('https://example.com/a', false, 5);
+  toolbar.next(6);
+  browser.navigate('https://example.com/b', false, 6);
+  await ready();
+  await views[0].webContents.complete('https://example.com/b');
+  assert.deepEqual(toolbar.receive(states()), [completed]);
+  assert.equal(toolbar.active(), false);
+  assert.deepEqual([endings(states(), 5), endings(states(), 6)], [['superseded'], ['completed']]);
+});
+
+test('共有の取得待ちのタブを閉じたら読み込まず、残ったタブの要求は結果まで届く', async () => {
+  const { browser, states, views, ready } = waitingStorage();
+  browser.navigate('https://example.com/a', false, 5);
+  const other = browser.newTab();
+  browser.navigate('https://example.com/b', false, 6);
+  browser.closeTab(1);
+  const sent = states().length;
+  await ready();
+  assert.equal(views.length, 1);
+  await views[0].webContents.complete('https://example.com/b');
+  assert.deepEqual(views[0].webContents.loads.map(load => load.url), ['https://example.com/b']);
+  assert.equal(states().slice(sent).every(state => state.tabId === other), true);
+  assert.deepEqual(endings(states(), 6), ['completed']);
+});

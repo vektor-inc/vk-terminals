@@ -375,6 +375,7 @@ function createBrowserTab(id, host) {
     if (!(fromPage ? isNavigationUrl(url) : isBrowserUrl(url))) return false;
     if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0)) return false;
     if (isHelpUrl(url)) { loadHelp(url).catch(() => {}); return true; }
+    dropSuspended();
     if (!view && !host.storageReady()) return holdLoad(url, fromPage, requestId);
     if (!syntheticHelpBack) helpForwardUrl = '';
     ensureView();
@@ -442,6 +443,7 @@ function createBrowserTab(id, host) {
     if (!isHelpUrl(url)) return false;
     if (isNavigationUrl(currentUrl) && !isHelpUrl(currentUrl)) helpReturnUrl = currentUrl;
     helpForwardUrl = '';
+    dropSuspended();
     if (!view && !host.storageReady()) return Promise.resolve(holdLoad(url, true));
     ensureView();
     const load = beginLoad(url, false, undefined, { help: true });
@@ -510,13 +512,31 @@ function createBrowserTab(id, host) {
 
   // 保存領域の共有を取るまではページを作らず、読み込む内容を覚えて resume() で始める。
   function holdLoad(url, fromPage, requestId) {
-    suspended = { url, fromPage, requestId };
+    suspended = { url, fromPage, requestId, pending: true };
     failedUrl = '';
     pendingUrl = url;
     navigationResult = null;
     navigationRequestId = fromPage ? null : requestId ?? null;
     navigationOperationId = host.nextOperationId();
     publish();
+    return true;
+  }
+
+  // 終わっていない読み込みを別の操作に置き換えるときは、元の要求番号のまま終了を知らせる。
+  function dropSuspended() {
+    const held = suspended;
+    suspended = null;
+    if (!held?.pending) return;
+    navigationResult = 'superseded';
+    publish();
+  }
+
+  // 後で読み込むページを、元の要求番号のまま読み込む。
+  function openSuspended() {
+    const { url, fromPage, requestId } = suspended;
+    suspended = null;
+    if (!isHelpUrl(url)) return navigate(url, fromPage, requestId);
+    loadHelp(url).catch(() => {});
     return true;
   }
 
@@ -651,12 +671,7 @@ function createBrowserTab(id, host) {
     // 停止の解除を待っている読み込みがあれば、再読み込みで置き換えずに待ち続ける。
     if (name === 'reload' && activeLoad?.waiting && !activeLoad.done) return true;
     // ページを閉じている間の再読み込みは、同じページを開き直す（消去が終わってから読み込む）。
-    if (name === 'reload' && !view && suspended) {
-      if (isWaitingStorage()) return true;
-      if (!isHelpUrl(suspended.url)) return navigate(suspended.url, true);
-      loadHelp(suspended.url).catch(() => {});
-      return true;
-    }
+    if (name === 'reload' && !view && suspended) return isWaitingStorage() ? true : openSuspended();
     if (!view || view.webContents.isDestroyed?.()) return false;
     const history = view.webContents.navigationHistory;
     if (name === 'back') {
@@ -781,6 +796,9 @@ function createBrowserTab(id, host) {
   function suspend() {
     if (!view) return false;
     const url = getTabUrl();
+    // 応答を待っている読み込みは、要求番号を残して読み込み直す。
+    const pending = !!activeLoad && !activeLoad.done;
+    const requestId = pending ? navigationRequestId ?? undefined : undefined;
     destroy();
     navigationReady = null;
     navigationInitialized = false;
@@ -789,24 +807,20 @@ function createBrowserTab(id, host) {
     documentLoaderId = null;
     document404Url = '';
     retiredLoaders.clear();
-    pendingUrl = '';
+    pendingUrl = pending ? url : '';
     failedUrl = '';
     github404Url = '';
     navigationResult = null;
-    navigationRequestId = null;
+    navigationRequestId = requestId ?? null;
     currentUrl = url;
-    suspended = { url, fromPage: true };
+    suspended = { url, fromPage: requestId === undefined, requestId, pending };
     publish();
     return !!url;
   }
 
   function resume() {
     // 閉じている間に別のページを開いた場合は、そのページを残す。
-    if (!suspended || view || !host.storageReady()) return;
-    const { url, fromPage, requestId } = suspended;
-    suspended = null;
-    if (isHelpUrl(url)) loadHelp(url).catch(() => {});
-    else navigate(url, fromPage, requestId);
+    if (suspended && !view && host.storageReady()) openSuspended();
   }
 
   const tab = {

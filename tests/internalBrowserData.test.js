@@ -453,10 +453,16 @@ test('起動中か保存ファイルに Cookie が残れば消し直し、上限
     assert.equal(retried.named('clearData').length, 3);
     assert.deepEqual(retried.named('clearData')[2][1], { dataTypes: ['cookies'] });
   }
-  for (const options of [{ left: [1] }, { stored: [store([], { valid: 1 })] }]) {
+  // 起動中に残れば失敗、保存ファイルにだけ残れば再起動の案内を返す。
+  for (const [options, result] of [
+    [{ left: [1] }, { ok: false, tabs: 0 }],
+    [{ left: [1], stored: [store([], { valid: 1 })] }, { ok: false, tabs: 0 }],
+    [{ stored: [store([], { valid: 1 })], openTabs: 1 }, { ok: false, restart: true, tabs: 1 }],
+  ]) {
     const stuck = setup(t, options);
-    assert.deepEqual(await stuck.data.clear(), { ok: false, tabs: 0 });
+    assert.deepEqual(await stuck.data.clear(), result);
     assert.equal(stuck.named('clearData').length, 5);
+    assert.equal(stuck.named('resumeTabs').length, 1);
   }
 });
 
@@ -819,6 +825,59 @@ test('準備の確認で暗号化が拒否されたら、Cookie を登録せず�
   await data.startCookieResave();
   assert.deepEqual([views.length, sets().length, fs.existsSync(marker)], [0, 0, false]);
   assert.doesNotMatch(warnings.join('\n'), /synthetic-secret/);
+});
+
+// 保存領域のロックのファイルへの共有の取り直しを失敗させる。戻り値で元に戻す。
+const failSharing = t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const exec = DatabaseSync.prototype.exec;
+  const mock = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql === 'BEGIN') throw Object.assign(new Error('disk I/O error'), { errcode: 10 });
+    return exec.call(this, sql);
+  });
+  return () => mock.mock.restore();
+};
+
+test('共有を取り直せるまで、切り替え用のロックを放さない', t => {
+  // 占有を取れなかった後と、占有を終えた後の両方。
+  for (const exclusive of [false, true]) {
+    const { first, second } = lockPair(t);
+    assert.deepEqual([first.share(), second.share()], ['ok', 'ok']);
+    if (exclusive) second.close();
+    if (exclusive) assert.equal(first.occupy(), 'ok');
+    const restore = failSharing(t);
+    if (exclusive) assert.equal(first.unoccupy(), 'error');
+    else assert.equal(first.occupy(), 'busy');
+    restore();
+    assert.equal(first.held(), null);
+    assert.equal(second.share(), 'ok');
+    assert.equal(second.occupy(), 'busy');
+    assert.equal(first.share(), 'ok');
+    first.close();
+    assert.equal(second.occupy(), 'ok');
+    second.close();
+  }
+});
+
+test('準備の途中で共有を失ったら、残りの準備は取り直すまで待つ', async t => {
+  const { data, other } = setup(t, { hold: false });
+  assert.equal(other.occupy(), 'ok');
+  const order = [];
+  let restore;
+  data.onStorageReady(() => {
+    order.push('first');
+    restore = failSharing(t);
+    data.startCookieResave();
+  });
+  data.onStorageReady(() => order.push('second'));
+  // 相手は共有を持ったまま残るため、準備の中の占有は成り立たず、共有へ戻るところで失う。
+  other.unoccupy();
+  await sleep(30);
+  assert.deepEqual(order, ['first']);
+  assert.equal(data.requestGuard.storageReady(), false);
+  restore();
+  await sleep(30);
+  assert.deepEqual(order, ['first', 'second']);
 });
 
 test('実際の 2 つのプロセスで、共有は両立して占有は取れず、強制終了で解放される', async t => {

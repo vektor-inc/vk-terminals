@@ -4536,6 +4536,8 @@ body.pane-dragging * {
 .chrome-import-notice.is-warning .chrome-import-notice-label { color: #d29922; }
 .chrome-import-notice-body { min-width: 0; }
 .chrome-import-notice-body p + p { margin-top: 8px; }
+/* 狭い幅では、本文が細い列になりボタン名が途中で割れないよう、ラベルを本文の上に置く。 */
+@media (width <= 480px) { .chrome-import-notice { flex-direction: column; align-items: stretch; gap: 6px; } }
 .chrome-import-reload {
   align-self: flex-start;
   padding: 6px 14px;
@@ -4598,8 +4600,12 @@ body.pane-dragging * {
   border-radius: 5px;
 }
 .chrome-import-confirm-list { max-height: 24vh; overflow-y: auto; }
-/* 高さの低いウィンドウでは、手順がスクロールせずに見えるよう一覧をさらに抑える。 */
-@media (height <= 700px) { .chrome-import-confirm-list { max-height: 76px; } }
+/* 低いウィンドウでは 2 件目以降が枠の外に隠れるため、続きがあると分かるようスクロールバーを常に出す。 */
+.chrome-import-confirm-list::-webkit-scrollbar { width: 8px; }
+.chrome-import-confirm-list::-webkit-scrollbar-thumb { background: #8b949e; border-radius: 4px; }
+/* 高さの低いウィンドウでは、手順がスクロールせずに見えるよう一覧をさらに抑える。
+ * 78px は、幅 360px で注意の付く 1 サイトの行（75.5px）と枠線が、スクロールせずに収まる高さ。 */
+@media (height <= 700px) { .chrome-import-confirm-list { max-height: 78px; } }
 .chrome-import-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; }
 .chrome-import-row + .chrome-import-row { border-top: 1px solid #30363d; }
 .chrome-import-row button {

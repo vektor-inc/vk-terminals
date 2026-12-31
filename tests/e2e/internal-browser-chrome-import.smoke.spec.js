@@ -222,6 +222,31 @@ test('狭いウィンドウでも取り込む画面が収まり、本文をス�
     const title = await dialog.getByRole('heading', { name: IMPORT_TITLE }).boundingBox();
     const profile = await dialog.getByRole('combobox').boundingBox();
     expect(profile.x).toBe(title.x);
+
+    // @step 幅を 360px にする
+    // ウィンドウの最小幅は 600px のため、360px にする前に下げる。
+    await app.evaluate(({ BrowserWindow }) => {
+      const target = BrowserWindow.getAllWindows()[0];
+      target.setMinimumSize(300, 300);
+      target.setContentSize(360, 640);
+    });
+    await expect.poll(() => win.evaluate(() => innerWidth)).toBe(360);
+    // @check 注意の箱は、ラベルの下に本文が箱の幅いっぱいで並ぶ
+    const stacked = await dialog.locator('.chrome-import-notice').first().evaluate(box => {
+      const [label, body] = [...box.children].map(node => node.getBoundingClientRect());
+      const style = getComputedStyle(box);
+      const inner = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return { below: body.top - label.bottom, widthShortfall: inner - body.width };
+    });
+    expect(stacked.below).toBeGreaterThanOrEqual(0);
+    expect(stacked.widthShortfall).toBeLessThan(1);
+
+    // @step 注意の付く 1 サイトを選んで、確認の画面へ進む
+    await dialog.getByRole('checkbox', { name: /google\.com/ }).check();
+    await dialog.getByRole('button', { name: '次へ（1 サイト）' }).click();
+    // @check 1 サイトの一覧はスクロールしない
+    const single = dialog.getByRole('list', { name: '取り込むサイトの一覧' });
+    expect(await single.evaluate(node => node.scrollHeight - node.clientHeight)).toBe(0);
   } finally {
     await close();
   }
@@ -242,6 +267,26 @@ test('20 サイトを選んでも、確認の画面の macOS の手順がスク�
     await expect(heading(dialog, 'このあと macOS の確認が出ます')).toBeInViewport({ ratio: 1 });
     const list = dialog.getByRole('list', { name: '取り込むサイトの一覧' });
     expect(await list.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(0);
+
+    // @step 高さ 640px の狭いウィンドウにする
+    // ウィンドウの最小幅は 600px のため、360px にする前に下げる。
+    await app.evaluate(({ BrowserWindow }) => {
+      const target = BrowserWindow.getAllWindows()[0];
+      target.setMinimumSize(300, 300);
+      target.setContentSize(360, 640);
+    });
+    await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([360, 640]);
+    // @check 一覧はスクロールでき、続きがあることを示すスクロールバーが出て、手順がスクロール前に見える
+    const overflow = await list.evaluate(node => ({
+      hidden: node.scrollHeight - node.clientHeight,
+      // 左右の枠線を除いた幅の減り分が、スクロールバーの幅になる。
+      scrollbar: node.offsetWidth - node.clientWidth - 2 * node.clientLeft,
+    }));
+    expect(overflow.hidden).toBeGreaterThan(0);
+    expect(overflow.scrollbar).toBe(8);
+    for (const step of await dialog.locator('.chrome-import-steps li').all()) {
+      await expect(step).toBeInViewport({ ratio: 1 });
+    }
   } finally {
     await close();
   }

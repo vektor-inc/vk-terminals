@@ -125,7 +125,7 @@ const PUBLIC_FILE_VALUES = [
   { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
   // 再生リスト、静的配信の動画と音声、字幕と文字起こし。
   { host: /^stream\.mux\.com$/, path: /^\/[^/]+(?:\.m3u8|\/[\w-]+\.(?:mp4|m4a)|\/text\/[^/]+\.(?:vtt|txt))$/, name: 'token', value: JWT_VALUE },
-  { host: /^[a-z0-9-]+(?:\.storage)?\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
+  { host: /^[a-z0-9-]+\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
 ];
 
 // Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。

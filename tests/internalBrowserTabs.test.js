@@ -1409,7 +1409,7 @@ const REOPEN_URL_TABLE = {
     [`https://stream.mux.com/synthetic.m3u8?token=${JWT}`],
     [`${STORED_FILE}?token=${JWT}`],
     [`https://synthetic.supabase.co/storage/v1/render/image/sign/bucket/a.png?token=${JWT}`],
-    [`${DIRECT_STORED_FILE}?token=${JWT}&download=a.png`],
+    [`${STORED_FILE}?token=${JWT}&download=a.png`],
     ...['highest.mp4', 'audio.m4a', 'capped-1080p.mp4', 'highest.mp4?download=a'].map(name => [
       `${STREAM}/${name}${name.includes('?') ? '&' : '?'}token=${JWT}`,
     ]),
@@ -1446,6 +1446,10 @@ const REOPEN_URL_TABLE = {
     [`${MEDIA_IMAGE}?token=synthetic`, MEDIA_IMAGE],
     [`https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png?token=${JWT}`, 'https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png'],
     [`${STORED_FILE}?token=synthetic`, STORED_FILE],
+    // 一覧にあるホストの形でなければ、ファイルも変換画像も除く。
+    ...[DIRECT_STORED_FILE, DIRECT_STORED_FILE.replace('/object/', '/render/image/')].map(file => [
+      `${file}?token=${JWT}`, file,
+    ]),
     [`${STORED_FILE.replace('.supabase.co', '.other.supabase.co')}?token=${JWT}`, STORED_FILE.replace('.supabase.co', '.other.supabase.co')],
     ...['.mp4', '/dir/highest.mp4', '/highest.mp3', '/text/track-1.json', '/highest.mp4/a'].map(path => [
       `${STREAM}${path}?token=${JWT}`, `${STREAM}${path}`,

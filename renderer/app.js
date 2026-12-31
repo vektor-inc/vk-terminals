@@ -876,7 +876,18 @@ let internalBrowserSubmittedUrl = '';
 let internalBrowserDisplayedTabId;
 function setInternalBrowserNavigationStatus(message) {
   const status = internalBrowserSidebar.querySelector('.internal-browser-navigation-status');
+  // 準備が終わらない案内を出している間は、読み込みの状態で上書きしない。
+  if (status.dataset?.stalled) return;
   if (status.textContent !== message) status.textContent = message;
+}
+// 保存し直しの準備が終わらないときは、読み込みの状態欄を画面に見せて再起動を案内する。
+function setInternalBrowserStalled(stalled) {
+  const status = internalBrowserSidebar.querySelector('.internal-browser-navigation-status');
+  if (!!status.dataset.stalled === stalled) return;
+  if (stalled) status.dataset.stalled = 'true';
+  else delete status.dataset.stalled;
+  status.textContent = stalled ? 'ページを開く準備が終わりません。アプリを再起動してください。' : '';
+  if (internalBrowserOpen) syncInternalBrowserLayout();
 }
 function formatInternalBrowserDestination(url) {
   try {
@@ -1520,6 +1531,7 @@ function restoreInternalBrowserTabView(view, summary) {
  */
 function applyInternalBrowserTabs(payload) {
   if (!payload || !Array.isArray(payload.tabs) || !Number.isSafeInteger(payload.activeTabId)) return;
+  setInternalBrowserStalled(payload.stalled === true);
   const previousIds = new Set(internalBrowserTabs.map(tab => tab.id));
   const known = internalBrowserTabs.length > 0;
   internalBrowserTabs = payload.tabs.filter(tab => Number.isSafeInteger(tab?.id));

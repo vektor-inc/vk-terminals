@@ -203,6 +203,7 @@ test('サイドバー幅 360px でも「⋯」と消す画面が崩れない', a
 
 // @title 暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない
 test('暗号化が無効な Electron では、保存し直しても完了を記録せず、Cookie は変わらない', async () => {
+  test.skip(process.platform === 'linux', '鍵の確認を伴う起動のため、Linux では実行しない');
   const profile = resaveProfile();
   try {
     // @step 保存し直しを有効にせず起動し、属性の異なる Cookie を保存して終了する

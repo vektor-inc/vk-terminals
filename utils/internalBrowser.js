@@ -630,6 +630,8 @@ function createBrowserTab(id, host) {
   }
 
   function action(name) {
+    // 停止の解除を待っている読み込みがあれば、再読み込みで置き換えずに待ち続ける。
+    if (name === 'reload' && activeLoad?.waiting && !activeLoad.done) return true;
     // ページを閉じている間の再読み込みは、同じページを開き直す（消去が終わってから読み込む）。
     if (name === 'reload' && !view && suspendedUrl) {
       if (!isHelpUrl(suspendedUrl)) return navigate(suspendedUrl, true);
@@ -985,6 +987,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       tabs: tabOrder.map(id => tabs.get(id).getSummary()),
       activeTabId: activeTab?.id ?? null,
       maxTabs: MAX_TABS,
+      // 保存し直しの準備が終わらないことを画面へ知らせる。
+      ...(requestGuard?.stalled() ? { stalled: true } : {}),
     };
   }
 
@@ -1278,6 +1282,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     openUrl,
     // 画面の起動時に、その時点のタブの一覧を渡す（作成時の通知は画面の読み込み前で届かないため）。
     getTabsState,
+    refreshTabs: sendTabs,
     getTabIds() { return [...tabOrder]; },
     // ログイン情報を消す前に、全タブのページを閉じる。戻り値は、後で読み込み直すタブの数。
     suspendTabs() {

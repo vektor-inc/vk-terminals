@@ -14,7 +14,7 @@ const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 const { createInternalBrowser } = require('./utils/internalBrowser');
 const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
-const { createInternalBrowserData } = require('./utils/internalBrowserData');
+const { createInternalBrowserData, canEncrypt, STORAGE_LOCK_FILE } = require('./utils/internalBrowserData');
 const { buildInternalBrowserMenuTemplate } = require('./utils/internalBrowserMenu');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
@@ -27,7 +27,9 @@ const isInternalBrowserSender = event => isAllowedBrowserSender(event, win);
 // アプリ内ブラウザの保存データ（issue #847）。ログイン情報を扱うため、HTTP API からは呼べないようにする。
 const internalBrowserData = createInternalBrowserData({
   getSession: () => session.fromPartition(PARTITION), WebContentsView, partition: PARTITION,
-  isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
+  isEncryptionAvailable: () => canEncrypt(safeStorage),
+  getLockPath: () => path.join(app.getPath('sessionData'), STORAGE_LOCK_FILE),
+  onStalledChange: () => internalBrowser?.refreshTabs(),
   tabs: { suspend: () => internalBrowser?.suspendTabs(), resume: () => internalBrowser?.resumeTabs() },
   getPages: () => webContents.getAllWebContents().filter(contents => contents.session === session.fromPartition(PARTITION)),
 });
@@ -2446,6 +2448,8 @@ app.whenReady().then(async () => {
   appendCommonBinDirectories();
   // セットアップ状況の確認は、ウィンドウの用意と並行して先に始めておく（最初のペインの判断で待つため）。
   if (setupStatusChecker) startupSetupCheck = setupStatusChecker.check();
+  // アプリ内ブラウザの保存領域を使う前（専用のセッションを作る前）に、共有を取る。
+  internalBrowserData.holdStorage();
   if (HELP_FEATURE) {
     session.fromPartition(PARTITION).protocol.handle('vk-terminals-help', (request) => handleHelpRequest(request, HELP_FEATURE.documentPath));
   }

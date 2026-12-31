@@ -44,6 +44,14 @@ const VIEWS = {
     cancel: '閉じる',
     action: CLEAR_ACTION,
   },
+  inUse: {
+    message: () => [
+      'ログイン情報は消していません。',
+      '別に起動しているアプリが、アプリ内ブラウザの保存データを使っています。そちらを終了してから、もう一度「すべて消す」を押してください。',
+    ],
+    cancel: '閉じる',
+    action: CLEAR_ACTION,
+  },
   restart: {
     message: () => [
       'ログイン情報を消せなかった可能性があります。',
@@ -141,6 +149,7 @@ function createClearDataDialog({ document, focusTraps, escapeLayers, invoke, can
       if (result?.ok === true) name = 'done';
       else if (result?.restart === true) name = 'restart';
       else if (result?.pending === true) name = 'pending';
+      else if (result?.inUse === true) name = 'inUse';
       show(name, result?.tabs);
       cancelButton.focus();
     };

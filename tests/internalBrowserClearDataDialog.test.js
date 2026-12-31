@@ -116,3 +116,15 @@ test('再起動が必要なときは、再起動を案内して「閉じる」�
     assert.deepEqual(visible(buttons), ['閉じる']);
   }
 });
+
+test('別に起動しているアプリが使っているときは、消していないことと次の行動を出し、もう一度消せる', async () => {
+  const { document, open, opener, buttons } = setup([{ ok: false, inUse: true, tabs: 0 }]);
+  open(opener);
+  buttons()[1].click();
+  await settle();
+  assert.deepEqual([...document.querySelectorAll('.confirm-message p')].map(node => node.textContent), [
+    'ログイン情報は消していません。',
+    '別に起動しているアプリが、アプリ内ブラウザの保存データを使っています。そちらを終了してから、もう一度「すべて消す」を押してください。',
+  ]);
+  assert.deepEqual(visible(buttons), ['閉じる', 'すべて消す']);
+});

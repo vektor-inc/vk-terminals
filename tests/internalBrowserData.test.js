@@ -7,7 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const {
-  createInternalBrowserData, toSetCookieParams, inspectCookieStore, lockStorageFile, RESAVE_MARKER_FILE, STORAGE_LOCK_FILE,
+  createInternalBrowserData, toSetCookieParams, inspectCookieStore, createStorageLock, canEncrypt,
+  RESAVE_MARKER_FILE, STORAGE_LOCK_FILE,
 } = require('../utils/internalBrowserData');
 const { buildInternalBrowserMenuTemplate } = require('../utils/internalBrowserMenu');
 
@@ -89,6 +90,7 @@ function setup(t, {
   }
   const data = createInternalBrowserData({
     getSession: () => session, WebContentsView: View, partition: 'persist:test',
+    getLockPath: () => path.join(storagePath, STORAGE_LOCK_FILE), storageWaitMs: 5,
     isEncryptionAvailable: async () => true,
     inspectStore: () => stored[Math.min(inspected++, stored.length - 1)],
     getPages: () => [...openPages, ...views.map(view => view.webContents)],
@@ -101,7 +103,10 @@ function setup(t, {
   const marker = path.join(storagePath, RESAVE_MARKER_FILE);
   const sets = () => calls.filter(call => call[0] === 'Network.setCookie').map(call => call[1]);
   const named = name => calls.filter(call => call[0] === name);
-  return { data, calls, warnings, views, marker, sets, named, storagePath };
+  // 同じ保存領域を使う、別のプロセスの代わり。
+  const other = createStorageLock(() => path.join(storagePath, STORAGE_LOCK_FILE));
+  t.after(() => other.close());
+  return { data, calls, warnings, views, marker, sets, named, storagePath, other };
 }
 const cleared = { ok: true, tabs: 0 };
 
@@ -201,12 +206,18 @@ test('書き込みが返らないまま期限が来たら、通信を待たせ�
   assert.deepEqual(await data.clear(), cleared);
 });
 
-test('書き込みの結果を確かめられなければ、その後の消去も成功にしない', async t => {
-  const { data, views } = setup(t, {
-    setResult: () => { views[0].webContents.close(); throw new Error('target closed while handling command'); },
+test('書き込みの結果を確かめられなければ、登録を打ち切り、その後の消去はページを閉じず何も消さない', async t => {
+  const context = setup(t, {
+    cookies: [cookie(), cookie({ name: 'second' })], pages: ['https://a.example/'],
+    setResult: () => { context.views[0].webContents.close(); throw new Error('target closed while handling command'); },
   });
+  const { data, calls, sets, marker } = context;
   await data.startCookieResave();
+  assert.equal(sets().length, 1);
+  assert.equal(fs.existsSync(marker), false);
+  const before = calls.length;
   for (let count = 0; count < 2; count++) assert.deepEqual(await data.clear(), { ok: false, restart: true, tabs: 0 });
+  assert.deepEqual(calls.slice(before).map(call => call[0]), ['resumeTabs', 'resumeTabs']);
 });
 
 test('消すときは発行済みの書き込みが返るまで消去も読み戻しもせず、返った後に消してから読み戻す', async t => {
@@ -505,11 +516,13 @@ test('メニュー・消す・再読み込みの IPC は、どれも送信元を
 // 状態と出来事の表。状態ごとに、ページを開く・通信・「すべて消す」・遅れた応答の扱いを確かめる。
 //   open    ページの読み込み（now: すぐ始める / wait: 待たせる）
 //   network 通信（pass: 通す / wait: 待たせる / cancel: 取り消す）
+//   notice  準備が終わらない案内を出すか
 //   clear   「すべて消す」の結果（proceed は、遅れた応答が返ってから結果が決まる）
 //   after   保留中の応答が返った後の open
+//   steps   保存データを消す工程を実行する回数
 const ok = { ok: true, tabs: 0 };
 const restart = { ok: false, restart: true, tabs: 0 };
-const failed = { ok: false, tabs: 0 };
+const inUse = { ok: false, inUse: true, tabs: 0 };
 const writeHeld = async (t, resaveTimeoutMs, wait) => {
   const held = deferred();
   const context = setup(t, { setResult: () => held.promise, resaveTimeoutMs, clearTimeoutMs: 2000 });
@@ -526,8 +539,8 @@ const clearHeld = async (t, options, wait) => {
 };
 const STATES = [
   { name: '待機', make: async t => setup(t), open: 'now', network: 'pass', clear: ok, steps: 1 },
-  { name: '保存し直し中（書き込みの応答待ち）', make: t => writeHeld(t, 2000, 5), open: 'wait', network: 'wait', clear: 'proceed', after: 'now', steps: 1 },
-  { name: '書き込みの応答待ちのまま期限超過', make: t => writeHeld(t, 20, 40), open: 'wait', network: 'wait', clear: restart, after: 'now', steps: 0 },
+  { name: '保存し直し中（書き込みの応答待ち）', make: t => writeHeld(t, 2000, 5), open: 'wait', network: 'wait', clear: 'proceed', steps: 1 },
+  { name: '書き込みの応答待ちのまま期限超過', make: t => writeHeld(t, 20, 40), open: 'wait', network: 'wait', notice: true, clear: restart, steps: 0 },
   {
     name: '書き込みの結果が不明',
     make: async t => {
@@ -537,7 +550,7 @@ const STATES = [
       await context.data.startCookieResave();
       return context;
     },
-    open: 'now', network: 'pass', clear: restart, steps: 1,
+    open: 'now', network: 'pass', clear: restart, steps: 0,
   },
   {
     name: '次の起動でのやり直し待ち',
@@ -548,21 +561,32 @@ const STATES = [
     },
     open: 'now', network: 'pass', clear: ok, steps: 1,
   },
-  { name: '消去中', make: t => clearHeld(t, {}, 5), open: 'wait', network: 'cancel', clear: 'proceed', after: 'now', steps: 1 },
+  { name: '消去中', make: t => clearHeld(t, {}, 5), open: 'wait', network: 'cancel', clear: 'proceed', steps: 1 },
   { name: '消去が 30 秒超過', make: t => clearHeld(t, { clearTimeoutMs: 10 }, 30), open: 'wait', network: 'cancel',
-    clear: { ok: false, pending: true, tabs: 0 }, after: 'now', steps: 1 },
+    clear: { ok: false, pending: true, tabs: 0 }, steps: 1 },
   { name: '消去が 5 分超過', make: t => clearHeld(t, { clearTimeoutMs: 10, clearRestartAfterMs: 20 }, 40), open: 'wait', network: 'cancel',
-    clear: { ok: false, pending: true, restart: true, tabs: 0 }, after: 'now', steps: 1 },
+    clear: { ok: false, pending: true, restart: true, tabs: 0 }, steps: 1 },
   {
     name: '別のプロセスが保存領域を使用中',
     make: async t => {
       const context = setup(t);
-      const release = lockStorageFile(context.storagePath);
-      t.after(release);
+      assert.equal(context.other.share(), 'ok');
+      context.data.holdStorage();
       await context.data.startCookieResave();
       return context;
     },
-    open: 'now', network: 'pass', clear: failed, steps: 0,
+    open: 'now', network: 'pass', clear: inUse, steps: 0,
+  },
+  {
+    name: '別のプロセスが保存し直しか消去を実行中',
+    make: async t => {
+      const context = setup(t);
+      assert.equal(context.other.occupy(), 'ok');
+      context.data.holdStorage();
+      await context.data.startCookieResave();
+      return { ...context, respond: () => context.other.close() };
+    },
+    open: 'wait', network: 'wait', clear: inUse, steps: 0,
   },
 ];
 const opening = data => (data.requestGuard.pageLoad() ? 'wait' : 'now');
@@ -573,6 +597,7 @@ for (const state of STATES) {
     const { data, sets, named, respond } = await state.make(t);
     assert.equal(opening(data), state.open, 'ページを開く');
     assert.equal(network(data), state.network, '通信');
+    assert.equal(data.requestGuard.stalled(), !!state.notice, '案内');
     // 時間が経っても、アプリが自分から書き込みを始めることはない。
     const writes = sets().length;
     await sleep(20);
@@ -589,8 +614,9 @@ for (const state of STATES) {
       assert.deepEqual(await result, state.clear, '「すべて消す」');
       respond?.();
     }
-    await sleep(10);
-    assert.equal(opening(data), state.after || 'now', '応答が返った後にページを開く');
+    await sleep(20);
+    assert.equal(opening(data), 'now', '応答が返った後にページを開く');
+    assert.equal(data.requestGuard.stalled(), false, '応答が返った後の案内');
     assert.equal(named('clearStorageData').length, state.steps, '消去の回数');
     assert.equal(sets().length, writes, '消した後の書き込みの追加');
   });
@@ -615,43 +641,99 @@ test('保存し直しの保留中に始めた読み込みは、続けて消去�
   assert.equal(loadable, true);
 });
 
-test('保存し直しと消去が終われば、保存領域の排他を解く', async t => {
+test('保存し直しと消去が終われば、保存領域は共有に戻る', async t => {
   for (const action of ['startCookieResave', 'clear']) {
-    const { data, storagePath } = setup(t);
+    const { data, other, storagePath } = setup(t);
     await data[action]();
     await sleep(5);
-    const release = lockStorageFile(storagePath);
-    assert.ok(release, action);
-    release();
+    assert.equal(other.occupy(), 'busy', action);
+    assert.equal(other.share(), 'ok', action);
     assert.equal(fs.statSync(path.join(storagePath, STORAGE_LOCK_FILE)).size, 0, action);
   }
 });
 
-test('保存領域が使用中なら保存し直しは何も書き換えず、空いた後の起動で行う', async t => {
-  const { data, sets, views, marker, storagePath } = setup(t);
-  const release = lockStorageFile(storagePath);
+test('別のプロセスが保存領域を使っている間は保存し直しで何も書き換えず、空いた後の起動で行う', async t => {
+  const { data, sets, views, marker, other } = setup(t);
+  assert.equal(other.share(), 'ok');
   await data.startCookieResave();
   assert.deepEqual([views.length, sets().length, fs.existsSync(marker)], [0, 0, false]);
-  release();
+  other.close();
   await data.startCookieResave();
   assert.deepEqual([sets().length, fs.existsSync(marker)], [1, true]);
 });
 
-test('保存領域の排他は別のプロセスにも効き、そのプロセスが終了すると解ける', async t => {
+test('通知の先は、案内を出すときと消すときに呼ぶ', async t => {
+  const held = deferred();
+  const seen = [];
+  const context = setup(t, {
+    setResult: () => held.promise, resaveTimeoutMs: 20,
+    onStalledChange: () => seen.push(context.data.requestGuard.stalled()),
+  });
+  context.data.startCookieResave();
+  await sleep(40);
+  assert.deepEqual(seen, [true]);
+  held.resolve({ success: true });
+  await sleep(5);
+  assert.deepEqual(seen, [true, false]);
+});
+
+test('鍵の準備は、暗号化して戻した文字列が一致したときだけ使えるとする', async () => {
+  let given;
+  const storage = (encrypt, decrypt) => ({ encryptStringAsync: encrypt, decryptStringAsync: decrypt });
+  const keep = async text => { given = text; return Buffer.from('x'); };
+  assert.equal(await canEncrypt(storage(keep, async () => ({ result: given, shouldReEncrypt: false }))), true);
+  assert.equal(await canEncrypt(storage(keep, async () => ({ result: 'other', shouldReEncrypt: false }))), false);
+  const reject = async () => { throw new Error('synthetic-secret'); };
+  assert.equal(await canEncrypt(storage(reject, async () => ({ result: given }))), false);
+  assert.equal(await canEncrypt(storage(keep, reject)), false);
+});
+
+test('準備の確認で暗号化が拒否されたら、Cookie を登録せず完了の記録も作らない', async t => {
+  const safeStorage = {
+    encryptStringAsync: async () => { throw new Error('synthetic-secret'); },
+    decryptStringAsync: async () => ({ result: '' }),
+  };
+  const { data, sets, views, marker, warnings } = setup(t, { isEncryptionAvailable: () => canEncrypt(safeStorage) });
+  await data.startCookieResave();
+  assert.deepEqual([views.length, sets().length, fs.existsSync(marker)], [0, 0, false]);
+  assert.doesNotMatch(warnings.join('\n'), /synthetic-secret/);
+});
+
+test('実際の 2 つのプロセスで、共有は両立して占有は取れず、強制終了で解放される', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-storage-lock-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const modulePath = require.resolve('../utils/internalBrowserData');
-  const child = spawn(process.execPath, ['-e',
-    'const { lockStorageFile } = require(process.argv[1]); globalThis.release = lockStorageFile(process.argv[2]);'
-    + 'process.stdout.write(release ? "locked" : "busy"); setInterval(() => {}, 1000);',
-    modulePath, directory], { stdio: ['ignore', 'pipe', 'ignore'] });
-  t.after(() => child.kill('SIGKILL'));
-  const exited = new Promise(resolve => child.once('exit', resolve));
-  assert.equal(String(await new Promise(resolve => child.stdout.once('data', resolve))), 'locked');
-  assert.equal(lockStorageFile(directory), null);
-  child.kill('SIGKILL');
-  await exited;
-  const release = lockStorageFile(directory);
-  assert.ok(release);
-  release();
+  const file = path.join(directory, STORAGE_LOCK_FILE);
+  const start = async method => {
+    const child = spawn(process.execPath, ['--experimental-sqlite', '-e',
+      'const { createStorageLock } = require(process.argv[1]); globalThis.lock = createStorageLock(() => process.argv[2]);'
+      + 'process.stdout.write(lock[process.argv[3]]()); setInterval(() => {}, 1000);',
+      require.resolve('../utils/internalBrowserData'), file, method], { stdio: ['ignore', 'pipe', 'ignore'] });
+    t.after(() => child.kill('SIGKILL'));
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    const answer = String(await new Promise(resolve => child.stdout.once('data', resolve)));
+    return { answer, kill: async () => { child.kill('SIGKILL'); await exited; } };
+  };
+  const mine = createStorageLock(() => file);
+  t.after(() => mine.close());
+
+  const sharing = await start('share');
+  assert.equal(sharing.answer, 'ok');
+  assert.equal(mine.share(), 'ok');
+  assert.equal(mine.occupy(), 'busy');
+  // 占有を取れなかった後も、共有は持ち続ける。
+  assert.equal(mine.held(), 'shared');
+  const second = await start('occupy');
+  assert.equal(second.answer, 'busy');
+  await second.kill();
+  await sharing.kill();
+  assert.equal(mine.occupy(), 'ok');
+  mine.close();
+
+  const occupying = await start('occupy');
+  assert.equal(occupying.answer, 'ok');
+  assert.equal(mine.share(), 'busy');
+  assert.equal(mine.occupy(), 'busy');
+  await occupying.kill();
+  assert.equal(mine.share(), 'ok');
+  assert.equal(mine.occupy(), 'ok');
 });

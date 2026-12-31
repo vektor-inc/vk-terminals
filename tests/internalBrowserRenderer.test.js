@@ -2268,3 +2268,27 @@ test('U5: ホーム要求中の一時非表示でも遅延した結果を保持�
     if (replyKind !== 'home-unset') assert.match(homeError.textContent, /ホームページを開けませんでした/);
   }
 });
+
+test('準備が終わらない案内は、状態欄に出したまま読み込みの状態で上書きせず、再開したら消す', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  const extract = name => source.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`))[0];
+  const status = { textContent: '', dataset: {} };
+  let layouts = 0;
+  const context = {
+    internalBrowserSidebar: { querySelector: () => status },
+    internalBrowserOpen: true,
+    syncInternalBrowserLayout: () => { layouts++; },
+  };
+  vm.runInNewContext(`${extract('setInternalBrowserNavigationStatus')}${extract('setInternalBrowserStalled')}`, context);
+  context.setInternalBrowserStalled(true);
+  context.setInternalBrowserNavigationStatus('ページを読み込み中');
+  context.setInternalBrowserStalled(true);
+  assert.equal(status.textContent, 'ページを開く準備が終わりません。アプリを再起動してください。');
+  assert.equal(status.dataset.stalled, 'true');
+  context.setInternalBrowserStalled(false);
+  assert.equal(status.textContent, '');
+  assert.equal('stalled' in status.dataset, false);
+  assert.equal(layouts, 2);
+  // 画面を開いた時点のタブの一覧と、後から届く一覧の両方を同じ入口で反映する。
+  assert.match(extract('applyInternalBrowserTabs'), /setInternalBrowserStalled\(payload\.stalled === true\)/);
+});

@@ -492,7 +492,7 @@ test('同一文書の URL 更新と読み込み停止は再検索せず、文書
 
 // ─── ログイン情報と Cookie の保存し直し（issue #847）───────────────────────
 const guard = (overrides = {}) => ({
-  pending: () => null, pageLoad: () => null, blocked: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
+  pending: () => null, pageLoad: () => null, blocked: () => false, stalled: () => false, sent() {}, finished() {}, stripsCookies: () => false, ...overrides,
 });
 
 test('Cookie の保存し直しの間は通信の判定を待たせ、終わったら通常どおり判定する', async () => {
@@ -642,4 +642,72 @@ test('読み込みを止めている間は、URL の入力も読み込み中と�
   gate = null;
   await flushBrowserLoads();
   assert.deepEqual(loaded, ['vk-terminals-help://guide/']);
+});
+
+// 読み込みを止めたタブを作る。release() で停止を解く。
+async function heldTab() {
+  let resolve;
+  let gate = null;
+  const context = setup({ requestGuard: guard({ pageLoad: () => gate }) });
+  context.browser.navigate('https://example.com/a', false, 1);
+  await flushBrowserLoads();
+  context.browser.suspendTabs();
+  gate = new Promise(done => { resolve = done; });
+  const loads = () => context.views.slice(1).flatMap(view => view.webContents.loads.map(load => load.url));
+  const release = async () => { resolve(); gate = null; context.browser.resumeTabs(); await flushBrowserLoads(); };
+  return { ...context, loads, release };
+}
+
+test('停止中に再読み込みを続けて押しても、停止を解いた後に 1 回だけ読み込む', async () => {
+  const { browser, views, loads, release, states } = await heldTab();
+  let reloads = 0;
+  for (let count = 0; count < 3; count++) assert.equal(browser.action('reload'), true);
+  views[1].webContents.reload = () => { reloads++; };
+  assert.equal(browser.action('reload'), true);
+  assert.equal(states().at(-1).loading, true);
+  await release();
+  assert.deepEqual(loads(), ['https://example.com/a']);
+  assert.equal(reloads, 0);
+});
+
+test('停止中に URL を入力してすぐ再読み込みを押しても、入力した URL を 1 回だけ読み込む', async () => {
+  const { browser, loads, release, states } = await heldTab();
+  browser.navigate('https://example.com/new', false, 2);
+  assert.equal(browser.action('reload'), true);
+  assert.equal(states().at(-1).pendingUrl, 'https://example.com/new');
+  assert.equal(states().at(-1).navigationRequestId, 2);
+  await release();
+  assert.deepEqual(loads(), ['https://example.com/new']);
+});
+
+test('停止中の戻る・進むと別のタブへの切り替えでは待機中の読み込みを保ち、タブを閉じると取り消す', async () => {
+  const kept = await heldTab();
+  kept.browser.navigate('https://example.com/new', false, 2);
+  assert.equal(kept.browser.action('back'), false);
+  assert.equal(kept.browser.action('forward'), false);
+  const second = kept.browser.addTab();
+  kept.browser.selectTab(second);
+  kept.browser.selectTab(1);
+  await kept.release();
+  assert.deepEqual(kept.loads(), ['https://example.com/new']);
+
+  const closed = await heldTab();
+  closed.browser.navigate('https://example.com/new', false, 2);
+  closed.browser.addTab();
+  closed.browser.closeTab(1);
+  await closed.release();
+  assert.deepEqual(closed.loads(), []);
+});
+
+test('準備が終わらない状態は、タブの一覧に載せて画面へ送る', () => {
+  let stalled = false;
+  const { browser, tabLists } = setup({ requestGuard: guard({ stalled: () => stalled }) });
+  assert.equal('stalled' in browser.getTabsState(), false);
+  stalled = true;
+  browser.refreshTabs();
+  assert.equal(tabLists().at(-1).stalled, true);
+  assert.equal(browser.getTabsState().stalled, true);
+  stalled = false;
+  browser.refreshTabs();
+  assert.equal('stalled' in tabLists().at(-1), false);
 });

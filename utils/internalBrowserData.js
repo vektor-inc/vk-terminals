@@ -26,6 +26,8 @@ const CLEAR_TIMEOUT_MS = 30_000;
 const CLEAR_RESTART_AFTER_MS = 5 * 60_000;
 // 消した後に Cookie が残っていたときに、消し直す回数の上限。
 const CLEAR_COOKIE_RETRIES = 3;
+// Chrome からの取り込みで、ブラウザの内部の呼び出し 1 回を待つ時間。
+const IMPORT_COMMAND_TIMEOUT_MS = 10_000;
 // ページと Service Worker の停止を待つ時間。
 const PAGE_STOP_TIMEOUT_MS = 3_000;
 // Chromium の Cookie の保存ファイルの場所（保存領域からの相対パス）。OS と版で異なる。
@@ -288,7 +290,7 @@ function withTimeout(promise, ms, onTimeout) {
  * @param {Function} [deps.onClearStateChange] 途中経過を返した消去の状態が変わったときに呼ぶ。
  *   引数は clear() の戻り値の形に実行の番号（runId）を加えたもの
  * @param {object} [deps.log] warn を持つログ出力先
- * @returns {object} { onStorageReady, startCookieResave, pendingCookieResave, clear, requestGuard }
+ * @returns {object} { onStorageReady, startCookieResave, pendingCookieResave, clear, beginImport, stopImport, requestGuard }
  */
 function createInternalBrowserData({
   getSession, WebContentsView, partition, isEncryptionAvailable, inspectStore = inspectCookieStore, log = console,
@@ -296,6 +298,7 @@ function createInternalBrowserData({
   resaveTimeoutMs = RESAVE_TIMEOUT_MS, clearTimeoutMs = CLEAR_TIMEOUT_MS, clearRestartAfterMs = CLEAR_RESTART_AFTER_MS,
   pageStopTimeoutMs = PAGE_STOP_TIMEOUT_MS, storageWaitMs = STORAGE_WAIT_MS, storageNoticeMs = STORAGE_NOTICE_MS,
   getLockPath, onStalledChange = () => {}, onClearStateChange = () => {},
+  importCommandTimeoutMs = IMPORT_COMMAND_TIMEOUT_MS,
 }) {
   // このプロセスが専用のセッションを使ってよいかは、ここの状態だけで決める。
   // ページの読み込み・通信・画面の案内は、すべてこの状態を見る。
@@ -304,6 +307,10 @@ function createInternalBrowserData({
   let resaving = null;
   let cancelResave = () => {};
   let clearing = null;
+  // Chrome からの取り込み（issue #848）。受け付けてから終わるまでと、Cookie を書き換えている間。
+  let importJob = null;
+  let importing = false;
+  let quitting = false;
   // 消去の実行ごとの番号。画面は、表示中の実行の状態だけを受け取る。
   let clearRuns = 0;
   // 応答を待っている Cookie の書き込み（同時に 1 件）と、結果が分からなくなった書き込みがあるか。
@@ -345,7 +352,7 @@ function createInternalBrowserData({
   update();
 
   // 通信を待たせるのは、共有が無い間と保存し直しの間、書き込みの結果が分からない間。
-  const networkHeld = () => !lock.held() || !!resaving || writeUnknown;
+  const networkHeld = () => !lock.held() || !!resaving || importing || writeUnknown;
   // ページの読み込みは、消去の間も待たせる。
   const pageHeld = () => networkHeld() || !!clearing;
   async function until(held) {
@@ -403,7 +410,7 @@ function createInternalBrowserData({
 
   // 処理が終わり、結果の分からない書き込みが無ければ、共有に戻る。
   function leaveStorage() {
-    if (!resaving && !clearing && !writeUnknown && lock.held() === 'exclusive') {
+    if (!resaving && !importing && !clearing && !writeUnknown && lock.held() === 'exclusive') {
       lock.unoccupy();
       acquire();
     } else update();
@@ -513,7 +520,7 @@ function createInternalBrowserData({
    */
   function startCookieResave() {
     if (resaving) return resaving;
-    if (clearing || writeUnknown) return Promise.resolve();
+    if (clearing || importing || writeUnknown) return Promise.resolve();
     if (acquire() !== 'ok') {
       log.warn('[vk-terminals] internal browser cookie re-save skipped (storage in use); will retry on next start');
       return Promise.resolve();
@@ -571,7 +578,105 @@ function createInternalBrowserData({
   const openPages = () => getPages().filter(contents => contents !== resaveContents && !contents.isDestroyed?.()
     && !['', 'about:blank'].includes(contents.getURL()));
 
+  // 取り込みの Cookie の書き換えに使う、画面に出さないページ経由の呼び出し。
+  async function runImport(work) {
+    const view = new WebContentsView({ webPreferences: { partition } });
+    const contents = view.webContents;
+    let timer;
+    const limited = promise => Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), importCommandTimeoutMs);
+    })]).finally(() => clearTimeout(timer));
+    try {
+      await limited(contents.loadURL('about:blank'));
+      contents.debugger.attach('1.3');
+      const send = async (method, params) => {
+        const command = contents.debugger.sendCommand(method, params);
+        const write = method !== 'Network.getAllCookies';
+        try { return await limited(command); }
+        catch (error) {
+          // 応答が無いか接続が切れた書き込みは、結果が不明なものとして扱い、再起動まで通信を止める。
+          if (write && (error?.message === 'timeout' || contents.isDestroyed?.()
+            || contents.debugger.isAttached?.() === false || /closed|detached|destroyed/i.test(error?.message))) {
+            writeUnknown = true;
+            update();
+          }
+          // 例外の文面には引数（Cookie の値）が含まれうるため、呼び出し元へ渡さない。
+          throw new Error('cookie command failed');
+        }
+      };
+      return await work({
+        send,
+        flush: () => limited(getSession().cookies.flushStore()),
+        writeUnknown: () => writeUnknown,
+      });
+    } finally {
+      if (!contents.isDestroyed?.()) contents.close({ waitForBeforeUnload: false });
+    }
+  }
+
+  // 保存し直しを待ち、占有を取ってから、Cookie を書き換える処理を実行する。
+  async function replaceCookies(job, work) {
+    if (resaving) await resaving;
+    if (job.signal.aborted) return { reason: 'cancelled' };
+    if (clearing) return { reason: 'clearing' };
+    if (writeUnknown) return { reason: 'restart' };
+    const occupied = occupyStorage();
+    if (occupied !== 'ok') {
+      if (occupied === 'busy') return { reason: 'in-use' };
+      return { reason: lock.held() ? 'storage' : 'restart' };
+    }
+    importing = true;
+    // 書き換える前に送った通信の応答が、取り込んだ Cookie を上書きしないようにする。
+    for (const id of inFlight) stale.add(id);
+    update();
+    try { return { value: await runImport(work) }; }
+    finally {
+      importing = false;
+      leaveStorage();
+    }
+  }
+
+  /**
+   * Chrome からの取り込みを 1 件だけ受け付ける。
+   * 消去を始めたときと終了するときは signal で中止を知らせる。
+   *
+   * @returns {{reason: string}|{signal: AbortSignal, replace: Function, end: Function}}
+   *   受け付けないときは reason。replace(work) は、通信とページの読み込みを待たせ、占有を取ってから
+   *   work({ send, flush, writeUnknown }) を呼んで { value } を返す（呼べなければ { reason }）。
+   *   end() は必ず呼ぶ。
+   */
+  function beginImport() {
+    if (quitting) return { reason: 'cancelled' };
+    if (clearing) return { reason: 'clearing' };
+    if (importJob) return { reason: 'busy' };
+    if (writeUnknown) return { reason: 'restart' };
+    const controller = new AbortController();
+    const job = {
+      controller,
+      signal: controller.signal,
+      replacing: null,
+      replace(work) {
+        const result = replaceCookies(job, work);
+        job.replacing = result.catch(() => {});
+        return result;
+      },
+      end() { if (importJob === job) importJob = null; },
+    };
+    importJob = job;
+    return job;
+  }
+
+  // 終了の直前に呼ぶ。新しい取り込みを受け付けず、書き換え中のサイトが終わるのを待つ。
+  function stopImport() {
+    quitting = true;
+    importJob?.controller.abort();
+    return Promise.resolve(importJob?.replacing);
+  }
+
   async function runClear(run) {
+    // 取り込みを中止し、書き換え中のサイトが終わるのを待ってから消す。
+    importJob?.controller.abort();
+    await importJob?.replacing;
     // 保存し直しを取り消し、発行済みの書き込みが返るのを待つ。返らないか結果が不明なら、何も閉じず消さない。
     cancelResave();
     if (writing) await withTimeout(writeReturned(), resaveTimeoutMs, () => {});
@@ -701,7 +806,7 @@ function createInternalBrowserData({
     finished: id => { inFlight.delete(id); stale.delete(id); },
   };
 
-  return { onStorageReady, startCookieResave, pendingCookieResave, clear, requestGuard };
+  return { onStorageReady, startCookieResave, pendingCookieResave, clear, beginImport, stopImport, requestGuard };
 }
 
 module.exports = {

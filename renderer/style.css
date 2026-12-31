@@ -4446,6 +4446,168 @@ body.pane-dragging * {
 .clear-data-modal { padding: 20px 24px 24px; line-break: strict; word-break: auto-phrase; }
 .clear-data-modal .confirm-actions { flex-wrap: wrap; }
 .clear-data-modal .confirm-actions button:disabled { opacity: 0.6; cursor: default; }
+/* ─── Chrome のログイン状態を取り込む画面（issue #848）──────────────────────
+ * 見出しとボタンは固定し、本文だけをスクロールする。 */
+.chrome-import-modal {
+  width: min(560px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  line-break: strict;
+  word-break: auto-phrase;
+}
+.chrome-import-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 18px;
+  border-bottom: 1px solid #30363d;
+}
+.chrome-import-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; }
+.chrome-import-close {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #c9d1d9;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.chrome-import-close:hover { background: #30363d; }
+.chrome-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 18px;
+  line-height: 1.6;
+}
+.chrome-import-body p { margin: 0; }
+.chrome-import-actions { flex: none; flex-wrap: wrap; padding: 14px 18px; border-top: 1px solid #30363d; }
+.chrome-import-actions button:disabled,
+.chrome-import-close:disabled { opacity: 0.6; cursor: default; }
+/* 進める操作のため、保存と同じ緑の塗りにする。 */
+.chrome-import-primary {
+  background: #238636;
+  border-color: #2ea043;
+  color: #fff;
+  font-weight: 600;
+}
+.chrome-import-primary:hover:not(:disabled) { background: #2ea043; }
+
+/* まとまりの中の間隔は、まとまりの間（本文の gap）より狭くする。 */
+.chrome-import-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chrome-import-field[hidden] { display: none; }
+/* 注意の箱は、下の絞り込みと一覧より離す。 */
+.chrome-import-field > .chrome-import-notice { margin-bottom: 8px; }
+.chrome-import-heading { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.4; }
+.chrome-import-select,
+.chrome-import-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid #6e7681;
+  border-radius: 5px;
+  background: #010409;
+  color: #e6edf3;
+  font-size: 13px;
+}
+
+/* 注意・中止・補足の箱 */
+.chrome-import-notice {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #30363d;
+  border-left: 3px solid #8b949e;
+  border-radius: 5px;
+  background: #161b22;
+}
+.chrome-import-notice.is-warning { border-left-color: #d29922; }
+.chrome-import-notice-label { flex: none; color: #8b949e; font-weight: 600; }
+.chrome-import-notice.is-warning .chrome-import-notice-label { color: #d29922; }
+.chrome-import-notice-body { min-width: 0; }
+.chrome-import-notice-body p + p { margin-top: 8px; }
+.chrome-import-reload {
+  align-self: flex-start;
+  padding: 6px 14px;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+  background: #21262d;
+  color: #c9d1d9;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* サイトの一覧 */
+.chrome-import-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.chrome-import-count { font-weight: 600; }
+.chrome-import-links { display: flex; flex-wrap: wrap; gap: 16px; }
+.chrome-import-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #58a6ff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.chrome-import-link:disabled { color: #6e7681; cursor: default; }
+.chrome-import-list {
+  flex: none;
+  max-height: max(160px, 34vh);
+  overflow-y: auto;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+}
+.chrome-import-group { padding: 8px 12px; }
+.chrome-import-group[hidden] { display: none; }
+.chrome-import-group + .chrome-import-group { border-top: 1px solid #30363d; }
+.chrome-import-group-label { color: #8b949e; font-size: 12px; }
+.chrome-import-site { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; cursor: pointer; }
+.chrome-import-site[hidden] { display: none; }
+.chrome-import-site input { flex: none; margin: 3px 0 0; }
+.chrome-import-site-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.chrome-import-sub { color: #8b949e; font-size: 12px; }
+.chrome-import-caution { color: #d29922; font-size: 12px; font-weight: 600; }
+.chrome-import-failed { color: #f85149; font-size: 12px; }
+.chrome-import-empty { padding: 8px 12px; color: #8b949e; }
+.chrome-import-empty[hidden] { display: none; }
+
+/* 確認と結果の一覧 */
+.chrome-import-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+}
+.chrome-import-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; }
+.chrome-import-row + .chrome-import-row { border-top: 1px solid #30363d; }
+.chrome-import-row button {
+  flex: none;
+  padding: 6px 14px;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chrome-import-steps { margin: 0; padding-left: 20px; }
+.chrome-import-row button:disabled { opacity: 0.6; cursor: default; }
+.chrome-import-limit { color: #f85149; font-size: 12px; }
+
 /* 内側の余白は、本文とボタンの間以上にする（本文の margin を広げるときは合わせて見直す）。 */
 .confirm-start-task-modal {
   padding: 20px 24px 24px;

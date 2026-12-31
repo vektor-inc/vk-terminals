@@ -1,5 +1,6 @@
 # Changelog
 
+- [ 機能追加 ] 組み込み側（VK Orchestrator）で Cookie の暗号化が有効な macOS 版に、Chrome のログイン状態を選んだサイトだけアプリ内ブラウザへ取り込む機能を追加（[#848](https://github.com/vektor-inc/vk-terminals/issues/848)）
 - [ 機能追加 ] アプリ内ブラウザのタブの行に「⋯」メニューを追加し、ログイン情報（Cookie とサイトの保存データ）をまとめて消せる機能を追加（[#847](https://github.com/vektor-inc/vk-terminals/issues/847)）
 - [ 仕様変更 ] 組み込み側（VK Orchestrator）で Cookie の暗号化が有効な場合に、アプリ内ブラウザの保存済み Cookie を暗号化して保存し直すように変更（[#847](https://github.com/vektor-inc/vk-terminals/issues/847)）
 - [ 不具合修正 ] ペインのタイトル行のリンクを選んでいるときに、タスクや PR の情報が更新されると、選択が外れる問題を修正（[#743](https://github.com/vektor-inc/vk-terminals/issues/743)）

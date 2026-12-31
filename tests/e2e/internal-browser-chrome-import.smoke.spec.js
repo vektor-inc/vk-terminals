@@ -1,0 +1,166 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test, expect } = require('@playwright/test');
+const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
+const { writeChromeFolder, PASSWORD } = require('../helpers/chrome-fixture');
+const { PARTITION } = require('../../utils/internalBrowserPolicy');
+
+// Chrome のログイン状態をアプリ内ブラウザへ取り込む（issue #848）。
+// Chrome のデータと鍵は合成し、差し替えの口（VK_TERMINALS_E2E_CHROME_*）から渡す。利用者の Chrome とキーチェーンは読まない。
+// 保存領域は一時フォルダに作り、他の spec と起動を共有しない。
+
+const MENU_NAME = 'アプリ内ブラウザのメニュー';
+const IMPORT_TITLE = 'Chrome のログイン状態を取り込む';
+const launcher = path.resolve(__dirname, '..', 'fixtures', 'embeddedCookieResaveLauncher.js');
+
+async function start() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-chrome-import-data-'));
+  const chromeDir = writeChromeFolder(path.join(root, 'chrome'), {
+    Default: { name: '仕事用', cookies: [
+      { host: 'login.example.com', name: 'session' }, { host: '.google.com', name: 'sid' },
+      { host: 'unselected.net', name: 'other' },
+    ] },
+    'Profile 1': { name: '空', cookies: [] },
+  });
+  const launched = await launchAppAndWait({
+    port: await getFreePort(), prefix: 'vk-terminals-e2e-chrome-import-', entry: launcher,
+    config: { confirmClose: 'never', openInitialPane: false },
+    env: {
+      VK_TERMINALS_E2E: '1', VK_TEST_USER_DATA: path.join(root, 'profile'), VK_TEST_RESAVE: '1',
+      VK_TERMINALS_E2E_CHROME_DIR: chromeDir, VK_TERMINALS_E2E_CHROME_KEY: PASSWORD, VK_TERMINALS_E2E_CHROME_KEY_ERROR: '',
+    },
+  });
+  const close = async () => {
+    await closeApp(launched);
+    fs.rmSync(root, { recursive: true, force: true });
+  };
+  try {
+    // 専用セッションの https はアプリ内で応答し、OS 標準のメニューは最初の項目、確認は「取り込む」を選んだことにする。
+    await launched.app.evaluate(async ({ session, Menu, dialog }, partition) => {
+      const target = session.fromPartition(partition);
+      target.protocol.handle('https', () => new Response('<!doctype html><title>取り込み先</title>',
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+      await target.cookies.set({ url: 'https://example.com/', name: 'previous', value: 'synthetic',
+        expirationDate: Math.floor(Date.now() / 1000) + 3600 });
+      Menu.prototype.popup = function popup() {
+        global.__menuLabels = this.items.map(item => item.label);
+        this.items[0].click();
+      };
+      global.__confirms = [];
+      dialog.showMessageBox = async (_window, options) => {
+        global.__confirms.push(options);
+        return { response: 0 };
+      };
+    }, PARTITION);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { ...launched, chromeDir, close };
+}
+
+const cookieKeys = app => app.evaluate(async ({ session }, partition) => (
+  (await session.fromPartition(partition).cookies.get({})).map(cookie => `${cookie.domain} ${cookie.name}`).sort()
+), PARTITION);
+
+async function openImport(win) {
+  await win.locator('#internal-browser-toggle').click();
+  await win.getByRole('button', { name: MENU_NAME }).click();
+  return win.getByRole('dialog', { name: IMPORT_TITLE });
+}
+
+// @title 「⋯」から選んだサイトだけを取り込み、「開く」でそのサイトを開ける
+test('「⋯」から選んだサイトだけを Chrome から取り込み、「開く」でそのサイトを開ける', async () => {
+  test.skip(process.platform !== 'darwin', '取り込みは macOS だけの機能');
+  const { app, win, close } = await start();
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    // @step アプリ内ブラウザの「⋯」から取り込む画面を開く
+    const dialog = await openImport(win);
+    await expect(dialog).toBeVisible();
+    // @check メニューは「取り込む」「消す」の順で、どのサイトも選ばれていない
+    expect(await app.evaluate(() => global.__menuLabels))
+      .toEqual(['Chrome のログイン状態を取り込む…', 'アプリ内ブラウザのログイン情報を消す…']);
+    await expect(dialog.getByRole('checkbox')).toHaveCount(3);
+    await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(0);
+    await expect(dialog).toContainText('ペインで動く AI エージェントが使える可能性があります');
+    await expect(dialog.getByRole('button', { name: '次へ' })).toBeDisabled();
+
+    // @step 2 サイトを選んで確認の画面へ進む
+    await dialog.getByRole('checkbox', { name: /example\.com/ }).check();
+    await dialog.getByRole('checkbox', { name: /google\.com/ }).check();
+    await dialog.getByRole('button', { name: '次へ（2 サイト）' }).click();
+    // @check 置き換わるサイトと、macOS の確認の手順が出る
+    await expect(dialog).toContainText('アプリ内の今のログイン状態は置き換わります');
+    await expect(dialog).toContainText('「常に許可」ではなく「許可」を押します');
+
+    // @step 「取り込む」を押す
+    await dialog.getByRole('button', { name: '取り込む', exact: true }).click();
+    // @check OS 標準の確認が 1 回出て、結果の画面になる
+    await expect(dialog).toContainText('2 サイトを取り込みました。', { timeout: 30_000 });
+    expect(await app.evaluate(() => global.__confirms.length)).toBe(1);
+    // @check 選んだサイトは置き換わり、選ばないサイトは入らない
+    expect(await cookieKeys(app)).toEqual(['.google.com sid', 'login.example.com session']);
+
+    // @step 「開く」を押す
+    await dialog.getByRole('button', { name: 'example.com を開く' }).click();
+    // @check 画面が閉じ、そのサイトがアプリ内ブラウザで開く
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => app.evaluate(({ webContents }) => webContents.getAllWebContents()
+      .some(contents => contents.getURL() === 'https://example.com/'))).toBe(true);
+  } finally {
+    await close();
+  }
+});
+
+// @title macOS の確認を拒否すると理由を出し、アプリは使い続けられる
+test('macOS の確認を拒否すると理由を出して何も変えず、もう一度取り込める', async () => {
+  test.skip(process.platform !== 'darwin', '取り込みは macOS だけの機能');
+  const { app, win, close } = await start();
+  try {
+    await app.evaluate(() => { process.env.VK_TERMINALS_E2E_CHROME_KEY_ERROR = 'key-denied'; });
+    // @step 1 サイトを選んで取り込み、鍵の取得を拒否した状態にする
+    const dialog = await openImport(win);
+    await dialog.getByRole('checkbox', { name: /google\.com/ }).check();
+    await dialog.getByRole('button', { name: '次へ（1 サイト）' }).click();
+    await dialog.getByRole('button', { name: '取り込む', exact: true }).click();
+    // @check 中止の理由とやり直し方が出て、Cookie は変わらない
+    await expect(dialog.getByRole('alert')).toContainText('キーチェーンの使用が許可されなかったため、取り込みを中止しました。');
+    expect(await cookieKeys(app)).toEqual(['example.com previous']);
+
+    // @step 許可した状態にして、もう一度取り込む
+    await app.evaluate(() => { process.env.VK_TERMINALS_E2E_CHROME_KEY_ERROR = ''; });
+    await dialog.getByRole('button', { name: 'もう一度取り込む' }).click();
+    // @check 取り込める
+    await expect(dialog).toContainText('1 サイトを取り込みました。', { timeout: 30_000 });
+    expect(await cookieKeys(app)).toEqual(['.google.com sid', 'example.com previous']);
+  } finally {
+    await close();
+  }
+});
+
+// @title サイドバー幅 360px の狭いウィンドウでも、取り込む画面が収まる
+test('狭いウィンドウでも取り込む画面が収まり、本文をスクロールしてもボタンが見える', async () => {
+  test.skip(process.platform !== 'darwin', '取り込みは macOS だけの機能');
+  const { app, win, close } = await start();
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(700, 600));
+    await expect.poll(() => win.evaluate(() => innerWidth)).toBe(700);
+    // @step 取り込む画面を開く
+    const dialog = await openImport(win);
+    await expect(dialog.getByRole('checkbox')).toHaveCount(3);
+    // @check 画面とボタンがウィンドウに収まり、横にはみ出さない
+    const modal = await dialog.boundingBox();
+    expect(modal.x).toBeGreaterThanOrEqual(0);
+    expect(modal.x + modal.width).toBeLessThanOrEqual(700);
+    expect(modal.y + modal.height).toBeLessThanOrEqual(600);
+    const next = await dialog.getByRole('button', { name: '次へ' }).boundingBox();
+    expect(next.y + next.height).toBeLessThanOrEqual(modal.y + modal.height);
+    expect(await dialog.locator('.chrome-import-body').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+  } finally {
+    await close();
+  }
+});

@@ -1,0 +1,349 @@
+'use strict';
+// Chrome からの取り込み（issue #848）。Chrome のデータと鍵は合成し、アプリ内の Cookie は偽の保存先に持つ。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createInternalBrowserData, createStorageLock, STORAGE_LOCK_FILE } = require('../utils/internalBrowserData');
+const { createChromeImport } = require('../utils/internalBrowserChromeImport');
+const { buildInternalBrowserMenuTemplate } = require('../utils/internalBrowserMenu');
+const { KeyError } = require('../utils/chromeImportSources');
+const { PASSWORD, encrypt, writeChromeFolder, future } = require('./helpers/chrome-fixture');
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
+
+// アプリ内にある Cookie（CDP が返す形）。
+const appCookie = (domain, name, extra = {}) => ({
+  name, value: `app-secret-${name}`, domain, path: '/', secure: true, httpOnly: true, session: false,
+  expires: future(), priority: 'Medium', sourceScheme: 'Secure', sourcePort: 443, ...extra,
+});
+const hostOf = params => params.domain ?? new URL(params.url).hostname;
+const idOf = cookie => JSON.stringify([cookie.name, cookie.domain, cookie.path, cookie.partitionKey ?? null]);
+
+// Chromium の Cookie の保存先の代わり。期限切れの登録は、成功を返して保存しない。
+function createJar(initial, hooks) {
+  const cookies = new Map(initial.map(cookie => [idOf(cookie), structuredClone(cookie)]));
+  const writes = [];
+  return {
+    writes,
+    all: () => [...cookies.values()].map(cookie => structuredClone(cookie)),
+    async send(method, params) {
+      if (method === 'Network.getAllCookies') return { cookies: this.all() };
+      writes.push([method, params]);
+      const override = await hooks[method]?.(params, this);
+      if (override) return override;
+      if (method === 'Network.deleteCookies') {
+        cookies.delete(idOf({ ...params, partitionKey: params.partitionKey }));
+        return {};
+      }
+      const { url: _url, expires, ...rest } = params;
+      const cookie = { sourceScheme: 'Secure', ...rest, domain: hostOf(params), session: expires === undefined,
+        expires: expires ?? -1 };
+      if (cookie.session || expires * 1000 > Date.now()) cookies.set(idOf(cookie), cookie);
+      return { success: true };
+    },
+  };
+}
+
+const CHROME = [
+  { host: '.google.com', name: 'sid', value: 'chrome-secret-sid' },
+  { host: 'accounts.google.com', name: 'login', value: 'chrome-secret-login' },
+  { host: 'example.com', name: 'token', value: 'chrome-secret-token' },
+  { host: 'example.com', name: 'old', value: 'chrome-secret-old', expires: 1 },
+  { host: 'unselected.net', name: 'no', value: 'chrome-secret-no' },
+];
+const APP = [
+  appCookie('example.com', 'previous'),
+  appCookie('.example.com', 'domain', { sameSite: 'Lax', priority: 'High', sourceScheme: 'NonSecure', sourcePort: 80, secure: false }),
+  appCookie('www.example.com', 'session', { session: true, expires: -1 }),
+  appCookie('example.com', 'chip', { partitionKey: { topLevelSite: 'https://top.example', hasCrossSiteAncestor: true } }),
+  appCookie('unselected.net', 'mine'),
+  appCookie('keep.org', 'keep'),
+];
+const SECRETS = /chrome-secret|app-secret|synthetic-chrome-password/;
+
+function setup(t, {
+  chrome = CHROME, profile = {}, app = APP, hooks = {}, readKey, confirm = async () => true, available = true,
+  openUrls = [], ...dataOptions
+} = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-chrome-import-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const chromeDir = writeChromeFolder(path.join(root, 'chrome'), {
+    Default: { name: '仕事用', cookies: chrome, ...profile },
+  });
+  const jar = createJar(app, hooks);
+  const logs = [];
+  const log = { warn: (...args) => logs.push(args.join(' ')) };
+  const confirms = [];
+  const keys = [];
+  const steps = async () => {};
+  const session = {
+    storagePath: root,
+    cookies: { flushStore: async () => {}, get: async () => jar.all() },
+    serviceWorkers: { getAllRunning: () => ({}) },
+    clearData: steps, clearStorageData: steps, clearAuthCache: steps, clearCache: steps,
+    closeAllConnections: steps, flushStorageData: steps,
+  };
+  class View {
+    constructor() {
+      let closed = false;
+      this.webContents = {
+        loadURL: async () => {}, getURL: () => 'about:blank', isDestroyed: () => closed, close: () => { closed = true; },
+        debugger: { attach() {}, isAttached: () => !closed, sendCommand: (method, params) => jar.send(method, params) },
+      };
+    }
+  }
+  const getLockPath = () => path.join(root, STORAGE_LOCK_FILE);
+  const data = createInternalBrowserData({
+    getSession: () => session, WebContentsView: View, partition: 'persist:test', getLockPath, storageWaitMs: 5,
+    isEncryptionAvailable: async () => true, inspectStore: () => ({ valid: 0 }), log, ...dataOptions,
+  });
+  data.onStorageReady(() => {});
+  const other = createStorageLock(getLockPath);
+  t.after(() => other.close());
+  const importer = createChromeImport({
+    available,
+    sources: {
+      chromeDir,
+      readKey: async options => {
+        keys.push(1);
+        return readKey ? readKey(options) : PASSWORD;
+      },
+    },
+    data, getSession: () => session, getOpenUrls: () => openUrls, log,
+    confirm: async summary => { confirms.push(summary); return confirm(summary); },
+  });
+  const run = (sites, extra = {}) => importer.run({ profileId: 'Default', sites, ...extra });
+  // アプリ内の Cookie を「ドメイン 名前」の一覧にする。
+  const names = () => jar.all().map(cookie => `${cookie.domain} ${cookie.name}`).sort();
+  return { importer, run, jar, names, logs, confirms, keys, data, other, chromeDir };
+}
+const statuses = result => Object.fromEntries(result.results.map(item => [item.site, item.status]));
+const sorted = cookies => cookies.map(cookie => JSON.stringify(cookie, Object.keys(cookie).sort())).sort();
+const APP_NAMES = APP.map(cookie => `${cookie.domain} ${cookie.name}`).sort();
+
+test('使えない環境では、一覧も取り込みも受け付けず、何も読まない', async t => {
+  const { importer, run, keys, confirms, names } = setup(t, { available: false });
+  for (const result of [await importer.listProfiles(), await importer.listSites('Default'), await run(['example.com'])]) {
+    assert.deepEqual(result, { ok: false, reason: 'unavailable' });
+  }
+  assert.deepEqual([keys.length, confirms.length], [0, 0]);
+  assert.deepEqual(names(), APP_NAMES);
+});
+
+test('メニューの項目は、使えるときだけ消す項目の上に出す', () => {
+  const ids = conditions => buildInternalBrowserMenuTemplate(() => {}, conditions).map(item => item.id);
+  assert.deepEqual(ids(), ['clear-data']);
+  assert.deepEqual(ids({ chromeImport: false }), ['clear-data']);
+  assert.deepEqual(ids({ chromeImport: true }), ['chrome-import', 'clear-data']);
+});
+
+test('サイトの一覧は鍵を使わず、開いているサイトを先頭にして、Cookie の有無と注意の印を付ける', async t => {
+  const { importer, keys } = setup(t, { openUrls: ['https://www.unselected.net/page', 'about:blank', ''] });
+  const result = await importer.listSites('Default');
+  assert.deepEqual(result.sites, [
+    { site: 'unselected.net', caution: null, inApp: true, open: true },
+    { site: 'example.com', caution: null, inApp: true, open: false },
+    { site: 'google.com', caution: 'sso', inApp: false, open: false },
+  ]);
+  assert.equal(keys.length, 0);
+});
+
+test('選んだサイトだけを置き換え、選ばないサイトと区切りのある Cookie には触れない', async t => {
+  const { run, jar, names, confirms, logs } = setup(t);
+  const untouched = sorted(jar.all().filter(cookie => cookie.partitionKey || ['unselected.net', 'keep.org'].includes(cookie.domain)));
+  const result = await run(['example.com', 'google.com']);
+  assert.deepEqual(statuses(result), { 'example.com': 'imported', 'google.com': 'imported' });
+  assert.deepEqual(names(), [
+    '.google.com sid', 'accounts.google.com login', 'example.com chip', 'example.com token', 'keep.org keep', 'unselected.net mine',
+  ]);
+  assert.equal(jar.all().find(cookie => cookie.name === 'token').value, 'chrome-secret-token');
+  assert.deepEqual(sorted(jar.all().filter(cookie => cookie.partitionKey || ['unselected.net', 'keep.org'].includes(cookie.domain))), untouched);
+  assert.deepEqual(result.results.find(item => item.site === 'example.com').excluded, { expired: 1, partitioned: 0 });
+  assert.deepEqual(confirms, [{ profileName: '仕事用', sites: ['example.com', 'google.com'] }]);
+  // 値と鍵は、戻り値にもログにも出さない。
+  assert.doesNotMatch(JSON.stringify(result), SECRETS);
+  assert.doesNotMatch(logs.join('\n'), SECRETS);
+});
+
+// 失敗の起こし方ごとに、元の Cookie が属性まで元どおり残ることを確かめる。
+for (const [title, hooks] of [
+  ['登録が失敗を返す', { 'Network.setCookie': params => (params.name === 'token' ? { success: false } : null) }],
+  ['登録が例外になる', { 'Network.setCookie': params => { if (params.name === 'token') throw new Error(`synthetic ${params.value}`); } }],
+  ['成功を返すのに保存されない', { 'Network.setCookie': params => (params.name === 'token' ? { success: true } : null) }],
+]) {
+  test(`${title}サイトは元のまま残し、ほかのサイトは取り込む`, async t => {
+    const { run, jar, logs } = setup(t, { hooks });
+    const before = sorted(jar.all().filter(cookie => cookie.domain.endsWith('example.com')));
+    const result = await run(['example.com', 'google.com']);
+    assert.deepEqual(statuses(result), { 'example.com': 'failed', 'google.com': 'imported' });
+    assert.deepEqual(sorted(jar.all().filter(cookie => cookie.domain.endsWith('example.com'))), before);
+    assert.equal(result.results[0].site, 'example.com');
+    assert.doesNotMatch(`${JSON.stringify(result)}${logs.join('\n')}`, SECRETS);
+  });
+}
+
+test('元に戻せないときは、そのことを返し、残りのサイトを書き換えない', async t => {
+  const { run, jar } = setup(t, { hooks: { 'Network.setCookie': () => ({ success: false }) } });
+  const result = await run(['example.com', 'google.com']);
+  assert.deepEqual(statuses(result), { 'example.com': 'restore-failed', 'google.com': 'failed' });
+  assert.equal(jar.writes.filter(([method, params]) => method === 'Network.setCookie' && hostOf(params).includes('google')).length, 0);
+});
+
+test('書き込みが返らないときは、再起動まで通信を待たせる', async t => {
+  const { run, data } = setup(t, {
+    hooks: { 'Network.deleteCookies': () => new Promise(() => {}) }, importCommandTimeoutMs: 20,
+  });
+  const result = await run(['example.com']);
+  assert.deepEqual(statuses(result), { 'example.com': 'restore-failed' });
+  assert.equal(result.restart, true);
+  assert.equal(data.requestGuard.stalled(), 'restart');
+  assert.ok(data.requestGuard.pending());
+  assert.deepEqual(await run(['google.com']), { ok: false, reason: 'restart' });
+  assert.deepEqual((await data.clear()).restart, true);
+});
+
+test('復号できないサイトは何も書き換えず、値がすべて期限切れのサイトも残す', async t => {
+  const chrome = [
+    { host: 'example.com', name: 'token', encrypted: encrypt('chrome-secret', 'example.com', { hashedHost: 'other.com' }) },
+    { host: 'keep.org', name: 'old', expires: 1 },
+    { host: 'google.com', name: 'sid' },
+  ];
+  const { run, jar, names } = setup(t, { chrome });
+  // keep.org は一覧に出ないため、選ばれた扱いにしない。
+  assert.deepEqual(await run(['keep.org']), { ok: false, reason: 'sites-changed' });
+  const result = await run(['example.com', 'google.com']);
+  assert.deepEqual(statuses(result), { 'example.com': 'failed', 'google.com': 'imported' });
+  assert.ok(names().includes('example.com previous'));
+  assert.equal(jar.writes.some(([, params]) => params.name === 'previous'), false);
+});
+
+test('知らない暗号化の方式が 1 件でもあれば、どのサイトも書き換えない', async t => {
+  const chrome = [
+    { host: 'example.com', name: 'token' },
+    { host: 'google.com', name: 'sid', encrypted: encrypt('x', 'google.com', { prefix: 'v20' }) },
+  ];
+  const { run, jar, names } = setup(t, { chrome });
+  assert.deepEqual(await run(['example.com', 'google.com']), { ok: false, reason: 'unsupported' });
+  assert.deepEqual([jar.writes, names()], [[], APP_NAMES]);
+});
+
+test('確認で取りやめると、鍵を取得せず、何も書き換えない', async t => {
+  const { run, keys, jar } = setup(t, { confirm: async () => false });
+  assert.deepEqual(await run(['example.com']), { ok: false, reason: 'declined' });
+  assert.deepEqual([keys.length, jar.writes.length], [0, 0]);
+});
+
+test('鍵を取得できないときは理由を返し、何も書き換えない', async t => {
+  for (const reason of ['key-denied', 'key-timeout', 'key-missing']) {
+    const { run, jar } = setup(t, { readKey: () => { throw new KeyError(reason); } });
+    assert.deepEqual(await run(['example.com']), { ok: false, reason });
+    assert.equal(jar.writes.length, 0);
+  }
+});
+
+test('画面からの値が形式に合わなければ、確認も出さない', async t => {
+  const { importer, confirms, keys } = setup(t);
+  for (const request of [
+    undefined, {}, { profileId: 'Default' }, { profileId: 'Default', sites: [] }, { profileId: 'Default', sites: [1] },
+    { profileId: 'Default', sites: [''] }, { profileId: 1, sites: ['example.com'] },
+    { profileId: 'Default', sites: 'example.com' },
+  ]) assert.deepEqual(await importer.run(request), { ok: false, reason: 'invalid' });
+  assert.deepEqual(await importer.run({ profileId: '../Default', sites: ['example.com'] }),
+    { ok: false, reason: 'profile-not-found' });
+  assert.deepEqual(await importer.run({ profileId: 'Default', sites: ['evil\nsite'] }), { ok: false, reason: 'sites-changed' });
+  assert.deepEqual([confirms.length, keys.length], [0, 0]);
+});
+
+test('2 回同時に実行すると、2 回目は断る', async t => {
+  const gate = deferred();
+  const { run, confirms } = setup(t, { confirm: () => gate.promise });
+  const first = run(['example.com']);
+  assert.deepEqual(await run(['google.com']), { ok: false, reason: 'busy' });
+  gate.resolve(true);
+  assert.equal((await first).ok, true);
+  assert.equal(confirms.length, 1);
+  assert.equal((await run(['google.com'])).ok, true);
+});
+
+test('書き換えている間は通信を待たせ、前に送った通信の Set-Cookie を取り除く', async t => {
+  const gate = deferred();
+  const started = deferred();
+  const { run, data } = setup(t, { hooks: { 'Network.deleteCookies': async () => { started.resolve(); await gate.promise; } } });
+  data.requestGuard.sent(7);
+  const done = run(['example.com']);
+  await started.promise;
+  assert.ok(data.requestGuard.pending());
+  assert.ok(data.requestGuard.pageLoad());
+  assert.equal(data.requestGuard.stripsCookies(7), true);
+  gate.resolve();
+  await done;
+  assert.equal(data.requestGuard.pending(), null);
+});
+
+test('別のアプリが保存領域を使っているときは、何も書き換えない', async t => {
+  const { run, other, jar } = setup(t);
+  assert.equal(other.share(), 'ok');
+  assert.deepEqual(await run(['example.com']), { ok: false, reason: 'in-use' });
+  assert.equal(jar.writes.length, 0);
+});
+
+test('消去を始めると取り込みを中止し、書き換え中のサイトが終わってから消す', async t => {
+  const gate = deferred();
+  const started = deferred();
+  const atClear = [];
+  let readNames;
+  const { run, data, names } = setup(t, {
+    hooks: { 'Network.deleteCookies': async () => { started.resolve(); await gate.promise; } },
+    // 消し始めた時点の Cookie を控える。
+    tabs: { suspend: () => { atClear.push(readNames()); return 0; }, resume: () => {} },
+  });
+  readNames = names;
+  const done = run(['example.com', 'google.com']);
+  await started.promise;
+  const cleared = data.clear();
+  await tick();
+  assert.equal(atClear.length, 0);
+  gate.resolve();
+  assert.deepEqual(statuses(await done), { 'example.com': 'imported', 'google.com': 'failed' });
+  await cleared;
+  assert.ok(atClear[0].includes('example.com token'));
+  assert.equal(names().some(name => name.includes('google')), false);
+});
+
+test('終了するときは、書き換え中のサイトが終わるのを待ち、その後は受け付けない', async t => {
+  const gate = deferred();
+  const started = deferred();
+  const { run, data, names } = setup(t, {
+    hooks: { 'Network.deleteCookies': async () => { started.resolve(); await gate.promise; } },
+  });
+  const done = run(['example.com', 'google.com']);
+  await started.promise;
+  let stopped = false;
+  const stopping = data.stopImport().then(() => { stopped = true; });
+  await tick();
+  assert.equal(stopped, false);
+  gate.resolve();
+  await stopping;
+  await done;
+  assert.ok(names().includes('example.com token'));
+  assert.equal(names().some(name => name.includes('google')), false);
+  assert.deepEqual(await run(['google.com']), { ok: false, reason: 'cancelled' });
+});
+
+test('確認の待ち中に終了すると、書き換えずに終わる', async t => {
+  const gate = deferred();
+  const { run, data, keys, jar } = setup(t, { confirm: () => gate.promise });
+  const done = run(['example.com']);
+  await tick();
+  await data.stopImport();
+  gate.resolve(true);
+  assert.deepEqual(await done, { ok: false, reason: 'cancelled' });
+  assert.deepEqual([keys.length, jar.writes.length], [0, 0]);
+});

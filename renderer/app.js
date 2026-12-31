@@ -847,8 +847,17 @@ const openInternalBrowserClearData = window.VKInternalBrowserClearData.createCle
   on: (channel, listener) => VKIpc.on(channel, listener),
   canRestoreFocus: element => canRestoreModalFocus(element),
 });
+const openInternalBrowserImport = window.VKInternalBrowserImport.createImportDialog({
+  document, focusTraps, escapeLayers,
+  invoke: (...args) => VKIpc.invoke(...args),
+  openUrl: url => VKIpc.invoke('internal-browser:open-tab', url),
+  maxTabs: () => internalBrowserMaxTabs,
+  canRestoreFocus: element => canRestoreModalFocus(element),
+});
 VKIpc.on('internal-browser:menu-command', id => {
-  if (id === 'clear-data') openInternalBrowserClearData(internalBrowserSidebar.querySelector('.internal-browser-menu-button'));
+  const menuButton = internalBrowserSidebar.querySelector('.internal-browser-menu-button');
+  if (id === 'clear-data') openInternalBrowserClearData(menuButton);
+  else if (id === 'chrome-import') openInternalBrowserImport(menuButton);
 });
 
 function setInternalBrowserHomeNotice(visible) {

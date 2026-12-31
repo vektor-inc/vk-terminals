@@ -1123,8 +1123,9 @@ test('使い方ガイドの戻り先と進み先は、開き直したページ�
 });
 
 test('開き直す URL から対象の項目を除く（表示・読み込み中・失敗の各状態と、自動の開き直し・手動の再読み込み）', async () => {
-  const before = 'https://example.com/a?q=a%20b+c&token=synthetic#access_token=synthetic&page=2';
-  const expected = 'https://example.com/a?q=a%20b+c#page=2';
+  const before = 'https://example.com/a;jsessionid=synthetic/(S(synthetic))/b'
+    + '?q=a%20b+c&token=synthetic&private_token=synthetic#access_token=synthetic&page=2';
+  const expected = 'https://example.com/a/b?q=a%20b+c#page=2';
   const cases = {
     表示したページ: async ({ browser, page }) => {
       browser.navigate(before, false, 5);
@@ -1176,11 +1177,18 @@ test('開き直す URL の項目は名前全体で判定し、残る部分の文
     ['#/callback#access_token=1', '#/callback'],
     ['#redirect=/b?x=1&access_token=1', '#redirect=/b?x=1'],
     ['?token=1#/path?token=2&x=1', '#/path?x=1'],
+    // 追加の名前。
+    ['?oauth_token=1&id_token_hint=2&jwt=3&private_token=4&job_token=5&feed_token=6&x=1', '?x=1'],
+    ['?PHPSESSID=1&jsessionid=2&CGISESSID=3&CFTOKEN=4&wstoken=5&X-Amz-Security-Token=6&x=1', '?x=1'],
+    ['?Private_Token=1&private_token=2', ''],
+    ['#phpsessid=1&x=1', '#x=1'],
+    ['#/path?jwt=1', '#/path'],
   ];
   const unchanged = [
     '?pageToken=1&token_type=a&tokens=2&my_access_token=3&q=token',
     '??token=1',
     '?q=a%20b+c&&x=',
+    '?code=1&key=2&ticket=3&sid=4&session=5&api_key=6&apikey=7&SAMLart=8&SAMLResponse=9&cfid=10',
     '?',
     '#',
     '#section',
@@ -1200,4 +1208,56 @@ test('開き直す URL の項目は名前全体で判定し、残る部分の文
   for (const suffix of unchanged) assert.equal(await reopen(base + suffix), base + suffix, suffix);
   // ユーザー名とパスワードの除去と重なる場合。
   assert.equal(await reopen('https://user:synthetic@example.com/a?token=1&x=1'), `${base}?x=1`);
+});
+
+test('開き直す URL のパスから対象の項目を除き、ほかの区切りとホストを変えない', async () => {
+  const origin = 'https://example.com';
+  const removed = [
+    ['/a;jsessionid=1', '/a'],
+    ['/a;JSessionID=1/b;jsessionid=2?x=%2F', '/a/b?x=%2F'],
+    ['/a;v=1;jsessionid=2;w=3/b%20c;x', '/a;v=1;w=3/b%20c;x'],
+    ['/a;jsessionid=1;jsessionid=2#section', '/a#section'],
+    ['/a;jsessionid', '/a'],
+    ['/;jsessionid=1', '/'],
+    ['/;jsessionid=1/other.example/a', '//other.example/a'],
+    ['/(S(abc))/other.example', '/other.example'],
+    ['/(S(abc))//other.example', '//other.example'],
+    ['/app/(S(abc))/page.aspx?x=1', '/app/page.aspx?x=1'],
+    ['/(F(abc-_1))/a', '/a'],
+    ['/(A(a)S(b)F(c))/a', '/a'],
+    ['/(X(1)s(b))/a', '/a'],
+    ['/%28S%28abc%29%29/a', '/a'],
+    ['/(S(abc))', '/'],
+    ['/a/..;jsessionid=1/b', '/a/..;/b'],
+    ['/a/.;jsessionid=1/b', '/a/.;/b'],
+    ['/secur/frontdoor.jsp?sid=1&retURL=%2Fhome', '/secur/frontdoor.jsp?retURL=%2Fhome'],
+    ['/site/secur/frontdoor.jsp?SID=1', '/site/secur/frontdoor.jsp'],
+  ];
+  const unchanged = [
+    '//other.example/a',
+    '/a%3Bjsessionid=1',
+    '/a;%6Asessionid=1',
+    '/a;jsessionids=1;xjsessionid=2',
+    '/a/jsessionid=1',
+    '/(X(1))/a',
+    '/(abc)/a',
+    '/(S(abc))x/a',
+    '/(Q(abc))/a',
+    '/f(S(abc))/a',
+    '/wiki/A_(B(c))',
+    '/page.jsp?sid=1',
+    '/frontdoor.jsp?sid=1',
+  ];
+  const reopen = async url => {
+    const context = suspendable();
+    context.browser.navigate(url, false, 5);
+    await flushBrowserLoads();
+    return reopenedUrl(context);
+  };
+  for (const [suffix, expected] of removed) {
+    const result = await reopen(origin + suffix);
+    assert.equal(result, origin + expected, suffix);
+    assert.equal(new URL(result).host, 'example.com', suffix);
+  }
+  for (const suffix of unchanged) assert.equal(await reopen(origin + suffix), origin + suffix, suffix);
 });

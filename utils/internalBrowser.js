@@ -26,22 +26,50 @@ const isSameDocumentUrl = (left, right) => {
 };
 
 // 開き直す URL から除く項目の名前。名前全体で判定し、大文字と小文字は区別しない。
-const LOGIN_PARAM_NAMES = new Set(['token', 'access_token', 'id_token', 'refresh_token', 'auth_token']);
+const LOGIN_PARAM_NAMES = new Set([
+  'token', 'access_token', 'id_token', 'refresh_token', 'auth_token',
+  // OAuth 1.0、OpenID Connect、JWT
+  'oauth_token', 'id_token_hint', 'jwt',
+  // GitLab
+  'private_token', 'job_token', 'feed_token',
+  // サーバーや製品が URL で受け取るセッションとトークン
+  'jsessionid', 'phpsessid', 'cgisessid', 'cftoken', 'wstoken', 'x-amz-security-token',
+]);
+
+// Salesforce の frontdoor.jsp に限り、sid も除く。
+const FRONTDOOR_PATH = /\/secur\/frontdoor\.jsp$/i;
+const FRONTDOOR_PARAM_NAMES = new Set([...LOGIN_PARAM_NAMES, 'sid']);
+
+// Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。
+const PATH_SESSION_PARAM = /;jsessionid(?=[=;]|$)[^;]*/gi;
+// ASP.NET の Cookie を使わない形式。区切り全体が (S(…)) (A(…)F(…)) などの場合を指す。
+const ASPNET_TICKET_SEGMENT = /^\((?:x\([^()]*\))*[saf]\([^()]*\)(?:[safx]\([^()]*\))*\)$/i;
+
+// パスから対象の項目と区切りを除く。ほかの区切りの並びと符号化は変えない。
+function removeLoginPathParts(path) {
+  const segments = path.split('/').flatMap(segment => {
+    const kept = segment.replace(PATH_SESSION_PARAM, '');
+    if (ASPNET_TICKET_SEGMENT.test(kept.replace(/%28/gi, '(').replace(/%29/gi, ')'))) return [];
+    // 項目を除いて . や .. になる区切りは、上の階層の指定と解釈されないように ; を残す。
+    return kept !== segment && /^(?:\.|%2e){1,2}$/i.test(kept) ? [`${kept};`] : [kept];
+  });
+  return segments.join('/') || '/';
+}
 
 // & でつないだ項目から対象の名前の項目だけを抜く。残る項目の並びと符号化は変えない。
 // 対象が無ければ null を返す。requireValue は「名前=値」の形の項目だけを対象にする指定。
-function removeLoginParams(params, { requireValue = false } = {}) {
+function removeLoginParams(params, { requireValue = false, names = LOGIN_PARAM_NAMES } = {}) {
   const items = params.split('&');
   const kept = items.filter(item => {
     if (requireValue && !item.includes('=')) return true;
     // 先頭の & は、項目の先頭の ? を URLSearchParams が読み飛ばさないために付ける。
     const [name] = new URLSearchParams(`&${item}`).keys();
-    return !LOGIN_PARAM_NAMES.has(name?.toLowerCase());
+    return !names.has(name?.toLowerCase());
   });
   return kept.length === items.length ? null : kept.join('&');
 }
 
-// URL に書かれたユーザー名・パスワードと、クエリとフラグメントの対象の項目を除く。
+// URL に書かれたユーザー名・パスワードと、パス・クエリ・フラグメントの対象の項目を除く。
 // 除くものが無い URL と HTTP(S) 以外は、文字列を変えずに返す。
 function removeUrlCredentials(url) {
   let parsed;
@@ -55,18 +83,22 @@ function removeUrlCredentials(url) {
     result = parsed.href;
   }
   const [, base, query, fragment] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(result);
-  const keptQuery = query === undefined ? null : removeLoginParams(query.slice(1));
+  // origin はスキームからホスト・ポートまで。パスが // で始まっても、ホストは変わらない。
+  const [, origin, path] = /^([^:]*:[/\\]*[^/\\]*)(.*)$/s.exec(base);
+  const keptPath = path ? removeLoginPathParts(path) : path;
+  const names = FRONTDOOR_PATH.test(keptPath) ? FRONTDOOR_PARAM_NAMES : LOGIN_PARAM_NAMES;
+  const keptQuery = query === undefined ? null : removeLoginParams(query.slice(1), { names });
   // フラグメントは、#/path?名前=値 のようなパスを除いた残りを項目の並びとして扱う。
-  const [, path = '', params] = /^([^=&]*[?#]|!?\/)?(.*)$/s.exec(fragment?.slice(1) ?? '');
+  const [, route = '', params] = /^([^=&]*[?#]|!?\/)?(.*)$/s.exec(fragment?.slice(1) ?? '');
   const keptParams = removeLoginParams(params, { requireValue: true });
-  if (keptQuery === null && keptParams === null) return result;
+  if (keptPath === path && keptQuery === null && keptParams === null) return result;
   const nextQuery = keptQuery === null ? query ?? '' : keptQuery && `?${keptQuery}`;
   let nextFragment = fragment ?? '';
   if (keptParams !== null) {
-    const body = keptParams ? path + keptParams : path.replace(/[?#]$/, '');
+    const body = keptParams ? route + keptParams : route.replace(/[?#]$/, '');
     nextFragment = body && `#${body}`;
   }
-  return base + nextQuery + nextFragment;
+  return origin + keptPath + nextQuery + nextFragment;
 }
 
 /**

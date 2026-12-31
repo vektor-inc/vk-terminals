@@ -42,6 +42,8 @@ test('確認の画面は影響の範囲を書き、キャンセルを既定に�
   const text = document.querySelector('.clear-data-modal').textContent;
   assert.match(text, /Chrome のログイン状態は変わりません/);
   assert.match(text, /GitHub など、アプリ内ブラウザで直接ログインしたサイトもログアウトします/);
+  assert.equal([...document.querySelectorAll('.confirm-message p')].at(-1).textContent,
+    'URL にログイン用の情報が含まれるサイトでは、読み込み直すとログイン状態に戻ることがあります。');
   assert.deepEqual(texts(), ['キャンセル', 'すべて消す']);
   assert.equal(document.activeElement, buttons()[0]);
   buttons()[0].click();
@@ -64,7 +66,7 @@ test('「すべて消す」は 2 回目の確認なしで消し、消してい�
   assert.ok(document.querySelector('.confirm-overlay'));
   await settle();
   assert.deepEqual([...document.querySelectorAll('.confirm-message p')].map(node => node.textContent),
-    ['ログイン情報を消しました。', '開いていたタブは自動で読み込み直します。']);
+    ['アプリ内ブラウザに保存されていたログイン情報を消しました。', '開いていたタブは自動で読み込み直します。']);
   assert.deepEqual(visible(buttons), ['閉じる']);
   assert.equal(document.activeElement, buttons()[0]);
   buttons()[0].click();
@@ -73,7 +75,7 @@ test('「すべて消す」は 2 回目の確認なしで消し、消してい�
 });
 
 test('開いているタブが無ければ、読み込み直したとは書かない', async () => {
-  for (const [result, expected] of [[{ ok: true, tabs: 0 }, /^ログイン情報を消しました。$/],
+  for (const [result, expected] of [[{ ok: true, tabs: 0 }, /^アプリ内ブラウザに保存されていたログイン情報を消しました。$/],
     [{ ok: false, tabs: 0 }, /消せなかった可能性/], [{ ok: false, pending: true, tabs: 0 }, /まだ終わっていません/]]) {
     const { document, open, opener, buttons } = setup([result]);
     open(opener);
@@ -150,7 +152,7 @@ const titleOf = document => document.querySelector('.confirm-message p').textCon
 
 test('途中経過の画面は、同じ実行の通知で結果の画面へ切り替わる', async () => {
   const cases = [
-    [{ ok: true }, /^ログイン情報を消しました。開いていたタブは自動で読み込み直します。$/, ['閉じる']],
+    [{ ok: true }, /^アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。$/, ['閉じる']],
     [{ ok: false }, /消せなかった可能性があります。開いていたタブは/, ['閉じる', 'すべて消す']],
     [{ ok: false, inUse: true }, /^ログイン情報は消していません。/, ['閉じる', 'すべて消す']],
     [{ ok: false, restart: true }, /アプリを再起動してから/, ['閉じる']],
@@ -172,10 +174,10 @@ test('時間切れで再起動の画面になった後に消去が終わった�
   notify({ ...pending, restart: true });
   assert.match(messageOf(document), /アプリを再起動してから/);
   notify({ ok: true, runId: 1, tabs: 1 });
-  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+  assert.equal(titleOf(document), 'アプリ内ブラウザに保存されていたログイン情報を消しました。');
   notify({ ...pending, restart: true });
   notify({ ok: false, runId: 1, tabs: 1 });
-  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+  assert.equal(titleOf(document), 'アプリ内ブラウザに保存されていたログイン情報を消しました。');
 });
 
 test('別の実行の通知では、画面を変えない', async () => {
@@ -210,16 +212,16 @@ test('開き直して「すべて消す」を押すと実行中の消去の途�
   await settle();
   assert.match(messageOf(document), /消去がまだ終わっていません/);
   notify({ ok: true, runId: 1, tabs: 1 });
-  assert.equal(titleOf(document), 'ログイン情報を消しました。');
+  assert.equal(titleOf(document), 'アプリ内ブラウザに保存されていたログイン情報を消しました。');
 });
 
 test('消去の応答より先に通知が届いた場合も、後の状態を出す', async () => {
   const restart = { ...pending, restart: true };
   const done = { ok: true, runId: 1, tabs: 1 };
   for (const [states, expected] of [
-    [[done], 'ログイン情報を消しました。'],
-    [[restart, done], 'ログイン情報を消しました。'],
-    [[done, restart], 'ログイン情報を消しました。'],
+    [[done], 'アプリ内ブラウザに保存されていたログイン情報を消しました。'],
+    [[restart, done], 'アプリ内ブラウザに保存されていたログイン情報を消しました。'],
+    [[done, restart], 'アプリ内ブラウザに保存されていたログイン情報を消しました。'],
     [[{ ok: true, runId: 9, tabs: 1 }], '消去がまだ終わっていません。'],
   ]) {
     let respond;

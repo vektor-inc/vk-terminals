@@ -146,12 +146,13 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
     await expect(dialog).toContainText('Chrome のログイン状態は変わりません');
     await expect(dialog).toContainText('直接ログインしたサイトもログアウトします');
     await expect(dialog).toContainText('開いているタブは、消した後に自動で読み込み直します。入力中の内容は失われます。');
+    await expect(dialog).toContainText('URL にログイン用の情報が含まれるサイトでは、読み込み直すとログイン状態に戻ることがあります。');
     await expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
 
     // @step 「すべて消す」を押す
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
     // @check 2 回目の確認は出ずに結果になり、ボタンは「閉じる」だけになる
-    await expect(dialog).toContainText('ログイン情報を消しました。開いていたタブは自動で読み込み直します。');
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。');
     await expect(dialog.getByRole('button')).toHaveText(['閉じる']);
     // @check Cookie と保存データが消え、ページは読み込み直されている
     expect(await cookieNames(app)).toEqual([]);
@@ -279,7 +280,7 @@ test('消したログイン情報は、アプリを再起動しても戻らな�
       await launched.win.getByRole('button', { name: MENU_NAME }).click();
       const dialog = launched.win.getByRole('alertdialog');
       await dialog.getByRole('button', { name: 'すべて消す' }).click();
-      await expect(dialog).toContainText('ログイン情報を消しました。');
+      await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。');
     } finally { await closeApp(launched); }
     // @check 保存ファイルに行が無い
     expect(inspectCookieStore(profile.storagePath).valid).toBe(0);
@@ -334,7 +335,7 @@ test('消すと開いているページを閉じるため、応答待ちの通�
     await win.getByRole('button', { name: MENU_NAME }).click();
     const dialog = win.getByRole('alertdialog');
     await dialog.getByRole('button', { name: 'すべて消す' }).click();
-    await expect(dialog).toContainText('ログイン情報を消しました。開いていたタブは自動で読み込み直します。');
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。開いていたタブは自動で読み込み直します。');
     respond();
     // @check ページは読み込み直され、Cookie は保存されない
     await expect.poll(loaded).toBe(true);

@@ -65,20 +65,49 @@ const CDN_SIGNATURE = /^[A-Za-z0-9~-]{86,684}_{0,2}$/;
 const CDN_KEY_ID = /^[A-Z0-9]{10,32}$/;
 const CDN_EXPIRES = /^\d{9,19}$/;
 
+/**
+ * 配信用の鍵のカスタムポリシーを復号し、対象のリソースと期限の構造を確かめる。
+ *
+ * @param {string} value Policy の値
+ * @returns {boolean} 文が 1 つで、期限が数値、対象が省略されているか URL の形なら true
+ */
+function isCdnPolicy(value) {
+  if (!/^[A-Za-z0-9~-]{80,}_{0,2}$/.test(value)) return false;
+  // URL で使えない文字は、+ を -、= を _、/ を ~ に置き換えてある。
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '=').replace(/~/g, '/');
+  try {
+    const statements = JSON.parse(Buffer.from(base64, 'base64').toString('utf8'))?.Statement;
+    if (!Array.isArray(statements) || statements.length !== 1) return false;
+    const { Resource: resource, Condition: condition } = statements[0] ?? {};
+    const expires = condition?.DateLessThan?.['AWS:EpochTime'];
+    return Number.isInteger(expires) && expires > 0
+      && (resource === undefined || (typeof resource === 'string' && /^(?:(?:https?|\*):\/\/|\*)/.test(resource)));
+  } catch (_error) {
+    return false;
+  }
+}
+
+// 旧形式の必須の項目と、値の形。
+const AWS_V2_FIELDS = { awsaccesskeyid: /^[A-Z0-9]{16,128}$/, expires: /^\d{9,11}$/, signature: /^[A-Za-z0-9+/]{27}=$/ };
+// 一時的な鍵の ID の形。
+const AWS_TEMPORARY_KEY_ID = /^ASIA[A-Z0-9]{12,124}$/;
+
 // 署名付き URL の形。fields の項目が 1 つずつあり、すべての値の形が合う場合に、署名付きとする。
 const SIGNED_QUERY_FORMS = [
   { fields: signedV4Fields('x-amz', /^AWS4-HMAC-SHA256$/, AWS_SCOPE, /^[0-9a-f]{64}$/) },
   // 非対称鍵の署名は、資格情報のスコープに地域を含まず、署名の長さが一定でない。
-  { fields: signedV4Fields('x-amz', /^AWS4-ECDSA-P256-SHA256$/, /^[^/]+\/\d{8}\/[^/]+\/aws4_request$/, /^[0-9a-f]{136,144}$/) },
+  {
+    fields: {
+      ...signedV4Fields('x-amz', /^AWS4-ECDSA-P256-SHA256$/, /^[^/]+\/\d{8}\/[^/]+\/aws4_request$/, /^[0-9a-f]{136,144}$/),
+      'x-amz-region-set': /^[a-z0-9*-]+(?:,[a-z0-9*-]+)*$/,
+    },
+  },
   { fields: signedV4Fields('x-goog', /^GOOG4-HMAC-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{64}$/) },
   { fields: signedV4Fields('x-goog', /^GOOG4-RSA-SHA256$/, GOOG_SCOPE, /^[0-9a-f]{512,1024}$/) },
   // 旧形式は値の形だけでは判別しにくいため、ホストも条件にする。
-  {
-    host: /(?:^|\.)amazonaws\.com(?:\.cn)?$/,
-    fields: { awsaccesskeyid: /^[A-Z0-9]{16,128}$/, expires: /^\d{9,11}$/, signature: /^[A-Za-z0-9+/]{27}=$/ },
-  },
+  { host: /(?:^|\.)amazonaws\.com(?:\.cn)?$/, fields: AWS_V2_FIELDS },
   { fields: { 'key-pair-id': CDN_KEY_ID, expires: CDN_EXPIRES, signature: CDN_SIGNATURE } },
-  { fields: { 'key-pair-id': CDN_KEY_ID, policy: /^[A-Za-z0-9~-]{80,}_{0,2}$/, signature: CDN_SIGNATURE } },
+  { fields: { 'key-pair-id': CDN_KEY_ID, policy: { test: isCdnPolicy }, signature: CDN_SIGNATURE } },
 ];
 
 // 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
@@ -89,12 +118,19 @@ const PUBLIC_FILE_VALUES = [
     host: /^firebasestorage\.googleapis\.com$/, path: /^\/v0\/b\/[^/]+\/o\/[^/]+$/,
     name: 'token', value: UUID_VALUE, requires: ['alt', 'media'],
   },
-  { host: /^api\.mapbox\.com$/, path: /^\/styles\/v1\/[^/]+\/[^/]+\/static\//, name: 'access_token', value: /^pk\.[\w.-]+$/ },
+  // 地図の画像・タイル・スプライト・フォント。
+  ...[
+    /^\/styles\/v1\/[^/]+\/[^/]+\/static\//,
+    /^\/styles\/v1\/[^/]+\/[^/]+\/tiles\/(?:\d+\/)?\d+\/\d+\/\d+(?:@2x)?(?:\.\w+)?$/,
+    /^\/v4\/[^/]+\/\d+\/\d+\/\d+(?:@2x)?\.(?:grid\.json|vector\.pbf|mvt|webp|png(?:32|64|128|256)?|jpg(?:70|80|90)?)$/,
+    /^\/styles\/v1\/[^/]+\/[^/]+\/(?:[^/]+\/)?sprite(?:@[\d.]+x)?(?:\.(?:png|json))?$/,
+    /^\/fonts\/v1\/[^/]+\/[^/]+\/\d+-\d+\.pbf$/,
+  ].map(path => ({ host: /^api\.mapbox\.com$/, path, name: 'access_token', value: /^pk\.[\w.-]+$/ })),
   { host: /^raw\.githubusercontent\.com$/, path: /^\/[^/]+\/[^/]+\/[^/]+\/./, name: 'token', value: /^[A-Z0-9]{20,}$/ },
-  { host: /^private-user-images\.githubusercontent\.com$/, path: /^\/\d+\/[^/]+\.\w+$/, name: 'jwt', value: JWT_VALUE },
   { host: /^image\.mux\.com$/, path: /^\/[^/]+\/(?:thumbnail|animated|storyboard)\.\w+$/, name: 'token', value: JWT_VALUE },
-  { host: /^stream\.mux\.com$/, path: /^\/[^/]+\.m3u8$/, name: 'token', value: JWT_VALUE },
-  { host: /^[a-z0-9-]+\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
+  // 再生リスト、静的配信の動画と音声、字幕と文字起こし。
+  { host: /^stream\.mux\.com$/, path: /^\/[^/]+(?:\.m3u8|\/[\w-]+\.(?:mp4|m4a)|\/text\/[^/]+\.(?:vtt|txt))$/, name: 'token', value: JWT_VALUE },
+  { host: /^[a-z0-9-]+(?:\.storage)?\.supabase\.co$/, path: /^\/storage\/v1\/(?:object|render\/image)\/sign\/[^/]+\/./, name: 'token', value: JWT_VALUE },
 ];
 
 // Jakarta Servlet の URL 書き換えで、パスの区切りに付く項目。
@@ -131,12 +167,23 @@ function readParams(params) {
   return [...new URLSearchParams(`&${params}`)].map(([name, value]) => [name.toLowerCase(), value]);
 }
 
+// fields の項目が 1 つずつあり、すべての値の形が合うか。
+function hasFields(fields, entries) {
+  return Object.entries(fields).every(([field, pattern]) => {
+    const values = entries.filter(([name]) => name === field);
+    return values.length === 1 && pattern.test(values[0][1]);
+  });
+}
+
 function isSignedQuery({ hostname }, entries) {
-  return SIGNED_QUERY_FORMS.some(({ host, fields }) => (!host || host.test(hostname))
-    && Object.entries(fields).every(([field, pattern]) => {
-      const values = entries.filter(([name]) => name === field);
-      return values.length === 1 && pattern.test(values[0][1]);
-    }));
+  return SIGNED_QUERY_FORMS.some(({ host, fields }) => (!host || host.test(hostname)) && hasFields(fields, entries));
+}
+
+// 一時的な鍵の旧形式で、セッションの項目が 1 つあるか。独自のドメインでは、この項目だけを残す。
+function hasTemporaryKeySession(entries) {
+  return hasFields(AWS_V2_FIELDS, entries)
+    && entries.some(([name, value]) => name === 'awsaccesskeyid' && AWS_TEMPORARY_KEY_ID.test(value))
+    && entries.filter(([name]) => name === 'x-amz-security-token').length === 1;
 }
 
 // 公開のファイルを開く値として残す項目の名前。同じ名前が複数あれば、すべての値の形が合う場合に残す。
@@ -163,6 +210,7 @@ function removeLoginRequestParts(parsed, path, query) {
   let keptPath = path ? removeLoginPathParts(path).replace(PATH_FILE_KEY, '$1$2') : path;
   if (query === undefined) return { path: keptPath, query };
   const names = loginParamNames(entries);
+  if (hasTemporaryKeySession(entries)) names.delete('x-amz-security-token');
   if (FRONTDOOR_PATH.test(keptPath) || entries.some(([name, value]) => name === 'sid' && HEX_32.test(value))) names.add('sid');
   for (const name of publicFileNames(parsed, entries)) names.delete(name);
   if (entries.some(([name]) => name === 'file') && entries.some(([name, value]) => name === 'token' && HEX_32.test(value))) {

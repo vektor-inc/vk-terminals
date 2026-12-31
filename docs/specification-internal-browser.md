@@ -228,17 +228,16 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
      - クエリの `sid` は、値が 32 桁の 16 進数の場合に除く。パスが `/secur/frontdoor.jsp` で終わる URL では、値の形を問わず除く。ほかの `sid` は残す。
      - 次の値は、1 つのファイルや画像を開くための値として残す。いずれも、ホスト・パス・値の形がすべて合うクエリに限る。
        - `firebasestorage.googleapis.com` の `/v0/b/…/o/…` で `alt=media` があるときの、UUID の形の `token`
-       - `api.mapbox.com` の `/styles/v1/…/…/static/…` の、`pk.` で始まる `access_token`
+       - `api.mapbox.com` の地図の画像（`/styles/v1/…/…/static/…`）、タイル（`/styles/v1/…/…/tiles/…`、`/v4/<タイルセット>/<z>/<x>/<y>.<形式>`）、スプライト（`/styles/v1/…/…/sprite`）、フォント（`/fonts/v1/…/…/<範囲>.pbf`）の、`pk.` で始まる `access_token`
        - `raw.githubusercontent.com` のファイルの、20 文字以上の英大文字と数字の `token`
-       - `private-user-images.githubusercontent.com` のファイルの、JWT の形の `jwt`
-       - `image.mux.com` の画像（`thumbnail`・`animated`・`storyboard`）と `stream.mux.com` の `.m3u8` の、JWT の形の `token`
-       - `*.supabase.co` の `/storage/v1/object/sign/…` と `/storage/v1/render/image/sign/…` の、JWT の形の `token`
+       - `image.mux.com` の画像（`thumbnail`・`animated`・`storyboard`）と、`stream.mux.com` の `.m3u8`・`/<再生 ID>/<ファイル名>.mp4`・`.m4a`・`/<再生 ID>/text/<トラック ID>.vtt`・`.txt` の、JWT の形の `token`
+       - `*.supabase.co` と `*.storage.supabase.co` の `/storage/v1/object/sign/…` と `/storage/v1/render/image/sign/…` の、JWT の形の `token`
    - 開き直す HTTP(S) の URL のパスからは、各区切りの `;jsessionid=…` の項目と、区切り全体が ASP.NET の Cookie を使わない形式（`(S(…))`・`(A(…))`・`(F(…))` とその組み合わせ）のものを除く。大文字と小文字は区別しない。`%3B` で符号化された `;` は項目の区切りとして扱わない。項目を除くと `.`・`..` になる区切りは `;` を残す。ほかの区切りの並びと符号化は変えない。
    - `tokenpluginfile.php/<32 桁の 16 進数>/…` の形の URL は、その 32 桁を除き、`pluginfile.php/…` にする。`tokenpluginfile.php?token=<32 桁の 16 進数>&file=…` の形は、`token` を除き、`pluginfile.php?file=…` にする。形が合わないパスは変えない。
    - クエリが次のいずれかの署名付き URL の形である場合は、パスとクエリを変えない（ユーザー名とパスワードは除く。フラグメントからは上記の項目だけを除き、ページ内の位置は残す）。項目の名前の大文字と小文字は区別しない。挙げた項目が 1 つずつあり、すべての値の形が合う場合に限る。合わない URL は、上記のとおり除く。
-     - V4（`X-Amz-` または `X-Goog-` で始まる `Algorithm`・`Credential`・`Date`・`Expires`・`SignedHeaders`・`Signature`）。アルゴリズム名、資格情報のスコープ、日時、数字の期限、`host` を含むヘッダー名の並び、16 進数の署名の長さを確かめる。ホストは問わない。
-     - 旧形式（`AWSAccessKeyId`・`Expires`・`Signature`）。ホストが `amazonaws.com`・`amazonaws.com.cn` かそのサブドメインの URL に限る。
-     - `Key-Pair-Id`・`Signature` と、`Expires` または `Policy`。値の文字種と長さを確かめる。ホストは問わない。
+     - V4（`X-Amz-` または `X-Goog-` で始まる `Algorithm`・`Credential`・`Date`・`Expires`・`SignedHeaders`・`Signature`）。アルゴリズム名、資格情報のスコープ、日時、数字の期限、`host` を含むヘッダー名の並び、16 進数の署名の長さを確かめる。非対称鍵（`AWS4-ECDSA-P256-SHA256`）は `X-Amz-Region-Set` も必須。ホストは問わない。
+     - 旧形式（`AWSAccessKeyId`・`Expires`・`Signature`）。ホストが `amazonaws.com`・`amazonaws.com.cn` かそのサブドメインの URL に限る。ほかのホストでは、3 つの項目の値の形が合い、アクセスキー ID が `ASIA` で始まり、`X-Amz-Security-Token` が 1 つの場合に、`X-Amz-Security-Token` だけを残す（ほかの項目は上記のとおり除く）。
+     - `Key-Pair-Id`・`Signature` と、`Expires` または `Policy`。値の文字種と長さを確かめる。`Policy` は復号し、文が 1 つで、期限（`DateLessThan` の `AWS:EpochTime`）が数値、対象（`Resource`）が省略されているか URL の形であることを確かめる。ホストは問わない。
    - ここに挙げていない名前と形式の値は除かず、開き直す URL に残る。
 3. Service Worker の登録を消し、稼働しているものが無いことを確かめる。
 4. 保存データを消す。

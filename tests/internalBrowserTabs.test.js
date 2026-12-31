@@ -1177,12 +1177,21 @@ const V4 = (prefix, algorithm, service, request, signature) => ({
   [`${prefix}-Signature`]: signature,
 });
 const AWS_V4 = V4('X-Amz', 'AWS4-HMAC-SHA256', '%2Fs3', 'aws4_request', HEX_64);
-const AWS_V4A = V4('X-Amz', 'AWS4-ECDSA-P256-SHA256', '', 'aws4_request', HEX_64 + HEX_64 + HEX_KEY.slice(0, 12));
+const AWS_V4A = {
+  ...V4('X-Amz', 'AWS4-ECDSA-P256-SHA256', '', 'aws4_request', HEX_64 + HEX_64 + HEX_KEY.slice(0, 12)),
+  'X-Amz-Region-Set': 'us-east-1%2C%2A',
+};
 const GOOG_HMAC = V4('X-Goog', 'GOOG4-HMAC-SHA256', '%2Fstorage', 'goog4_request', HEX_64);
 const GOOG_RSA = V4('X-Goog', 'GOOG4-RSA-SHA256', '%2Fstorage', 'goog4_request', HEX_64.repeat(8));
 const AWS_V2 = { AWSAccessKeyId: 'SYNTHETICKEYID000000', Expires: '1767290400', Signature: `${'A'.repeat(27)}%3D` };
 const CDN_CANNED = { Expires: '1767290400', Signature: `${'A'.repeat(342)}__`, 'Key-Pair-Id': 'KSYNTHETIC0000' };
-const CDN_CUSTOM = { Policy: `eyJ${'A'.repeat(101)}__`, Signature: `${'A'.repeat(96)}`, 'Key-Pair-Id': 'KSYNTHETIC0000' };
+// 配信用の鍵のカスタムポリシー。URL で使えない文字は置き換える。
+const cdnPolicy = policy => Buffer.from(typeof policy === 'string' ? policy : JSON.stringify(policy)).toString('base64')
+  .replace(/\+/g, '-').replace(/=/g, '_').replace(/\//g, '~');
+const CDN_LIMIT = { DateLessThan: { 'AWS:EpochTime': 1767290400 } };
+const CDN_STATEMENT = { Resource: 'https://example.com/a*', Condition: CDN_LIMIT };
+const CDN_CUSTOM = { Policy: cdnPolicy({ Statement: [CDN_STATEMENT] }), Signature: `${'A'.repeat(96)}`, 'Key-Pair-Id': 'KSYNTHETIC0000' };
+const AWS_V2_TEMPORARY = { ...AWS_V2, AWSAccessKeyId: 'ASIASYNTHETIC0000000' };
 const S3_HOST = 'https://bucket.s3.region.amazonaws.com';
 
 // 署名付きと判定する形は、ほかの対象の項目が混ざっていても変えない。
@@ -1220,6 +1229,16 @@ const RAW_TOKEN = 'SYNTHETIC0000000000000000';
 const ATTACHMENT = 'https://private-user-images.githubusercontent.com/10001/20002-synthetic.png';
 const MEDIA_IMAGE = 'https://image.mux.com/synthetic/thumbnail.png';
 const STORED_FILE = 'https://synthetic.supabase.co/storage/v1/object/sign/bucket/dir/a.png';
+const DIRECT_STORED_FILE = STORED_FILE.replace('.supabase.co', '.storage.supabase.co');
+const STREAM = 'https://stream.mux.com/synthetic';
+const MAPBOX = 'https://api.mapbox.com';
+const MAP_FILES = [
+  '/styles/v1/user/style/tiles/1/0/0', '/styles/v1/user/style/tiles/512/1/0/0@2x', '/styles/v1/user/style/tiles/256/1/0/0.png',
+  '/v4/user.tileset/1/0/0.png', '/v4/user.a,user.b/1/0/0@2x.jpg90', '/v4/user.tileset/1/0/0.grid.json', '/v4/user.tileset/1/0/0.mvt',
+  '/v4/user.tileset/1/0/0.vector.pbf', '/v4/user.tileset/1/0/0.webp',
+  '/styles/v1/user/style/sprite', '/styles/v1/user/style/sprite@2x.png', '/styles/v1/user/style/synthetic/sprite.json',
+  '/fonts/v1/user/Font%20Regular,Other/0-255.pbf',
+].map(path => MAPBOX + path);
 
 const REOPEN_URL_TABLE = {
   '項目の名前で除く': siteRows([
@@ -1350,7 +1369,34 @@ const REOPEN_URL_TABLE = {
     ...brokenRows(CDN_CANNED, [
       ['Expires', 'never'], ['Signature', 'synthetic'], ['Signature', 'A'.repeat(800)], ['Key-Pair-Id', '4'],
     ]),
-    ...brokenRows(CDN_CUSTOM, [['Policy', 'synthetic']]),
+    ...brokenRows(CDN_CUSTOM, [
+      ['Policy', 'synthetic'],
+      ['Policy', `eyJ${'A'.repeat(101)}__`],
+      ['Policy', cdnPolicy('synthetic '.repeat(10))],
+      ['Policy', cdnPolicy(`null${' '.repeat(80)}`)],
+      ['Policy', cdnPolicy({ Statement: CDN_STATEMENT, padding: 'a'.repeat(40) })],
+      ['Policy', cdnPolicy({ Statement: [null], padding: 'a'.repeat(60) })],
+      ['Policy', cdnPolicy({ Statement: [CDN_STATEMENT, CDN_STATEMENT] })],
+      ['Policy', cdnPolicy({ Statement: [{ Resource: 'https://example.com/a', Condition: {} }] })],
+      ['Policy', cdnPolicy({ Statement: [{ ...CDN_STATEMENT, Condition: { DateLessThan: { 'AWS:EpochTime': '1767290400' } } }] })],
+      ['Policy', cdnPolicy({ Statement: [{ ...CDN_STATEMENT, Resource: 1 }] })],
+      ['Policy', cdnPolicy({ Statement: [{ ...CDN_STATEMENT, Resource: 'synthetic' }] })],
+    ]),
+  ],
+  // 対象のリソースは省略できる。
+  '署名付き（配信用の鍵）の対象を省いた形': signedRows({ ...CDN_CUSTOM, Policy: cdnPolicy({ Statement: [{ Condition: CDN_LIMIT }] }) }),
+  // 独自のドメインの旧形式で一時的な鍵を使う場合は、セッションの項目だけを残す。
+  '旧形式の一時的な鍵で残す項目': [
+    [`${SITE}/a;jsessionid=1?token=2&${joinParams(AWS_V2_TEMPORARY)}&X-Amz-Security-Token=a%2Fb%3D`,
+      `${SITE}/a?${joinParams(AWS_V2_TEMPORARY)}&X-Amz-Security-Token=a%2Fb%3D`],
+    [`${SITE}/a?${joinParams(AWS_V2_TEMPORARY)}&x-amz-security-token=1#X-Amz-Security-Token=2`,
+      `${SITE}/a?${joinParams(AWS_V2_TEMPORARY)}&x-amz-security-token=1`],
+    ...[
+      [AWS_V2, 'X-Amz-Security-Token=1'],
+      [AWS_V2_TEMPORARY, 'X-Amz-Security-Token=1&X-Amz-Security-Token=2'],
+      [{ ...AWS_V2_TEMPORARY, Signature: 'synthetic' }, 'X-Amz-Security-Token=1'],
+      [{ ...AWS_V2_TEMPORARY, Expires: 'never' }, 'X-Amz-Security-Token=1'],
+    ].map(([params, extra]) => [`${SITE}/a?${joinParams(params)}&${extra}`, `${SITE}/a?${joinParams(params)}`]),
   ],
   // 1 つのファイルや画像を開くための値で、ログインの状態を持たないもの。
   '公開のファイルを開く値は残す': [
@@ -1359,12 +1405,20 @@ const REOPEN_URL_TABLE = {
     [`${MAP_IMAGE}?access_token=${MAP_TOKEN}`],
     [`${MAP_IMAGE}?access_token=${MAP_TOKEN}&token=1&logo=false`, `${MAP_IMAGE}?access_token=${MAP_TOKEN}&logo=false`],
     [`${RAW_FILE}?token=${RAW_TOKEN}`],
-    [`${ATTACHMENT}?jwt=${JWT}`],
     [`${MEDIA_IMAGE}?token=${JWT}`],
     [`https://image.mux.com/synthetic/animated.gif?token=${JWT}`],
     [`https://stream.mux.com/synthetic.m3u8?token=${JWT}`],
     [`${STORED_FILE}?token=${JWT}`],
     [`https://synthetic.supabase.co/storage/v1/render/image/sign/bucket/a.png?token=${JWT}`],
+    [`${DIRECT_STORED_FILE}?token=${JWT}&download=a.png`],
+    ...['highest.mp4', 'audio.m4a', 'capped-1080p.mp4', 'highest.mp4?download=a'].map(name => [
+      `${STREAM}/${name}${name.includes('?') ? '&' : '?'}token=${JWT}`,
+    ]),
+    [`${STREAM}/text/track-1.vtt?token=${JWT}`],
+    [`${STREAM}/text/track-1.txt?token=${JWT}`],
+    [`https://image.mux.com/synthetic/storyboard.vtt?format=webp&token=${JWT}`],
+    [`https://image.mux.com/synthetic/storyboard.json?token=${JWT}`],
+    ...MAP_FILES.map(file => [`${file}?access_token=${MAP_TOKEN}`]),
   ],
   '公開のファイルを開く値の条件に合わなければ除く': [
     [`${STORAGE_OBJECT}?token=${UUID}`, STORAGE_OBJECT],
@@ -1382,6 +1436,8 @@ const REOPEN_URL_TABLE = {
     [`${RAW_FILE}?access_token=${RAW_TOKEN}`, RAW_FILE],
     [`https://raw.githubusercontent.com/owner?token=${RAW_TOKEN}`, 'https://raw.githubusercontent.com/owner'],
     [`https://github.com/owner/repo/raw/main/a.png?token=${RAW_TOKEN}`, 'https://github.com/owner/repo/raw/main/a.png'],
+    // 添付ファイル用の値は、通常どおり除く。
+    [`${ATTACHMENT}?jwt=${JWT}`, ATTACHMENT],
     [`${ATTACHMENT}?jwt=synthetic`, ATTACHMENT],
     [`${ATTACHMENT}?token=${JWT}`, ATTACHMENT],
     ...siteRows([['/10001/20002.png?jwt=' + JWT, '/10001/20002.png']]),
@@ -1389,6 +1445,14 @@ const REOPEN_URL_TABLE = {
     [`${MEDIA_IMAGE}?token=synthetic`, MEDIA_IMAGE],
     [`https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png?token=${JWT}`, 'https://synthetic.supabase.co/storage/v1/object/authenticated/bucket/a.png'],
     [`${STORED_FILE}?token=synthetic`, STORED_FILE],
+    [`${STORED_FILE.replace('.supabase.co', '.other.supabase.co')}?token=${JWT}`, STORED_FILE.replace('.supabase.co', '.other.supabase.co')],
+    ...['.mp4', '/dir/highest.mp4', '/highest.mp3', '/text/track-1.json', '/highest.mp4/a'].map(path => [
+      `${STREAM}${path}?token=${JWT}`, `${STREAM}${path}`,
+    ]),
+    [`${STREAM}/highest.mp4?token=synthetic`, `${STREAM}/highest.mp4`],
+    ...MAP_FILES.map(file => [`${file}?access_token=sk.synthetic`, file]),
+    ...['/v4/user.tileset.json', '/v4/user.tileset/1/0/0', '/styles/v1/user/style/wmts', '/fonts/v1/user/Font/a.pbf']
+      .map(path => [`${MAPBOX}${path}?access_token=${MAP_TOKEN}`, MAPBOX + path]),
     [`${STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')}?token=${JWT}`, STORED_FILE.replace('.supabase.co', '.supabase.co.example.com')],
   ],
   '除かない形': siteRows([

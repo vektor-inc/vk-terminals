@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createInternalBrowserData, createStorageLock, STORAGE_LOCK_FILE } = require('../utils/internalBrowserData');
 const {
-  createChromeImport, replaceSiteCookies, buildConfirmDetail, MAX_SITES,
+  createChromeImport, replaceSiteCookies, buildConfirmDetail, siteUrl, MAX_SITES,
 } = require('../utils/internalBrowserChromeImport');
 const { siteOfHost, cautionOfSite } = require('../utils/siteDomain');
 const { drainForExit } = require('../utils/exitDrain');
@@ -615,4 +615,88 @@ test('暗号化の確認中に終了すると、確認を出さずに中止す�
   gate.resolve(true);
   assert.deepEqual(await done, { ok: false, reason: 'cancelled' });
   assert.deepEqual([confirms.length, jar.writes], [0, []]);
+});
+
+// 「開く」のアドレス。httpOnly は HttpOnly、http は保存元が http、unknown は保存元が分からない Cookie。
+const httpOnly = (domain, extra = {}) => ({
+  domain, httpOnly: true, secure: true, sourceScheme: 'Secure', sourcePort: 443, updated: 1, ...extra,
+});
+const script = (domain, extra = {}) => httpOnly(domain, { httpOnly: false, ...extra });
+const http = (sourcePort = 80) => ({ secure: false, sourceScheme: 'NonSecure', sourcePort });
+const unknown = { secure: false, sourceScheme: 'Unset', sourcePort: -1 };
+
+for (const [title, site, cookies, expected] of [
+  ['サイト全体の Cookie だけ', 'example.com', [httpOnly('.example.com')], 'https://example.com/'],
+  ['サイト名だけの Cookie', 'example.com', [httpOnly('example.com')], 'https://example.com/'],
+  ['ホスト限定だけ', 'example.com', [httpOnly('app.example.com')], 'https://app.example.com/'],
+  ['解析用のサイト全体の Cookie とサブドメインの HttpOnly', 'example.com',
+    [script('.example.com'), script('.example.com'), httpOnly('app.example.com')], 'https://app.example.com/'],
+  ['サイト名へ送る HttpOnly が 1 件でもある', 'example.com',
+    [httpOnly('.example.com'), httpOnly('app.example.com'), httpOnly('app.example.com')], 'https://example.com/'],
+  ['複数のサブドメインは Cookie が多いホスト', 'example.com',
+    [httpOnly('a.example.com'), httpOnly('admin.example.com'), httpOnly('admin.example.com')], 'https://admin.example.com/'],
+  ['同数は短いホスト名', 'example.com',
+    [httpOnly('admin.example.com'), httpOnly('api.example.com')], 'https://api.example.com/'],
+  ['長さも同じなら名前順', 'example.com', [httpOnly('bbb.example.com'), httpOnly('aaa.example.com')], 'https://aaa.example.com/'],
+  ['. で始まる Cookie はサブドメインの数にも入る', 'example.com',
+    [httpOnly('.app.example.com'), httpOnly('x.app.example.com')], 'https://x.app.example.com/'],
+  ['. の無い Cookie はサブドメインの数に入れない', 'example.com',
+    [httpOnly('app.example.com'), httpOnly('x.app.example.com')], 'https://app.example.com/'],
+  ['localhost の 3000 番', 'localhost', [httpOnly('localhost', http(3000))], 'http://localhost:3000/'],
+  ['http 専用の複数ラベルのホスト', 'example.co.jp', [httpOnly('intra.example.co.jp', http())], 'http://intra.example.co.jp/'],
+  ['https の 8443 番', 'example.com', [httpOnly('app.example.com', { sourcePort: 8443 })], 'https://app.example.com:8443/'],
+  ['HttpOnly が無ければ全部を手がかりにする', 'example.com', [script('app.example.com')], 'https://app.example.com/'],
+  ['HttpOnly が無く、サイト全体の Cookie がある', 'example.com',
+    [script('.example.com'), script('app.example.com')], 'https://example.com/'],
+  ['保存元が不明の複数ラベル', 'example.com', [httpOnly('app.example.com', unknown)], 'https://app.example.com/'],
+  ['保存元が不明の localhost', 'localhost', [httpOnly('localhost', unknown)], 'http://localhost/'],
+  ['保存元が不明で Secure の localhost', 'localhost',
+    [httpOnly('localhost', { ...unknown, secure: true })], 'https://localhost/'],
+  ['保存元が http でも Secure なら https にして、http のポートは使わない', 'localhost',
+    [httpOnly('localhost', { ...http(3000), secure: true })], 'https://localhost/'],
+  ['Secure でなくても保存元が https なら https', 'localhost',
+    [httpOnly('localhost', { secure: false, sourcePort: 8443 })], 'https://localhost:8443/'],
+  ['https と http が混ざれば https のポートを使う', 'localhost',
+    [httpOnly('localhost', { ...http(8080), updated: 9 }), httpOnly('localhost', { sourcePort: 8443 })], 'https://localhost:8443/'],
+  ['ポートが複数なら最後に更新した Cookie', 'localhost',
+    [httpOnly('localhost', { ...http(5173), updated: 2 }), httpOnly('localhost', http(3000))], 'http://localhost:5173/'],
+  ['最後に更新した Cookie が既定のポートなら付けない', 'localhost',
+    [httpOnly('localhost', http(3000)), httpOnly('localhost', { ...http(80), updated: 2 })], 'http://localhost/'],
+  ['ポートが分からなければ付けない', 'localhost', [httpOnly('localhost', http(-1))], 'http://localhost/'],
+  ['手がかりでない Cookie のポートと方式は使わない', 'example.com',
+    [httpOnly('app.example.com'), script('app.example.com', { sourcePort: 8443, updated: 2 })], 'https://app.example.com/'],
+  ['ほかのホストの方式は使わない', 'example.com',
+    [httpOnly('app.example.com', http()), httpOnly('app.example.com', http()), httpOnly('admin.example.com')],
+    'http://app.example.com/'],
+  ['IPv4 アドレス', '192.168.0.10', [httpOnly('192.168.0.10', http(8080))], 'http://192.168.0.10:8080/'],
+  ['IPv6 の http', '[::1]', [httpOnly('[::1]', http(3000))], 'http://[::1]:3000/'],
+  ['IPv6 の https', '[::1]', [httpOnly('[::1]')], 'https://[::1]/'],
+  ['1 語のホスト名', 'intranet', [httpOnly('intranet', http())], 'http://intranet/'],
+  ['公開サフィックスそのもの', 'github.io', [httpOnly('github.io')], 'https://github.io/'],
+  ['取り込む Cookie が無い', 'example.com', [], 'https://example.com/'],
+  ['取り込む Cookie が無い localhost', 'localhost', [], 'http://localhost/'],
+]) {
+  test(`「開く」のアドレス: ${title}`, () => {
+    assert.equal(siteUrl(site, cookies), expected);
+    assert.equal(new URL(expected).href, expected);
+  });
+}
+
+test('「開く」は取り込んだ Cookie に合うアドレスを返し、取り込めない Cookie からは決めない', async t => {
+  const insecure = { secure: false, sourceScheme: 1 };
+  const chrome = [
+    { host: 'localhost', name: 'old', ...insecure, sourcePort: 3000, updated: 100 },
+    { host: 'localhost', name: 'new', ...insecure, sourcePort: 5173, updated: 200 },
+    { host: 'app.example.com', name: 'session' },
+    { host: 'app.keep.org', name: 'broken', encrypted: encrypt('chrome-secret', 'app.keep.org', { hashedHost: 'other.com' }) },
+  ];
+  const { run } = setup(t, { chrome });
+  const result = await run(['localhost', 'example.com', 'keep.org']);
+  assert.deepEqual(Object.fromEntries(result.results.map(item => [item.site, [item.status, item.url]])), {
+    'keep.org': ['failed', 'https://keep.org/'],
+    'example.com': ['imported', 'https://app.example.com/'],
+    localhost: ['imported', 'http://localhost:5173/'],
+  });
+  // 画面へ渡すのはアドレスだけで、Cookie の属性は渡さない。
+  for (const item of result.results) assert.deepEqual(Object.keys(item).sort(), ['excluded', 'site', 'status', 'url']);
 });

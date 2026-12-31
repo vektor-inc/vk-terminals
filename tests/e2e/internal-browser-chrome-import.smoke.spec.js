@@ -21,7 +21,7 @@ async function start({ extra = 0 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-chrome-import-data-'));
   const chromeDir = writeChromeFolder(path.join(root, 'chrome'), {
     Default: { name: '仕事用', cookies: [
-      { host: 'login.example.com', name: 'session' }, { host: '.google.com', name: 'sid' },
+      { host: '.example.com', name: 'session' }, { host: '.google.com', name: 'sid' },
       { host: 'unselected.net', name: 'other' },
       ...Array.from({ length: extra }, (_, index) => ({ host: `site${String(index).padStart(2, '0')}.test`, name: 'sid' })),
     ] },
@@ -132,7 +132,7 @@ test('「⋯」から選んだサイトだけを Chrome から取り込み、「
     expect(await app.evaluate(() => global.__confirms.length)).toBe(1);
     await expect(heading(dialog, '取り込みの結果')).toBeVisible();
     // @check 選んだサイトは置き換わり、選ばないサイトは入らない。区切りのある Cookie は残る
-    expect(await cookieKeys(app)).toEqual(['.google.com sid', 'example.com previous', 'login.example.com session']);
+    expect(await cookieKeys(app)).toEqual(['.example.com session', '.google.com sid', 'example.com previous']);
     expect(await chips(app, false)).toEqual(['example.com previous=synthetic-chip']);
 
     // @step 「開く」を押す

@@ -139,7 +139,9 @@ function decryptSites({ hostHash, sites }, key) {
       latest.set(JSON.stringify([row.host, row.name, row.path]), row);
     }
     try {
-      return { site, excluded, cookies: [...latest.values()].map(row => toCookie(row, key, hostHash)) };
+      // 更新時刻は「開く」のアドレスを決めるのに使う。登録の命令には含まれない。
+      const cookies = [...latest.values()].map(row => ({ ...toCookie(row, key, hostHash), updated: row.updated }));
+      return { site, excluded, cookies };
     } catch (error) {
       if (error.reason !== 'decrypt-failed') throw error;
       return { site, excluded, status: 'failed' };
@@ -147,10 +149,40 @@ function decryptSites({ hostHash, sites }, key) {
   });
 }
 
-// IP アドレスや 1 語のホスト名は、Secure な Cookie が無ければ http で開く。
+// 先頭に . がある Cookie はそのホストとサブドメインへ、無い Cookie はそのホストだけへ送られる。
+const isSentTo = (domain, host) => (domain.startsWith('.')
+  ? host === domain.slice(1) || host.endsWith(domain) : host === domain);
+
+/**
+ * 結果の「開く」が開くアドレス。取り込んだ Cookie が使われるホストの先頭のページにする。
+ *
+ * @param {string} site
+ * @param {object[]} cookies 取り込む Cookie。無ければサイト名から決める
+ * @returns {string}
+ */
 function siteUrl(site, cookies = []) {
-  const local = !site.includes('.') || site.startsWith('[') || /^[\d.]+$/.test(site);
-  return `${local && !cookies.some(cookie => cookie.secure) ? 'http' : 'https'}://${site}/`;
+  // ログインに使われることが多い HttpOnly を手がかりにする。解析用の Cookie に引かれないようにする。
+  const httpOnly = cookies.filter(cookie => cookie.httpOnly);
+  const clues = httpOnly.length ? httpOnly : cookies;
+  const sentTo = host => clues.filter(cookie => isSentTo(cookie.domain, host));
+  let host = site;
+  if (clues.length && !sentTo(site).length) {
+    // 送られる Cookie が多いホスト、同数なら短いホスト名、それも同じなら名前順。
+    [{ name: host }] = [...new Set(clues.map(cookie => cookie.domain.replace(/^\./, '')))]
+      .map(name => ({ name, count: sentTo(name).length }))
+      .sort((a, b) => b.count - a.count || a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
+  }
+  const sent = sentTo(host);
+  // IP アドレスや 1 語のホスト名は、方式の手がかりが無ければ http で開く。
+  const local = !host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host);
+  let secure = sent.some(cookie => cookie.secure || cookie.sourceScheme === 'Secure');
+  if (!secure && !sent.some(cookie => cookie.sourceScheme === 'NonSecure')) secure = !local;
+  // ポートは、開く方式と同じ保存元のうち、最後に更新した Cookie のものを使う。
+  const [latest] = sent
+    .filter(cookie => cookie.sourceScheme === (secure ? 'Secure' : 'NonSecure') && cookie.sourcePort > 0)
+    .sort((a, b) => b.updated - a.updated);
+  const port = latest && latest.sourcePort !== (secure ? 443 : 80) ? `:${latest.sourcePort}` : '';
+  return `${secure ? 'https' : 'http'}://${host}${port}/`;
 }
 
 /**
@@ -226,7 +258,8 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
           // 元に戻せなかったときは、残りのサイトを書き換えない。
           if (status === 'restore-failed' || writeUnknown()) stopped = true;
         }
-        results.push({ site: plan.site, status, excluded: plan.excluded, url: siteUrl(plan.site, plan.cookies) });
+        const url = siteUrl(plan.site, plan.cookies?.filter(isAlive));
+        results.push({ site: plan.site, status, excluded: plan.excluded, url });
       }
       // 書き込みの結果が分からないときは、アプリの再起動まで通信が止まる。
       return { results, ...(interrupted ? { interrupted } : {}), ...(writeUnknown() ? { restart: true } : {}) };
@@ -284,4 +317,4 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
   return { listProfiles, listSites, run };
 }
 
-module.exports = { createChromeImport, replaceSiteCookies, buildConfirmDetail, MAX_SITES };
+module.exports = { createChromeImport, replaceSiteCookies, buildConfirmDetail, siteUrl, MAX_SITES };

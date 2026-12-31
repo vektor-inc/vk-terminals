@@ -131,7 +131,8 @@ test('「⋯」からログイン情報をすべて消し、開いているタ�
       localStorage.setItem('token', 'synthetic'); sessionStorage.setItem('token', 'synthetic');`);
     await expect.poll(() => cookieNames(app)).toEqual(['token']);
     // 離れる前の確認を出すページでも、閉じて消せることを確かめる。
-    await inPage(app, `window.onbeforeunload = event => { event.preventDefault(); return 'x'; };`);
+    // 代入した関数は呼び出し元へ受け渡せないため、戻り値を true にする。
+    await inPage(app, `window.onbeforeunload = event => { event.preventDefault(); return 'x'; }; true`);
     // 離脱確認は、利用者がページを操作した後にだけ出る。入力欄を実際にクリックして文字を打つ。
     await typeInPage(app, 'input', 'draft');
     await expect.poll(() => inPage(app, 'navigator.userActivation.hasBeenActive')).toBe(true);
@@ -340,6 +341,75 @@ test('消すと開いているページを閉じるため、応答待ちの通�
     // @check ページは読み込み直され、Cookie は保存されない
     await expect.poll(loaded).toBe(true);
     expect(await cookieNames(app)).toEqual([]);
+  } finally {
+    try {
+      if (launched) await closeApp(launched);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  }
+});
+
+// @title ダウンロード中にログイン情報を消しても、ダウンロードは完了まで続く
+test('ダウンロード中にログイン情報を消しても、ダウンロードは完了まで続く', async () => {
+  const half = 100_000;
+  let finish;
+  const server = http.createServer((request, response) => {
+    if (request.url !== '/download') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.end('<!doctype html><title>ダウンロード元のページ</title><a href="/download">ダウンロード</a>');
+      return;
+    }
+    // 半分だけ返して、残りは消した後に返す。
+    response.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="slow.bin"',
+      'Content-Length': half * 2,
+    });
+    response.write(Buffer.alloc(half));
+    finish = () => response.end(Buffer.alloc(half));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  let launched;
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}/`;
+    launched = await start('vk-terminals-e2e-clear-data-download-');
+    const { app, win } = launched;
+    // 保存先は一時フォルダにする。
+    const downloads = path.join(launched.tmpRoot, 'Downloads');
+    fs.mkdirSync(downloads);
+    await app.evaluate(({ app: electronApp }, folder) => electronApp.setPath('downloads', folder), downloads);
+    const loaded = () => app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+      .some(contents => contents.getURL() === url && !contents.isLoading()), origin);
+    // @step ページのリンクから、応答の遅いダウンロードを始める
+    await win.locator('#internal-browser-toggle').click();
+    const address = win.locator('.internal-browser-toolbar').getByRole('textbox', { name: 'URL または検索語を入力' });
+    await address.fill(origin);
+    await address.press('Enter');
+    await expect.poll(loaded).toBe(true);
+    await app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+      .find(contents => contents.getURL() === url)
+      .executeJavaScript('document.querySelector("a").click(); true', true), origin);
+    const notice = win.locator('.vk-download-notice');
+    await expect(notice).toContainText('slow.bin をダウンロード中です。');
+
+    // @step ダウンロードが終わる前に、ログイン情報をすべて消す
+    await win.getByRole('button', { name: MENU_NAME }).click();
+    const dialog = win.getByRole('alertdialog');
+    await dialog.getByRole('button', { name: 'すべて消す' }).click();
+    await expect(dialog).toContainText('アプリ内ブラウザに保存されていたログイン情報を消しました。');
+    await expect.poll(loaded).toBe(true);
+    await expect(notice).toContainText('slow.bin をダウンロード中です。');
+
+    // @step 残りの応答を返す
+    finish();
+    // @check ダウンロードは完了し、表示が完了に変わり、ファイルは全体が保存される
+    await expect(notice).toContainText('slow.bin をダウンロードしました。');
+    expect(fs.statSync(path.join(downloads, 'slow.bin')).size).toBe(half * 2);
   } finally {
     try {
       if (launched) await closeApp(launched);

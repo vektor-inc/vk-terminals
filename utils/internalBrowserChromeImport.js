@@ -153,6 +153,13 @@ function decryptSites({ hostHash, sites }, key) {
 const isSentTo = (domain, host) => (domain.startsWith('.')
   ? host === domain.slice(1) || host.endsWith(domain) : host === domain);
 
+// Cloudflare の bot 対策の Cookie。ログインと関係なくサイト全体へ付くため、「開く」のアドレスの手がかりにしない。
+const BOT_COOKIE_NAMES = ['__cf_bm', '_cfuvid'];
+
+// 自分の端末を指すホスト。開発サーバーは http のまま Secure の Cookie を発行することがある。
+const isLoopback = host => host === 'localhost' || host.endsWith('.localhost') || host === '[::1]'
+  || /^127(\.\d+){3}$/.test(host);
+
 /**
  * 結果の「開く」が開くアドレス。取り込んだ Cookie が使われるホストの先頭のページにする。
  *
@@ -162,8 +169,10 @@ const isSentTo = (domain, host) => (domain.startsWith('.')
  */
 function siteUrl(site, cookies = []) {
   // ログインに使われることが多い HttpOnly を手がかりにする。解析用の Cookie に引かれないようにする。
-  const httpOnly = cookies.filter(cookie => cookie.httpOnly);
-  const clues = httpOnly.length ? httpOnly : cookies;
+  const others = cookies.filter(cookie => !BOT_COOKIE_NAMES.includes(cookie.name));
+  const usable = others.length ? others : cookies;
+  const httpOnly = usable.filter(cookie => cookie.httpOnly);
+  const clues = httpOnly.length ? httpOnly : usable;
   const sentTo = host => clues.filter(cookie => isSentTo(cookie.domain, host));
   let host = site;
   if (clues.length && !sentTo(site).length) {
@@ -175,8 +184,13 @@ function siteUrl(site, cookies = []) {
   const sent = sentTo(host);
   // IP アドレスや 1 語のホスト名は、方式の手がかりが無ければ http で開く。
   const local = !host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host);
-  let secure = sent.some(cookie => cookie.secure || cookie.sourceScheme === 'Secure');
-  if (!secure && !sent.some(cookie => cookie.sourceScheme === 'NonSecure')) secure = !local;
+  const hasSource = scheme => sent.some(cookie => cookie.sourceScheme === scheme);
+  let secure = hasSource('Secure') || sent.some(cookie => cookie.secure);
+  if (!hasSource('Secure')) {
+    // ループバックは、Secure の有無より保存元の http を優先する。
+    if (hasSource('NonSecure')) secure = secure && !isLoopback(host);
+    else secure = secure || !local;
+  }
   // ポートは、開く方式と同じ保存元のうち、最後に更新した Cookie のものを使う。
   const [latest] = sent
     .filter(cookie => cookie.sourceScheme === (secure ? 'Secure' : 'NonSecure') && cookie.sourcePort > 0)

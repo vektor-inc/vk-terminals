@@ -342,13 +342,13 @@ test('確認の画面は、アプリの確認の後に macOS の確認が出る�
 });
 
 test('失敗があるときだけ、次の行動を添える', async () => {
-  for (const status of ['imported', 'failed']) {
+  for (const status of ['imported', 'failed', 'no-cookies']) {
     const { check, click, text } = setup({ imports: [result({ 'example.com': status })] });
     await settle();
     await check('example.com');
     await click('次へ（1 サイト）');
     await click('取り込む');
-    assert.equal(text().includes('取り込めなかったサイトは、もう一度取り込むか、アプリ内でログインしてください。'), status === 'failed');
+    assert.equal(text().includes('取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。'), status === 'failed');
   }
 });
 
@@ -361,12 +361,14 @@ test('AI エージェントの注意には、選ばないでほしいサイト�
 test('上限に達したら、分けて取り込むことを表示して読み上げ、ほかのサイトは選べない', async () => {
   const { $, check, boxes, click, text } = setup({ sites: [{ ...SITES, maxSites: 2 }] });
   await settle();
+  assert.match(text(), /0 サイトを選択中（全 3 サイト・1 回に 2 まで）/);
   const note = $('.chrome-import-max');
   assert.equal(note.hidden, true);
   await check('example.com', 'google.com');
   assert.equal(note.hidden, false);
   assert.match(note.textContent, /2 サイトまで.*分けて取り込んでください/);
   assert.equal(spoken($), note.textContent);
+  assert.ok($('.chrome-import-list').compareDocumentPosition(note) & 4);
   assert.deepEqual(boxes().map(box => box.disabled), [true, false, false]);
   await check('google.com');
   assert.equal(note.hidden, true);
@@ -377,4 +379,42 @@ test('上限に達したら、分けて取り込むことを表示して読み�
   assert.equal(note.hidden, true);
   assert.deepEqual(boxes().map(box => box.disabled), [false, false, false]);
   assert.doesNotMatch(text(), /undefined/);
+});
+
+test('サイトの総数が上限ちょうどなら、分けて取り込む案内は出さない', async () => {
+  const { $, check } = setup({ sites: [{ ...SITES, maxSites: 3 }] });
+  await settle();
+  await check('wiki.test', 'example.com', 'google.com');
+  assert.equal($('.chrome-import-max').hidden, true);
+});
+
+test('確認のサイト一覧は、名前を持ち、キーボードでスクロールできる。結果の一覧には付けない', async () => {
+  const { $, check, click } = setup({ imports: [result({ 'example.com': 'imported' })] });
+  await settle();
+  await check('example.com');
+  await click('次へ（1 サイト）');
+  const list = $('.chrome-import-confirm-list');
+  assert.equal(list.getAttribute('tabindex'), '0');
+  assert.equal(list.getAttribute('aria-label'), '取り込むサイトの一覧');
+  await click('取り込む');
+  assert.equal($('.chrome-import-confirm-list'), null);
+});
+
+test('保存を確認できなかった結果は、取り込んだ件数に数えず、何が起きたかと次の行動を出す', async () => {
+  const { check, click, text } = setup({
+    imports: [result({ 'example.com': 'save-unconfirmed', 'google.com': 'restore-unconfirmed' })],
+  });
+  await settle();
+  await check('example.com', 'google.com');
+  await click('次へ（2 サイト）');
+  await click('取り込む');
+  assert.match(text(), /1 サイトは保存を確認できませんでした。1 サイトは取り込めませんでした。/);
+  assert.doesNotMatch(text(), /サイトを取り込みました/);
+  assert.match(text(), /取り込みましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ/);
+  assert.match(text(), /元の Cookie に戻しましたが、保存できたか確認できませんでした/);
+});
+
+test('一覧に無い理由は、もう一度試す案内にする', async () => {
+  const { text } = await failImport('failed');
+  assert.match(text(), /うまく処理できませんでした。もう一度お試しください。直らない場合は、アプリを再起動してください。/);
 });

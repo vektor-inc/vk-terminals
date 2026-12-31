@@ -45,8 +45,11 @@ const STATUSES = {
   failed: '取り込めませんでした。アプリ内の Cookie は変えていません',
   'no-cookies': '取り込める Cookie がありませんでした。アプリ内の Cookie は変えていません',
   'restore-failed': '取り込めませんでした。アプリ内の Cookie を元に戻せなかった可能性があります。このサイトではログインし直してください',
+  'save-unconfirmed': '取り込みましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ、ログインできていなければ、この画面を開き直して取り込んでください',
+  'restore-unconfirmed': '取り込めませんでした。元の Cookie に戻しましたが、保存できたか確認できませんでした。アプリ内ブラウザで開いてログイン状態を確かめ、ログインできていなければログインし直してください',
 };
-const messageFor = reason => MESSAGES[reason] || `取り込めませんでした。${RESTART}`;
+const FALLBACK = 'うまく処理できませんでした。もう一度お試しください。直らない場合は、アプリを再起動してください。';
+const messageFor = reason => MESSAGES[reason] || FALLBACK;
 
 /**
  * 画面を開く関数を作る。
@@ -244,7 +247,8 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       list.append(empty);
 
       const update = () => {
-        count.textContent = `${selected.size} サイトを選択中（全 ${sites.length} サイト）`;
+        const per = Number.isFinite(maxSites) ? `・1 回に ${maxSites} まで` : '';
+        count.textContent = `${selected.size} サイトを選択中（全 ${sites.length} サイト${per}）`;
         onlyButton.textContent = selectedOnly ? 'すべて表示' : '選択中だけ表示';
         onlyButton.disabled = !selectedOnly && selected.size === 0;
         clearButton.disabled = selected.size === 0;
@@ -253,8 +257,10 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         // 上限に達したら、選んでいないサイトは選べないようにする。
         const full = selected.size >= maxSites;
         for (const row of rows) row.checkbox.disabled = full && !row.checkbox.checked;
-        if (full !== !limitNote.hidden) announce(full ? limitText : '');
-        limitNote.hidden = !full;
+        // 分けて取り込む案内は、上限を超える数のサイトがある場合だけ出す。
+        const split = full && sites.length > maxSites;
+        if (split !== !limitNote.hidden) announce(split ? limitText : '');
+        limitNote.hidden = !split;
       };
       const filter = () => {
         const query = search.value.trim().toLowerCase();
@@ -268,7 +274,7 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         else if (live.textContent === empty.textContent) announce('');
       };
       search.addEventListener('input', filter);
-      siteField.replaceChildren(heading, caution, search, status, limitNote, list);
+      siteField.replaceChildren(heading, caution, search, status, list, limitNote);
       announce('サイトの一覧を読み込みました。');
       filter();
       return search;
@@ -344,6 +350,10 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
         row.append(text);
         return row;
       }));
+      // サイトが多くても下の手順が見えるよう、一覧だけをスクロールする。キーボードでも送れるようにする。
+      list.classList.add('chrome-import-confirm-list');
+      list.tabIndex = 0;
+      list.setAttribute('aria-label', '取り込むサイトの一覧');
       const target = element('div', 'chrome-import-field');
       target.append(element('h3', 'chrome-import-heading', `${profile.name} から取り込む ${chosen.length} サイト`), list);
       let guide = null;
@@ -399,10 +409,15 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
 
     // ─── 結果 ────────────────────────────────────────────────────────────
     const showResult = ({ results, restart }) => {
-      const imported = results.filter(item => item.status === 'imported').length;
-      const rest = results.length - imported;
+      const countOf = (...statuses) => results.filter(item => statuses.includes(item.status)).length;
+      const imported = countOf('imported');
+      const unsaved = countOf('save-unconfirmed');
+      const rest = results.length - imported - unsaved;
+      // Cookie が無いだけのサイトは、取り込み直しても変わらないため、案内の対象にしない。
+      const failed = countOf('failed', 'restore-failed', 'restore-unconfirmed');
       const summary = [
         imported ? `${imported} サイトを取り込みました。` : '',
+        unsaved ? `${unsaved} サイトは保存を確認できませんでした。` : '',
         rest ? `${rest} サイトは取り込めませんでした。` : '',
       ].join('');
       const limit = element('p', 'chrome-import-limit');
@@ -432,7 +447,7 @@ function createImportDialog({ document, focusTraps, escapeLayers, invoke, openUr
       }));
       const summaryBlock = element('div', 'chrome-import-field');
       summaryBlock.append(element('h3', 'chrome-import-heading', summary), list, limit,
-        ...(rest ? [element('p', 'chrome-import-sub', '取り込めなかったサイトは、もう一度取り込むか、アプリ内でログインしてください。')] : []),
+        ...(failed ? [element('p', 'chrome-import-sub', '取り込めなかったサイトは、この画面を開き直して取り込むか、アプリ内でログインしてください。')] : []),
         element('p', 'chrome-import-sub', '開いてもログイン済みにならないサイトは、アプリ内でログインしてください。'));
       const logout = notice('補足', [
         'サイトのログアウトを使うと、Chrome もログアウトすることがあります。アプリ内だけログアウトするには、タブの行の「⋯」から「アプリ内ブラウザのログイン情報を消す」を選んでください。',

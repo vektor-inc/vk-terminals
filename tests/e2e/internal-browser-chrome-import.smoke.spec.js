@@ -16,12 +16,14 @@ const MENU_NAME = 'アプリ内ブラウザのメニュー';
 const IMPORT_TITLE = 'Chrome のログイン状態を取り込む';
 const launcher = path.resolve(__dirname, '..', 'fixtures', 'embeddedCookieResaveLauncher.js');
 
-async function start() {
+// extra は、一覧に足す合成のサイトの数。
+async function start({ extra = 0 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-chrome-import-data-'));
   const chromeDir = writeChromeFolder(path.join(root, 'chrome'), {
     Default: { name: '仕事用', cookies: [
       { host: 'login.example.com', name: 'session' }, { host: '.google.com', name: 'sid' },
       { host: 'unselected.net', name: 'other' },
+      ...Array.from({ length: extra }, (_, index) => ({ host: `site${String(index).padStart(2, '0')}.test`, name: 'sid' })),
     ] },
     'Profile 1': { name: '空', cookies: [] },
   });
@@ -189,6 +191,26 @@ test('狭いウィンドウでも取り込む画面が収まり、本文をス�
     const next = await dialog.getByRole('button', { name: '次へ' }).boundingBox();
     expect(next.y + next.height).toBeLessThanOrEqual(modal.y + modal.height);
     expect(await dialog.locator('.chrome-import-body').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+  } finally {
+    await close();
+  }
+});
+
+// @title 20 サイトを選んでも、確認の画面の macOS の手順がスクロール前に見える
+test('20 サイトを選んでも、確認の画面の macOS の手順がスクロール前に見える', async () => {
+  test.skip(process.platform !== 'darwin', '取り込みは macOS だけの機能');
+  const { app, win, close } = await start({ extra: 17 });
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
+    const dialog = await openImport(win);
+    // @step 20 サイトをすべて選んで、確認の画面へ進む
+    await expect(dialog.getByRole('checkbox')).toHaveCount(20);
+    for (const box of await dialog.getByRole('checkbox').all()) await box.check();
+    await dialog.getByRole('button', { name: '次へ（20 サイト）' }).click();
+    // @check 手順の見出しが見え、サイトの一覧は中でスクロールする
+    await expect(heading(dialog, 'このあと macOS の確認が出ます')).toBeInViewport({ ratio: 1 });
+    const list = dialog.getByRole('list', { name: '取り込むサイトの一覧' });
+    expect(await list.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(0);
   } finally {
     await close();
   }

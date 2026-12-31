@@ -69,10 +69,11 @@ async function replaceSiteCookies(send, site, cookies) {
     if ((await siteCookies(send, site)).length) throw new Error('cookie not removed');
     await addCookies(send, planned);
     const current = await siteCookies(send, site);
-    // 登録は成功を返しても保存されないことがある。読み戻して、予定の全件が入ったことを確かめる。
-    // 途中で期限が切れて欠けた場合も、元に戻す。
-    const missing = planned.filter(cookie => !current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
-    if (missing.length) throw new Error('cookie missing');
+    // 登録は成功を返しても保存されないことがある。読み戻して、予定の全件とちょうど一致することを確かめる。
+    // 途中で期限が切れて欠けた場合や、開いているページが Cookie を足した場合も、元に戻す。
+    const matched = current.length === planned.length
+      && planned.every(cookie => current.some(found => sameIdentity(found, cookie) && found.value === cookie.value));
+    if (!matched) throw new Error('cookie mismatch');
     return 'imported';
   } catch (_) {
     try {
@@ -101,6 +102,9 @@ function buildConfirmDetail(sites) {
     .map(({ site, kind }) => (kind ? `${site}（${CAUTION_LABELS[kind]}）` : site));
   return [...listed, '', 'アプリ内ブラウザにある同じサイトの Cookie は置き換わります。'].join('\n');
 }
+
+// 保存を確認できなかったときの結果。restore-failed は、そのままにする。
+const UNCONFIRMED = { imported: 'save-unconfirmed', failed: 'restore-unconfirmed' };
 
 // 選んだサイトの行を復号する。復号できない Cookie があるサイトは、何も書き換えずに失敗にする。
 function decryptSites({ hostHash, sites }, key) {
@@ -187,9 +191,21 @@ function createChromeImport({ available, sources, data, getSession, getOpenUrls,
         // 中止は、サイトの区切りで行う（書き換え中のサイトは最後まで進める）。
         if (!status && (stopped || job.signal.aborted)) status = 'failed';
         if (!status) {
-          status = await replaceSiteCookies(send, plan.site, plan.cookies);
-          try { await flush(); }
-          catch (_) { log.warn('[vk-terminals] chrome import could not flush cookies'); }
+          let written = false;
+          status = await replaceSiteCookies((method, params) => {
+            if (method !== 'Network.getAllCookies') written = true;
+            return send(method, params);
+          }, plan.site, plan.cookies);
+          // 何も書き換えていないサイトは、保存の確認が要らない。
+          if (written) {
+            try { await flush(); }
+            catch (_) {
+              log.warn('[vk-terminals] chrome import could not flush cookies');
+              // 保存を確認できないものは、取り込んだとも元に戻したとも表示せず、残りのサイトを書き換えない。
+              status = UNCONFIRMED[status] || status;
+              stopped = true;
+            }
+          }
           // 元に戻せなかったときは、残りのサイトを書き換えない。
           if (status === 'restore-failed' || writeUnknown()) stopped = true;
         }

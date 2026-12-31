@@ -80,7 +80,7 @@ const SECRETS = /chrome-secret|app-secret|synthetic-chrome-password/;
 
 function setup(t, {
   chrome = CHROME, profile = {}, app = APP, hooks = {}, readKey, confirm = async () => true, available = true,
-  openUrls = [], ...dataOptions
+  openUrls = [], flushStore = async () => {}, ...dataOptions
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-chrome-import-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -95,7 +95,7 @@ function setup(t, {
   const steps = async () => {};
   const session = {
     storagePath: root,
-    cookies: { flushStore: async () => {}, get: async () => jar.all() },
+    cookies: { flushStore, get: async () => jar.all() },
     serviceWorkers: { getAllRunning: () => ({}) },
     clearData: steps, clearStorageData: steps, clearAuthCache: steps, clearCache: steps,
     closeAllConnections: steps, flushStorageData: steps,
@@ -485,4 +485,59 @@ test('書き換えの命令が返らなくても、打ち切りで終了の待�
   await started.promise;
   await data.stopImport();
   assert.deepEqual(statuses(await done), { 'example.com': 'restore-failed', 'google.com': 'failed' });
+});
+
+// 開いているページの document.cookie のように、通信を通らずに 1 件が足される状況を作る。
+const inject = jar => jar.send('Network.setCookie', {
+  url: 'https://example.com/', name: 'by-page', value: 'synthetic-page', path: '/', secure: true, expires: future(),
+});
+
+test('登録後の読み戻しに予定外の Cookie が混ざったら、取り込んだことにせず元に戻す', async () => {
+  let injected = false;
+  const jar = createJar(APP, { 'Network.setCookie': async (params, target) => {
+    if (params.name === 'token' && !injected) { injected = true; await inject(target); }
+  } });
+  const before = unpartitioned(jar);
+  assert.equal(await replace(jar, [planned('token')]), 'failed');
+  assert.deepEqual(unpartitioned(jar), before);
+});
+
+test('元に戻している間にも Cookie が足されたら、元に戻せたことにしない', async () => {
+  const jar = createJar(APP, { 'Network.setCookie': async (params, target) => {
+    if (params.name === 'token') return { success: false };
+    if (params.name === 'previous') await inject(target);
+    return null;
+  } });
+  assert.equal(await replace(jar, [planned('token')]), 'restore-failed');
+});
+
+for (const [title, flushStore] of [
+  ['拒否される', () => Promise.reject(new Error('synthetic flush'))],
+  ['返らない', () => new Promise(() => {})],
+]) {
+  test(`保存の書き込みが${title}ときは、取り込んだとも元に戻したとも返さず、残りのサイトを書き換えない`, async t => {
+    for (const [hooks, expected] of [
+      [{}, 'save-unconfirmed'],
+      [{ 'Network.setCookie': params => (params.name === 'token' ? { success: false } : null) }, 'restore-unconfirmed'],
+      [{ 'Network.setCookie': () => ({ success: false }) }, 'restore-failed'],
+    ]) {
+      const { run, jar } = setup(t, { hooks, flushStore, importCommandTimeoutMs: 30 });
+      const result = await run(['example.com', 'google.com']);
+      assert.deepEqual(statuses(result), { 'example.com': expected, 'google.com': 'failed' }, expected);
+      assert.equal(jar.writes.some(([method, params]) => method === 'Network.setCookie' && hostOf(params).includes('google')), false);
+    }
+  });
+}
+
+test('何も書き換えていないサイトは、保存の確認をせず、残りのサイトも取り込む', async t => {
+  let reads = 0;
+  let flushes = 0;
+  const { run } = setup(t, {
+    // 1 サイト目の Cookie の控えを読めない状況。
+    hooks: { 'Network.getAllCookies': () => { if (++reads === 1) throw new Error('read'); } },
+    flushStore: async () => { flushes++; },
+  });
+  const result = await run(['example.com', 'google.com']);
+  assert.deepEqual(statuses(result), { 'example.com': 'failed', 'google.com': 'imported' });
+  assert.equal(flushes, 1);
 });

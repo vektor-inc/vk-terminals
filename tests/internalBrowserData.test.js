@@ -864,6 +864,19 @@ test('取り込みが保存し直しを待っている間の終了は、何も�
   job.end();
 });
 
+test('保存し直しの書き込みが返らない間に取り込みが待っていても、消去は期限で再起動の案内を返す', async t => {
+  const write = deferred();
+  const { data } = setup(t, { setResult: () => write.promise, resaveTimeoutMs: 20, clearTimeoutMs: 2000 });
+  data.startCookieResave();
+  await sleep(5);
+  const job = data.beginImport();
+  const replaced = job.replace(async () => {});
+  assert.deepEqual(await data.clear(), { ok: false, restart: true, tabs: 0 });
+  write.resolve({ success: true });
+  assert.deepEqual(await replaced, { reason: 'cancelled' });
+  job.end();
+});
+
 test('保存し直しと消去が終われば、保存領域は共有に戻る', async t => {
   for (const action of ['startCookieResave', 'clear']) {
     const { data, other, storagePath } = setup(t);

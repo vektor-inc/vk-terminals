@@ -4595,6 +4595,9 @@ body.pane-dragging * {
   border: 1px solid #30363d;
   border-radius: 5px;
 }
+.chrome-import-confirm-list { max-height: 24vh; overflow-y: auto; }
+/* 高さの低いウィンドウでは、手順がスクロールせずに見えるよう一覧をさらに抑える。 */
+@media (height <= 700px) { .chrome-import-confirm-list { max-height: 96px; } }
 .chrome-import-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; }
 .chrome-import-row + .chrome-import-row { border-top: 1px solid #30363d; }
 .chrome-import-row button {

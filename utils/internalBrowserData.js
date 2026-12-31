@@ -657,13 +657,8 @@ function createInternalBrowserData({
     const job = {
       controller,
       signal: controller.signal,
-      replacing: null,
       writing: null,
-      replace(work) {
-        const result = replaceCookies(job, work);
-        job.replacing = result.catch(() => {});
-        return result;
-      },
+      replace(work) { return replaceCookies(job, work); },
       end() { if (importJob === job) importJob = null; },
     };
     importJob = job;
@@ -680,9 +675,9 @@ function createInternalBrowserData({
   }
 
   async function runClear(run) {
-    // 取り込みを中止し、書き換え中のサイトが終わるのを待ってから消す。
+    // 取り込みを中止し、書き換え中のサイトが終わるのを待ってから消す。書き換える前の取り込みは待たない。
     importJob?.controller.abort();
-    await importJob?.replacing;
+    await importJob?.writing;
     // 保存し直しを取り消し、発行済みの書き込みが返るのを待つ。返らないか結果が不明なら、何も閉じず消さない。
     cancelResave();
     if (writing) await withTimeout(writeReturned(), resaveTimeoutMs, () => {});

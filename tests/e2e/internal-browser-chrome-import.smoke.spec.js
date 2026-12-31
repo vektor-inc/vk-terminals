@@ -28,7 +28,7 @@ async function start({ extra = 0 } = {}) {
     'Profile 1': { name: '空', cookies: [] },
   });
   const launched = await launchAppAndWait({
-    port: await getFreePort(), prefix: 'vk-terminals-e2e-chrome-import-', entry: launcher,
+    port: await getFreePort(), prefix: 'vk-terminals-e2e-chrome-import-', entry: launcher, findRenderer: true,
     config: { confirmClose: 'never', openInitialPane: false },
     env: {
       VK_TERMINALS_E2E: '1', VK_TEST_USER_DATA: path.join(root, 'profile'), VK_TEST_RESAVE: '1',

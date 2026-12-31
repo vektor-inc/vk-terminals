@@ -302,14 +302,31 @@ async function waitForAppReady({ win, budget = createBootBudget(BOOT_TOTAL_BUDGE
   ));
 }
 
+// 画面本体（renderer/index.html）のページを返す。
+// firstWindow は、本体より先に現れた画面に出さないページ（Cookie の保存し直しが作る about:blank）を返すことがある。
+async function findRendererWindow(app, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const found = app.windows().find(page => page.url().endsWith('/renderer/index.html'));
+    if (found) return found;
+    if (Date.now() >= deadline) throw new Error('renderer window was not found');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
 // 起動から初期描画待ちまでをまとめて行う（beforeAll から 1 行で呼べるように）。
 // 診断準備を含む各段を 1 つの絶対予算で管理する。
 // options.budget が渡されていればそれをそのまま使う（呼び出し元が既に budget を
 // 持っている場合に黙って新しい budget へ差し替えない。MEDIUM-3）。
+// options.findRenderer: true は、戻り値の win を画面本体のページに差し替える（保存し直しを有効にして起動する spec 用）。
 async function launchAppAndWait(options) {
   const budget = options.budget ?? createBootBudget(BOOT_TOTAL_BUDGET_MS);
   const launched = await launchApp({ ...options, budget });
   try {
+    if (options.findRenderer) {
+      launched.win = await runStage(budget, 'renderer-window',
+        (fnTimeoutMs) => findRendererWindow(launched.app, fnTimeoutMs));
+    }
     await waitForAppReady(launched);
   } catch (e) {
     // 初期描画待ちで失敗した場合も、この時点では戻り値が呼び出し側へ渡っておらず

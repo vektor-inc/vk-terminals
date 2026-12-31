@@ -95,7 +95,7 @@ function resaveProfile() {
       catch (_) { return ''; }
     },
     launch: async (resave, executablePath) => launchAppAndWait({
-      port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher, executablePath,
+      port: await getFreePort(), prefix: 'vk-terminals-e2e-resave-', entry: resaveLauncher, executablePath, findRenderer: true,
       config: { confirmClose: 'never', openInitialPane: false },
       env: { VK_TEST_USER_DATA: userData, VK_TEST_RESAVE: resave ? '1' : '' },
     }),

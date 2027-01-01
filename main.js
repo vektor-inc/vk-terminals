@@ -4225,7 +4225,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       id,
       ptyProcess,
       command: launchCommand,
-      prepareCommand: (command, { relaunch }) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data), checkShell: relaunch }),
+      prepareCommand: (command, { relaunch, canWrite }) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data), checkShell: relaunch, canWrite }),
       activateCommand: () => agentLifecycles.activate(id, 1, initialLaunchToken),
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
       discard: () => {
@@ -5233,7 +5233,7 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
       hooks.beforeWrite?.(generation, launchToken);
       return { generation, launchToken };
     },
-    prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); }, checkShell: true }),
+    prepareWrite: (launch, command, canWrite) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); }, checkShell: true, canWrite }),
     waitForStart: launch => agentLifecycles.waitForStart(termId, launch.generation, launch.launchToken, AGENT_START_CONFIRM_TIMEOUT_MS),
     isForeground: launch => agentLifecycles.isForeground(termId, launch.generation, launch.launchToken),
     hasCompleted: launch => agentLifecycles.hasCompleted(termId, launch.generation, launch.launchToken),
@@ -5257,7 +5257,10 @@ function claimPaneRestartSlot(termId) {
   return { slot, release };
 }
 
-async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, { deadline = createDeadline(Infinity) } = {}) {
+async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, { deadline = createDeadline(Infinity), probedShell = null } = {}) {
+  // 呼び出し側が AI を止める前に確かめたシェルの名前は、同じ PTY・世代の場合だけ使う。
+  const probedName = probedShell?.ptyProcess === ptyProcess && probedShell.generation === agentGenerations.get(request.termId)
+    ? probedShell.name : null;
   // 残り時間が足りなければ、何にも触れずに返す。
   if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
@@ -5360,16 +5363,24 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       console.warn(`${LOG_PREFIX} model is ignored for engine '${request.engine}'`);
     }
     const launch = lifecycleLaunch.beforeWrite();
-    const prepared = await deadline.race(lifecycleLaunch.prepareWrite(launch, command), { status: 'not-ready' });
+    const canWrite = () => !deadline.expired() && (!run || (run.isCurrent() && !run.hasUserInput()));
+    const prepared = await deadline.race(lifecycleLaunch.prepareWrite(launch, command, canWrite), { status: 'not-ready' });
     const isLaunchStillCurrent = () => lifecycleLaunch.isCurrent(launch) && ptys.get(request.termId) === ptyProcess;
-    if (prepared.status === 'cancelled' || !isLaunchStillCurrent()) return false;
-    if (prepared.status === 'not-ready') return prepared.reason === 'unread' ? RESTART_SHELL_UNREAD : RESTART_SHELL_NOT_READY;
-    // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
-    const interruptedByUser = () => prepared.status === 'ready' && run?.hasUserInput() === true;
+    // 入力を押さえない起動回（合図に未対応のシェル）は、入力を数えない。
+    const interruptedByUser = () => run?.hasUserInput() === true;
     const cancelByUser = () => { run.cancelledByUser(); return RESTART_INPUT_CANCELLED; };
+    if (!isLaunchStillCurrent()) return false;
+    if (interruptedByUser()) return cancelByUser();
+    if (prepared.status === 'cancelled') return deadline.expired() ? RESTART_SHELL_NOT_READY : false;
+    if (prepared.status === 'not-ready') return prepared.reason === 'unread' ? RESTART_SHELL_UNREAD : RESTART_SHELL_NOT_READY;
     const moveRequested = request.cwd !== undefined;
     // 移動の行は、実際に動いているシェルに合わせて作る。正しく作れなければ null。
-    const resolveMoveCommand = () => buildRestartMoveCommand(request.cwd, prepared.shellName, ptyShellExecutables.get(request.termId));
+    // 停止後に名前を調べられなくても、$SHELL 向けの準備の合図が届き、停止前の名前も同じなら、その名前を使う。
+    const resolveMoveCommand = (readiness) => {
+      const shellExecutable = ptyShellExecutables.get(request.termId);
+      const confirmed = readiness === SHELL_READY.OK && probedName === path.basename(shellExecutable) ? probedName : null;
+      return buildRestartMoveCommand(request.cwd, prepared.shellName || confirmed, shellExecutable);
+    };
     if (prepared.status === 'ready') {
       let cleanupAllowed = false;
       const cleanupPromptHook = () => {
@@ -5378,6 +5389,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
         try { ptyProcess.write(`${prepared.cleanupCommand}\r`); } catch (_error) {}
       };
       if (interruptedByUser()) return cancelByUser();
+      if (deadline.expired()) return RESTART_SHELL_NOT_READY;
       ptyProcess.write(`${prepared.setupCommand}\r`);
       prepared.markSetupWritten?.();
       // 利用者の入力があれば、合図を待たずに取りやめる。
@@ -5398,7 +5410,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       if (moveRequested) {
         if (interruptedByUser()) return cancelByUser();
         if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-        const moveCommand = resolveMoveCommand();
+        const moveCommand = resolveMoveCommand(readiness);
         if (moveCommand === null) return RESTART_MOVE_FAILED;
         const move = prepared.prepareMove(moveCommand, { hooked: readiness === SHELL_READY.OK });
         ptyProcess.write(`${move.line}\r`);
@@ -5424,6 +5436,8 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     }
     // 期限を過ぎて応答したあとに、起動コマンドを書かない。
     if (deadline.expired()) return RESTART_SHELL_NOT_READY;
+    // 移動の行・起動コマンドを、利用者が入力した行へつなげない。
+    if (interruptedByUser()) return cancelByUser();
     // 初期指示を書く直前にも、この起動が終了していないことを確かめる。
     const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch) && !lifecycleLaunch.hasCompleted(launch);
     if (prepared.status === 'ready') run.observe();
@@ -7030,9 +7044,8 @@ function startHttpApi() {
             return;
           }
           // cwd を表せるかは、実際に動いているシェルで判断する。後の直列化の区間は同期のため、先に名前を調べる。
-          const runningShell = request.cwd === undefined
-            ? null
-            : await deadline.race(agentLifecycles.readShellName(ptys.get(request.termId).pid), null);
+          const probedPty = request.cwd === undefined ? null : ptys.get(request.termId);
+          const runningShell = probedPty ? await deadline.race(agentLifecycles.readShellName(probedPty.pid), null) : null;
           // 会話の再開は、AI を止める前に「その会話が再開できる場所にあるか」を確かめ、無ければ止めずに失敗を返す。
           // 直列化の待機ループから operation の登録までは同期で進める必要があるため、非同期の探索はこの前に済ませる。
           let resumeRollout = null;
@@ -7196,7 +7209,9 @@ function startHttpApi() {
             // 最初の非同期待機より前に旧画面の識別値を無効化し、停止処理中のペインへ
             // 直前の確認結果を使った Enter が割り込まないようにする。
             conditionalTerminalInput.markChanged(request.termId);
-            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, { deadline });
+            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, {
+              deadline, probedShell: { ptyProcess: probedPty, generation: request.expectedGeneration, name: runningShell },
+            });
             // Map に入れるのは operation 自身ではなく「このハンドラーの完了（finally）で解決する
             // Promise」にする。operation は停止と起動コマンドの書き込みで解決するが、その後に
             // 早期終了待ち（会話の再開時は最大 RESUME_EARLY_EXIT_WINDOW_MS）が続く。解決済みの Promise を

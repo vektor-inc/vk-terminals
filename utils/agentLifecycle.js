@@ -62,12 +62,14 @@ async function listProcessTable() {
   return parseProcessTable(stdout);
 }
 
-// PID で動いているプログラムの名前（ログインシェルの先頭の "-" やパスを含まない）。
-async function readShellName(pid) {
-  const { stdout } = await execFileAsync(getPsPath(), ['-o', 'ucomm=', '-p', String(pid)], {
+// PID で動いているプログラムの名前（ログインシェルの先頭の "-" やパスを含まない）と、
+// そのプロセスグループが端末の前景にあるか。
+async function readShellProcess(pid) {
+  const { stdout } = await execFileAsync(getPsPath(), ['-o', 'pgid=', '-o', 'tpgid=', '-o', 'ucomm=', '-p', String(pid)], {
     encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
   });
-  return stdout.trim() || null;
+  const match = stdout.match(/^\s*(\d+)\s+(-?\d+)\s+(.+?)\s*$/);
+  return match ? { name: match[3], foreground: match[1] === match[2] } : null;
 }
 
 function isDescendant(processes, pid, ancestorPid, ancestorLstart) {
@@ -309,7 +311,7 @@ function pathBasename(filePath) {
 function createAgentLifecycleStore(options = {}) {
   const platform = options.platform || process.platform;
   const listProcesses = options.listProcesses || listProcessTable;
-  const getShellName = options.readShellName || readShellName;
+  const getShellProcess = options.readShellProcess || readShellProcess;
   const pollIntervalMs = options.pollIntervalMs ?? 500;
   const fastPollIntervalMs = options.pollIntervalMs ?? 100;
   const now = options.now || Date.now;
@@ -332,10 +334,16 @@ function createAgentLifecycleStore(options = {}) {
     moves.delete(id);
   };
   // 書いた行を、読まれた合図（signals のどれか）が届くまで未読として覚える。
-  const trackUnreadLine = (id, signals) => {
+  // kind は行の種類（'setup' は準備コマンド、'move' は移動の行）、shell は行を書いた相手のシェル。
+  const trackUnreadLine = (id, signals, { kind, shell }) => {
     let resolve;
     const read = new Promise((done) => { resolve = done; });
-    unreadLines.set(id, { signals, read, resolve });
+    unreadLines.set(id, { signals, read, resolve, kind, shell });
+  };
+  // 切り替え前のシェルへ書いた準備コマンドは合図が来ないため、次の起動で未読として待たない。
+  const dropSwitchedSetup = (id, name) => {
+    const unread = unreadLines.get(id);
+    if (unread?.kind === 'setup' && unread.shell !== name) unreadLines.delete(id);
   };
   const readySignals = (marker) => [`${READY_MARKER_PREFIX}${marker}:ok${MARKER_SUFFIX}`, `${READY_MARKER_PREFIX}${marker}:fail${MARKER_SUFFIX}`];
   let closed = false;
@@ -411,10 +419,10 @@ function createAgentLifecycleStore(options = {}) {
     entry.readyResolve = null;
     if (resolve) resolve(result);
   };
-  // PTY の PID で動いているプログラムの名前。調べられなければ null。
-  const findShellName = async (pid) => {
+  // PTY の PID で動いているプログラム。調べられなければ null。
+  const findShellProcess = async (pid) => {
     if (platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null;
-    try { return await getShellName(pid); } catch (_error) { return null; }
+    try { return await getShellProcess(pid); } catch (_error) { return null; }
   };
   // 名前が、準備の対象（shellPath）と違うシェルのものか。
   const isSwitchedShell = (name, shellPath) => Boolean(name) && name !== pathBasename(shellPath) && isShellName(name);
@@ -423,8 +431,9 @@ function createAgentLifecycleStore(options = {}) {
     if (entry.switchTimer) clearTimer(entry.switchTimer);
     entry.switchTimer = null;
   };
-  // 準備の合図を待つ間、PTY の PID が別のシェルに替わっていないかを確かめ、替わっていたら onSwitch を 1 回だけ呼ぶ。
-  const watchShellSwitch = ({ id, entry, shellPid, shellPath, isCurrent, onSwitch }) => {
+  // 準備の合図を待つ間、PTY の PID が別のシェルに替わっていないかを確かめる。替わったシェルが端末の前景にあれば、
+  // その名前で onSwitch を 1 回だけ呼ぶ。
+  const watchShellSwitch = ({ id, entry, shellPid, shellPath, isCurrent, canWrite, onSwitch }) => {
     const resolve = entry.readyResolve;
     const unread = unreadLines.get(id);
     if (!resolve || !unread) return;
@@ -432,14 +441,15 @@ function createAgentLifecycleStore(options = {}) {
     entry.switchCheck = check;
     // 待ちが終わった・準備コマンドより後に入力があった場合は、何も書かない。
     const isWaiting = () => entry.switchCheck === check && entry.readyResolve === resolve && isCurrent() &&
-      unreadLines.get(id) === unread && !unread.typed;
+      unreadLines.get(id) === unread && !unread.typed && canWrite();
     let seen = null;
     const inspect = async () => {
       entry.switchTimer = null;
-      const found = await findShellName(shellPid);
+      const found = await findShellProcess(shellPid);
       if (!isWaiting()) return;
-      const name = isSwitchedShell(found, shellPath) ? found : null;
-      if (!name || name !== seen) {
+      const name = isSwitchedShell(found?.name, shellPath) ? found.name : null;
+      // 起動設定が別のプログラムを前景で動かしている間は書かない。
+      if (!name || name !== seen || !found.foreground) {
         seen = name;
         entry.switchTimer = setTimer(inspect, name ? SHELL_SWITCH_CONFIRM_MS : SHELL_SWITCH_CHECK_INTERVAL_MS);
         return;
@@ -577,7 +587,8 @@ function createAgentLifecycleStore(options = {}) {
     },
     // checkShell は、起動時の設定が終わっているはずの場合（再起動・起動し直し）に、実際のシェルを先に調べる指定。
     // 戻り値の shellName は、分かった場合の実際のシェルの名前（移動の行に使う）。
-    async prepare(termId, generation, launchToken, shellPid, command, shellPath, { write = null, checkShell = false } = {}) {
+    // canWrite が偽（期限切れ・起動回の交代・利用者の入力）なら、何も書かない。
+    async prepare(termId, generation, launchToken, shellPid, command, shellPath, { write = null, checkShell = false, canWrite = () => true } = {}) {
       const id = String(termId);
       const entry = states.get(id);
       const revision = Symbol('watch');
@@ -589,8 +600,20 @@ function createAgentLifecycleStore(options = {}) {
       Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       let shellName = null;
       if (checkShell) {
-        shellName = await findShellName(shellPid);
-        if (!isCurrent()) return { status: 'cancelled' };
+        const startedAt = now();
+        let found = await findShellProcess(shellPid);
+        // 別のシェルに切り替わっていれば、そのシェルが端末の前景に来てから書く。
+        for (;;) {
+          if (!isCurrent() || !canWrite()) return { status: 'cancelled' };
+          if (!isSwitchedShell(found?.name, shellPath)) break;
+          dropSwitchedSetup(id, found.name);
+          if (found.foreground) break;
+          if (now() - startedAt >= readyTimeoutMs) return { status: 'not-ready' };
+          await new Promise((resolve) => { setTimer(resolve, SHELL_SWITCH_CONFIRM_MS); });
+          // 照会に失敗した回は、直前に分かった状態のまま扱う。
+          found = await findShellProcess(shellPid) || found;
+        }
+        shellName = found?.name ?? null;
       }
       // プロンプトフックに未対応のシェルと、別のシェルに切り替わっている場合は、そのまま起動コマンドを送る。
       // 切り替わっている場合は、前の未読の行があっても待たない。
@@ -610,7 +633,7 @@ function createAgentLifecycleStore(options = {}) {
         unread.read.then(settleRead);
         // 未読の行のあとに Ctrl+C が通り、その後の入力が無ければ、入力行は空になっている。短い行を送り、
         // シェルが入力を読めると確かめてからやり直す。それを確認できないうちは、何も書き足さない。
-        if (unread.discarded && write) {
+        if (unread.discarded && write && canWrite()) {
           const probe = crypto.randomBytes(24).toString('hex');
           unread.probe = probe;
           write(`printf %b ${markerArgument(`VKAgentLifecycleReady=${probe}:ok`)}\r`);
@@ -652,8 +675,7 @@ function createAgentLifecycleStore(options = {}) {
       const useSwitchedShell = (name) => {
         prepared.shellName = name;
         prepared.cleanupCommand = null;
-        // 準備コマンドは切り替え先では合図を返さないため、次の起動で未読として待たない。
-        unreadLines.delete(id);
+        dropSwitchedSetup(id, name);
         // 切れた準備コマンドが入力行に残るため、行を消す（Ctrl+U）。
         try { write('\x15'); } catch (_error) {}
         settleReady(entry, SHELL_READY.FAILED);
@@ -662,9 +684,9 @@ function createAgentLifecycleStore(options = {}) {
       // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の行を書かせない。
       // write があれば、起動時の設定が別のシェルへ切り替えた場合に備える。
       const markSetupWritten = () => {
-        trackUnreadLine(id, readySignals(hookMarker));
+        trackUnreadLine(id, readySignals(hookMarker), { kind: 'setup', shell: pathBasename(shellPath) });
         if (!write || !Number.isSafeInteger(shellPid) || shellPid <= 0) return;
-        watchShellSwitch({ id, entry, shellPid, shellPath, isCurrent, onSwitch: useSwitchedShell });
+        watchShellSwitch({ id, entry, shellPid, shellPath, isCurrent, canWrite, onSwitch: useSwitchedShell });
       };
       // 移動だけの行と、2 つの待ちを作る。行を書いた直後に markWritten を呼ぶ。
       // result は移動の結果（'ok' / 'failed' / 'cancelled'）、promptReady は移動後に入力を読めるようになったか（'ok' / 'cancelled'）。
@@ -678,7 +700,8 @@ function createAgentLifecycleStore(options = {}) {
         moves.set(id, move);
         const signal = (result) => `printf %b ${markerArgument(`VKAgentLifecycleMove=${move.marker}:${result}`)}`;
         const rearm = hooked ? ` && ${buildPromptHookRearm(hookMarker, shellPath)}` : '';
-        const markWritten = () => trackUnreadLine(id, ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`));
+        const signals = ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`);
+        const markWritten = () => trackUnreadLine(id, signals, { kind: 'move', shell: prepared.shellName || pathBasename(shellPath) });
         return { line: `${changeDirectoryCommand}${rearm} && ${signal('ok')} || ${signal('fail')}`, result, promptReady, markWritten };
       };
       // 呼び出し側が合図を待つのをやめたら呼ぶ。以後は、この起動のための行を書かない。
@@ -687,7 +710,7 @@ function createAgentLifecycleStore(options = {}) {
       return prepared;
     },
     // ペインのシェルの PID で、実際に動いているプログラムの名前。調べられなければ null。
-    readShellName: (shellPid) => findShellName(shellPid),
+    readShellName: async (shellPid) => (await findShellProcess(shellPid))?.name ?? null,
     async activate(termId, generation, launchToken) {
       const id = String(termId);
       const entry = states.get(id);

@@ -319,7 +319,7 @@ test('POST /api/restart-agent は要求の開始からの期限を 30 秒より�
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
   assert.ok(Number(source.match(/const RESTART_AGENT_DEADLINE_MS = (\d+);/)[1]) < 30000);
   assert.match(source, /const deadline = createDeadline\(RESTART_AGENT_DEADLINE_MS\);[\s\S]{0,600}?readJsonBody/);
-  assert.match(source, /lifecycleLaunch, \{ deadline \}\);/);
+  assert.match(source, /deadline, probedShell: \{/);
   assert.match(source, /Math\.min\(RESUME_EARLY_EXIT_WINDOW_MS, deadline\.remaining\(\)\)/);
 });
 
@@ -607,16 +607,17 @@ for (const [shellPath, target] of [['/bin/bash', '/bin/zsh'], ['/bin/zsh', '/bin
 }
 
 // 手で進める時計と、動いているプログラムの名前を差し替えた準備待ち。
-async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell = false }) {
+function createSwitchStore({ found, shellPath = '/bin/bash' }) {
   let now = 0;
   let timers = [];
   const written = [];
   const reads = [];
   const store = createAgentLifecycleStore({
     listProcesses: () => Promise.reject(new Error('ps failed')),
-    readShellName: async (pid) => {
+    readShellProcess: async (pid) => {
       reads.push(pid);
-      return typeof found === 'function' ? found(reads.length) : found;
+      const value = typeof found === 'function' ? found(reads.length) : found;
+      return typeof value === 'string' ? { name: value, foreground: true } : value;
     },
     setTimer: (callback, delay) => { const timer = { callback, at: now + delay }; timers.push(timer); return timer; },
     clearTimer: (timer) => { timers = timers.filter((item) => item !== timer); },
@@ -625,10 +626,6 @@ async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell =
   const write = (data) => { written.push(data); store.noteInput('1', data); };
   const token = store.initialize('1', 1);
   const prepare = (options) => store.prepare('1', 1, token, 10, 'agent', shellPath, options);
-  const prepared = await prepare({ write, checkShell });
-  prepared.markSetupWritten?.();
-  let readiness = null;
-  prepared.ready?.then((value) => { readiness = value; });
   const advance = async (ms) => {
     for (let elapsed = 0; elapsed < ms; elapsed += 100) {
       now += 100;
@@ -638,7 +635,24 @@ async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell =
       await turn();
     }
   };
-  return { store, prepare, prepared, written, reads, advance, readiness: () => readiness };
+  return { store, prepare, write, written, reads, advance };
+}
+
+// 準備コマンドを書いたところまで進めた準備待ち。
+async function prepareSwitchCheck({ checkShell = false, ...options }) {
+  const wait = createSwitchStore(options);
+  const prepared = await wait.prepare({ write: wait.write, checkShell });
+  prepared.markSetupWritten?.();
+  let readiness = null;
+  prepared.ready?.then((value) => { readiness = value; });
+  return { ...wait, prepared, readiness: () => readiness };
+}
+
+// 値か、未解決のままかを確かめる。
+function track(promise) {
+  const state = { value: null };
+  promise.then((value) => { state.value = value; });
+  return state;
 }
 
 test('合図がすぐ届けば、動いているプログラムを調べない（#843）', async () => {
@@ -658,6 +672,7 @@ for (const [label, options] of [
   ['シェルでないプログラム', { found: 'tmux' }],
   ['1 回だけ別のシェルの名前', { found: (count) => (count === 1 ? 'sh' : 'bash') }],
   ['プログラムを調べられない', { found: () => { throw new Error('ps failed'); } }],
+  ['別のシェルが別のプログラムを前景で動かしている', { found: { name: 'zsh', foreground: false } }],
 ]) {
   test(`準備待ちが長くても、何も書かずに時間切れにする: ${label}（#843）`, async () => {
     const wait = await prepareSwitchCheck(options);
@@ -756,6 +771,148 @@ for (const [shellName, cwd, move] of [
   }
 }
 
+test('切り替え先が前景に来てから、行を消して起動へ進む（#843）', async () => {
+  const wait = await prepareSwitchCheck({ found: (count) => ({ name: 'zsh', foreground: count > 6 }) });
+  await wait.advance(4900);
+  assert.deepEqual(wait.written, []);
+  assert.equal(wait.readiness(), null);
+  await wait.advance(1000);
+  assert.deepEqual(wait.written, ['\x15']);
+  assert.equal(wait.readiness(), SHELL_READY.FAILED);
+  await wait.store.close();
+});
+
+for (const [label, foregroundAfter, status] of [
+  ['前景に来てから送る', 3, 'passthrough'],
+  ['上限まで前景に来なければ準備ができない失敗にする', Infinity, 'not-ready'],
+]) {
+  test(`先に調べた切り替え先が前景にない場合は、${label}（#843）`, async () => {
+    // 照会に失敗した回があっても、切り替え先と分かった状態を保つ。
+    const wait = createSwitchStore({ found: (count) => (count === 2 ? null : { name: 'zsh', foreground: count > foregroundAfter }) });
+    const result = track(wait.prepare({ write: wait.write, checkShell: true }));
+    await turn();
+    assert.equal(result.value, null);
+    await wait.advance(16000);
+    assert.equal(result.value?.status, status);
+    assert.deepEqual(wait.written, []);
+    await wait.store.close();
+  });
+}
+
+test('合図待ちが取り消されたあとに切り替えが分かっても、前の準備コマンドを未読として待たない（#843）', async () => {
+  let actual = 'bash';
+  const wait = await prepareSwitchCheck({ found: () => actual });
+  wait.prepared.stopWaiting();
+  actual = 'zsh';
+  assert.equal((await wait.prepare({ checkShell: true })).status, 'passthrough');
+  const next = track(wait.prepare({}));
+  await wait.advance(100);
+  assert.equal(next.value?.status, 'ready');
+  await wait.store.close();
+});
+
+test('切り替えが分かっても、未読の移動の行の記録は残す（#843）', async () => {
+  let actual = 'bash';
+  const wait = await prepareSwitchCheck({ found: () => actual });
+  const marker = wait.prepared.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
+  wait.store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`);
+  wait.prepared.prepareMove("cd -- '/work'", { hooked: true }).markWritten();
+  actual = 'zsh';
+  assert.equal((await wait.prepare({ checkShell: true })).status, 'passthrough');
+  const next = track(wait.prepare({}));
+  await wait.advance(100);
+  assert.equal(next.value, null);
+  await wait.store.close();
+});
+
+test('実際のシェルの照会が期限の後に戻ったら、確認の行を書かない（#843）', async () => {
+  let answer = 'bash';
+  const wait = await prepareSwitchCheck({ found: () => answer });
+  wait.prepared.stopWaiting();
+  // 未読の準備コマンドのあとに Ctrl+C が通ると、次の prepare は確認の行を書く。
+  wait.store.noteInput('1', '\x03');
+  let resolveQuery;
+  answer = new Promise((resolve) => { resolveQuery = resolve; });
+  let expired = false;
+  const result = track(wait.prepare({ write: wait.write, checkShell: true, canWrite: () => !expired }));
+  expired = true;
+  resolveQuery('bash');
+  await turn();
+  assert.equal(result.value?.status, 'cancelled');
+  assert.deepEqual(wait.written, []);
+  await wait.store.close();
+});
+
+// 準備の結果を差し替えた再起動。during は準備の最中（AI の停止後）に行う操作。
+function createPreparedRestart(result, { cwd, shellPath, probedName, during = () => {} } = {}) {
+  const written = [];
+  let restart;
+  const fake = {
+    shell: { pid: 10, write: (data) => written.push(data) },
+    command: 'agent',
+    store: {
+      cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true,
+      waitForStart: async () => true, hasCompleted: () => false,
+      prepare: async (id, generation, token, pid, command, path, options) => {
+        during(restart.context.paneLaunchRuns, fake.shell);
+        return {
+          command, setupCommand: 'setup-hook', ready: Promise.resolve(result.readiness),
+          prepareMove: (line) => ({ line, result: Promise.resolve('ok'), promptReady: Promise.resolve('ok'), markWritten() {} }),
+          ...result,
+          canWrite: options.canWrite,
+        };
+      },
+    },
+  };
+  const restartOptions = probedName ? { probedShell: { ptyProcess: fake.shell, generation: 1, name: probedName } } : undefined;
+  restart = loadRestart(fake, { cwd, shellPath, restartOptions });
+  return { restart, written };
+}
+
+for (const [label, readiness, probedName, expected, writes] of [
+  ['準備の合図が OK', SHELL_READY.OK, 'zsh', true, ['setup-hook\r', "cd -- '/work dir'\r", 'agent\r']],
+  ['準備の合図が OK でない', SHELL_READY.FAILED, 'zsh', 'move-failed', ['setup-hook\r']],
+  ['停止前の名前が準備の対象と違う', SHELL_READY.OK, 'fish', 'move-failed', ['setup-hook\r']],
+  ['停止前の名前も分からない', SHELL_READY.OK, null, 'move-failed', ['setup-hook\r']],
+]) {
+  test(`停止後にシェル名を調べられない再起動: ${label}（#843）`, async () => {
+    const { restart, written } = createPreparedRestart({ status: 'ready', readiness }, { cwd: '/work dir', probedName });
+    assert.equal(await restart(), expected);
+    assert.deepEqual(written, writes);
+  });
+}
+
+for (const [shellPath, expected, writes] of [
+  ['/bin/zsh', 'input-cancelled', []],
+  ['/bin/tcsh', true, ["cd -- '/work'\r", 'agent\r']],
+]) {
+  test(`そのまま送る再起動で停止後に入力があった場合: $SHELL が ${shellPath}（#843）`, async () => {
+    const { restart, written } = createPreparedRestart({ status: 'passthrough', shellName: 'bash' }, {
+      cwd: '/work', shellPath, during: (runs, shell) => runs.noteInput(shell, 'l'),
+    });
+    assert.equal(await restart(), expected);
+    assert.deepEqual(written, writes);
+  });
+}
+
+test('起動回が入力を受けていれば、そのまま送る起動コマンドも書かない（#843）', async () => {
+  const pane = createFakePane({ status: 'passthrough' });
+  const events = [];
+  const timers = [];
+  scheduleLaunchCommand({
+    ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
+    setTimer: (callback) => { timers.push(callback); },
+    prepareCommand: (command) => ({ status: 'passthrough', command }),
+    beginLaunchRun: () => ({
+      interrupted: new Promise(() => {}), hasUserInput: () => true, isCurrent: () => true,
+      launched() {}, fail() {}, cancelledByUser: () => events.push('cancelled'),
+    }),
+  });
+  await timers.shift()();
+  assert.deepEqual(pane.written, []);
+  assert.deepEqual(events, ['cancelled']);
+});
+
 test('起動し直しでは、先に実際のシェルを調べる指定を渡す（#843）', async () => {
   const pane = createFakePane({ status: 'passthrough' });
   const options = [];
@@ -763,12 +920,12 @@ test('起動し直しでは、先に実際のシェルを調べる指定を渡�
   scheduleLaunchCommand({
     ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
     setTimer: (callback) => { timers.push(callback); },
-    prepareCommand: (command, value) => { options.push(value); return { status: 'passthrough', command }; },
+    prepareCommand: (command, { relaunch }) => { options.push({ relaunch }); return { status: 'passthrough', command }; },
     waitForEarlyExit: async () => true,
   });
   timers.shift()();
   await turn();
   await timers.shift()();
   assert.deepEqual(options, [{ relaunch: false }, { relaunch: true }]);
-  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data\), checkShell: relaunch \}/);
+  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data\), checkShell: relaunch, canWrite \}/);
 });

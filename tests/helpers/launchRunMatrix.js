@@ -47,7 +47,7 @@ function createMatrixRun(loadRestart, { cwd = '/work', overrides = {} } = {}) {
   const waiting = createAgentLifecycleStore({
     listProcesses: async () => PROCESS_TABLE, setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: clock.now,
     // 偽の PID を実際の ps で調べないようにする。
-    readShellName: async () => null,
+    readShellProcess: async () => null,
   });
   store.close();
   const wrapped = {

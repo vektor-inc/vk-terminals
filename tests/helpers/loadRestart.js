@@ -14,6 +14,7 @@ function loadRestart(zsh, { overrides = {}, cwd, restartOptions, shellPath = '/b
     agentLifecycles: zsh.store, SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS,
     supportsPromptHook: require('../../utils/agentLifecycle').supportsPromptHook,
     buildRestartMoveCommand: require('../../utils/shellQuoting').buildRestartMoveCommand,
+    path: require('node:path'),
     externalSends: require('../../utils/externalSendTracker').createExternalSendTracker(),
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
     RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 300,

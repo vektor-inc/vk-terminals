@@ -20,7 +20,7 @@ function createUnreservedRun() {
  * @param {string} params.id ペイン ID
  * @param {{write: Function}} params.ptyProcess 書き込み先の PTY
  * @param {string} params.command 書き込む起動コマンド（改行は付けない）
- * @param {(command: string, options: {relaunch: boolean}) => object|Promise<object>} [params.prepareCommand] 書き込み直前の変換
+ * @param {(command: string, options: {relaunch: boolean, canWrite: () => boolean}) => object|Promise<object>} [params.prepareCommand] 書き込み直前の変換
  * @param {() => boolean|Promise<boolean>} [params.activateCommand] ready 後の取得開始
  * @param {() => boolean} [params.isLaunchCurrent] 起動世代と token の最終照合
  * @param {() => unknown} params.discard 書き込めなかったときに専用 CODEX_HOME を回収する関数
@@ -116,7 +116,16 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (run.hasUserInput() || !run.isCurrent()) return;
         try { ptyProcess.write(`${result.cleanupCommand}\r`); } catch (_error) {}
       };
+      // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
+      // 入力を押さえない起動回（合図に未対応のシェル）は、入力を数えない。
+      const interruptedByUser = () => {
+        if (!run.hasUserInput()) return false;
+        log(`launch cancelled for terminal ${id}: user input while preparing`);
+        run.cancelledByUser();
+        return true;
+      };
       if (result?.status === 'cancelled') {
+        interruptedByUser();
         abandon();
         return;
       }
@@ -133,14 +142,6 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         abandon();
         return;
       }
-      // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
-      // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
-      const interruptedByUser = () => {
-        if (result.status !== 'ready' || !run.hasUserInput()) return false;
-        log(`launch cancelled for terminal ${id}: user input while preparing`);
-        run.cancelledByUser();
-        return true;
-      };
       if (!result || (result.status !== 'ready' && result.status !== 'passthrough')) {
         log(`failed to prepare launch command for terminal ${id}: invalid result`);
         abandon();
@@ -216,7 +217,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
     };
     function runPrepare() {
       try {
-        const preparedCommand = prepareCommand(command, { relaunch: relaunching });
+        const preparedCommand = prepareCommand(command, { relaunch: relaunching, canWrite: () => isStillCurrent() && !run.hasUserInput() });
         if (preparedCommand && typeof preparedCommand.then === 'function') {
           preparedCommand.then(writePreparedCommand, (error) => {
             log(`failed to prepare launch command for terminal ${id}: ${error && error.message ? error.message : error}`);

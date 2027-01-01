@@ -124,7 +124,7 @@ for (const [name, inputs, probed] of [
 }
 
 test('復旧用の短い行は、同じ PTY にだけ書く', () => {
-  assert.match(mainSource, /write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data\); \}, checkShell: true \}\)/);
+  assert.match(mainSource, /write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data\); \}, checkShell: true, canWrite \}\)/);
 });
 
 // ─── 期限 ───

@@ -628,6 +628,8 @@ function createSwitchStore({ found, shellPath = '/bin/bash' }) {
       return new Map([[10, { pid: 10, ppid: 1, pgid: 10, tpgid, stat: 'Ss', lstart: 'Fri Dec 18 09:00:00 2026', ...ucomm }]]);
     },
     readShellProcess: () => observe('pid'),
+    setCutoffTimer: (callback, delay) => { const timer = { callback, at: now + delay }; timers.push(timer); return timer; },
+    clearCutoffTimer: (timer) => { timers = timers.filter((item) => item !== timer); },
     setTimer: (callback, delay) => { const timer = { callback, at: now + delay }; timers.push(timer); return timer; },
     clearTimer: (timer) => { timers = timers.filter((item) => item !== timer); },
     now: () => now,
@@ -1035,11 +1037,12 @@ for (const [label, replayed, expected] of [
     const pane = createFakePane({ status: 'passthrough' });
     const timers = [];
     let finish;
+    let replaying = new Promise((resolve) => { finish = (value) => { if (value) replaying = null; resolve(value); }; });
     scheduleLaunchCommand({
       ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
       setTimer: (callback) => { timers.push(callback); },
       waitForEarlyExit: async () => true,
-      waitForReplay: () => new Promise((resolve) => { finish = resolve; }),
+      waitForReplay: () => replaying,
     });
     timers.shift()();
     await turn();
@@ -1049,7 +1052,7 @@ for (const [label, replayed, expected] of [
     finish(replayed);
     await relaunch;
     assert.deepEqual(pane.written, expected);
-    assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /waitForReplay: \(\) => \(ptyProcess\.replay \? waitForPaneReplay\(/);
+    assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /waitForReplay: \(\) => whenPaneReplayed\(id, ptyProcess\),/);
   });
 }
 
@@ -1066,4 +1069,120 @@ test('起動回の終わりは、起動コマンドを書いた・取りやめ�
     await turn();
     assert.equal(done.value, true);
   }
+});
+
+// 期限の後に届いた結果。タイマーは動かさず、時計だけを進めてから結果を返す。
+for (const [label, shellPath, name] of [
+  ['対応するシェルの一覧', '/bin/bash', 'bash'],
+  ['未対応のシェルの照会', '/bin/sh', 'sh'],
+]) {
+  test(`最初の${label}が期限の後に戻ったら、起動へ進まない（#843）`, async () => {
+    let answer;
+    const wait = createSwitchStore({ shellPath, found: () => new Promise((resolve) => { answer = () => resolve({ name, foreground: true }); }) });
+    const result = track(wait.prepare({ write: wait.write, checkShell: true }));
+    await turn();
+    wait.jump(16000);
+    answer();
+    await turn();
+    assert.equal(result.value?.status, 'not-ready');
+    assert.deepEqual(wait.written, []);
+    await wait.store.close();
+  });
+}
+
+test('戻らない最初の一覧は、残り時間で打ち切る（#843）', async () => {
+  const wait = createSwitchStore({ found: () => new Promise(() => {}) });
+  const result = track(wait.prepare({ write: wait.write, checkShell: true }));
+  await turn();
+  await wait.advance(15000);
+  assert.equal(result.value?.status, 'not-ready');
+  await wait.store.close();
+});
+
+test('切り替えの監視の照会が、準備のタイマーより先に期限の後に戻ったら、書かずに時間切れにする（#843）', async () => {
+  let answer;
+  const wait = await prepareSwitchCheck({ found: (count) => (count === 1 ? 'zsh'
+    : new Promise((resolve) => { answer = () => resolve({ name: 'zsh', foreground: true }); })) });
+  await wait.advance(2600);
+  wait.jump(13000);
+  answer();
+  await turn();
+  assert.deepEqual(wait.written, []);
+  assert.equal(wait.readiness(), SHELL_READY.TIMEOUT);
+  await wait.store.close();
+});
+
+const sendReady = (wait) => {
+  const marker = wait.prepared.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
+  wait.store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`);
+};
+
+test('準備の合図が期限の後に届いたら、タイマーより先でも時間切れにする（#843）', async () => {
+  const wait = await prepareSwitchCheck({ found: 'bash' });
+  wait.jump(16000);
+  sendReady(wait);
+  await turn();
+  assert.equal(wait.readiness(), SHELL_READY.TIMEOUT);
+  await wait.store.close();
+});
+
+test('未読の行の合図が期限の後に届いたら、次の準備コマンドを作らない（#843）', async () => {
+  const wait = await prepareSwitchCheck({ found: 'bash' });
+  const next = track(wait.prepare({ write: wait.write }));
+  await turn();
+  wait.jump(16000);
+  sendReady(wait);
+  await turn();
+  assert.deepEqual(next.value, { status: 'not-ready' });
+  await wait.store.close();
+});
+
+test('合図に未対応のシェルの再起動は、プロセス一覧を待たずに PID 1 つの照会で確かめる（#843）', async () => {
+  const wait = createSwitchStore({ shellPath: '/bin/sh', found: 'sh' });
+  const prepared = await wait.prepare({ write: wait.write, checkShell: true });
+  assert.equal(prepared.status, 'passthrough');
+  assert.deepEqual(wait.reads, ['pid']);
+  await wait.store.close();
+});
+
+test('送信の完了を待つ間に画面の復元が始まった起動し直しは、復元が終わるまで書かない（#843）', async () => {
+  const pane = createFakePane({ status: 'passthrough' });
+  const timers = [];
+  let replay = null;
+  let sent;
+  let sending = new Promise((resolve) => { sent = () => { sending = null; resolve(); }; });
+  let replayed;
+  scheduleLaunchCommand({
+    ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
+    setTimer: (callback) => { timers.push(callback); },
+    waitForEarlyExit: async () => true,
+    waitForReplay: () => replay,
+    waitForSends: () => sending,
+  });
+  timers.shift()();
+  await turn();
+  const relaunch = timers.shift()();
+  replay = new Promise((resolve) => { replayed = () => { replay = null; resolve(true); }; });
+  sent();
+  await turn();
+  assert.deepEqual(pane.written, ['agent\r']);
+  replayed();
+  await relaunch;
+  assert.deepEqual(pane.written, ['agent\r', '\x15', 'agent\r']);
+});
+
+test('起動し直しの前の待ちは、全体の上限を過ぎたら起動し直さない（#843）', { timeout: 5000 }, async () => {
+  const pane = createFakePane({ status: 'passthrough' });
+  const timers = [];
+  scheduleLaunchCommand({
+    ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
+    setTimer: (callback) => { timers.push(callback); },
+    waitForEarlyExit: async () => true,
+    waitForSends: () => new Promise(() => {}),
+    relaunchWaitLimitMs: 30,
+  });
+  timers.shift()();
+  await turn();
+  await timers.shift()();
+  assert.deepEqual(pane.written, ['agent\r']);
 });

@@ -286,13 +286,15 @@ function startPaneReplay(id, pane, { panes, outputReplay, whenLaunchDone }) {
  * @param {number} [options.pollMs] 確かめる間隔
  * @returns {Promise<boolean>} 復元が終われば true。上限を過ぎた・ペインが使えなくなった場合は false
  */
-async function waitForPaneReplay(pane, { timeoutMs, isAlive, pollMs = 100 }) {
-  const endsAt = performance.now() + timeoutMs;
+async function waitForPaneReplay(pane, { timeoutMs, isAlive, pollMs = 100, now = () => performance.now(), setTimer = setTimeout }) {
+  const endsAt = now() + timeoutMs;
   while (isAlive() && pane.replay) {
-    if (performance.now() >= endsAt) return false;
-    await new Promise((resolve) => { setTimeout(resolve, pollMs); });
+    const remaining = endsAt - now();
+    if (remaining <= 0) return false;
+    await new Promise((resolve) => { setTimer(resolve, Math.min(pollMs, remaining)); });
   }
-  return isAlive();
+  // 最後の待ちの間に期限を過ぎて終わった復元は、成功にしない。
+  return isAlive() && now() < endsAt;
 }
 
 module.exports = {

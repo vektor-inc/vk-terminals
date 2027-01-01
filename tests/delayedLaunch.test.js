@@ -174,8 +174,7 @@ test('初回遅延起動のprepare待ち中にrestartしても世代2監視を�
   timers.fire();
   const restartToken = store.initialize('1', 2);
   resolveBaseline(processes);
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(pane.written, []);
   assert.deepEqual(discarded, ['discard']);
   assert.equal(store.isCurrent('1', 2, restartToken), true);

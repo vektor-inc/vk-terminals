@@ -461,7 +461,8 @@ test('readyと前景group切替後に両世代の裏作業を検知し終了時�
     const token = store.initialize('pane', generation);
     const prepared = await store.prepare('pane', generation, token, 10, 'claude', '/bin/zsh');
     assert.equal(prepared.status, 'ready');
-    assert.equal(timers[0].delay, DEFAULT_SHELL_READY_TIMEOUT_MS);
+    // 準備の期限までの残り時間。
+    assert.ok(timers[0].delay <= DEFAULT_SHELL_READY_TIMEOUT_MS && timers[0].delay > DEFAULT_SHELL_READY_TIMEOUT_MS - 1000);
     const marker = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
     store.filterOutput('pane', `${READY_MARKER_PREFIX}${marker}:ok\x07`);
     assert.equal(await prepared.ready, 'ok');

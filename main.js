@@ -3422,6 +3422,17 @@ function whenPaneLaunchDone(id, ptyProcess) {
 }
 
 /**
+ * ペインが画面の復元中なら、終わりを待つ Promise（PANE_REPLAY_WAIT_MS で終われば true）。復元中でなければ null。
+ *
+ * @param {string} id ペイン番号
+ * @param {object|undefined} ptyProcess ペインの端末
+ */
+function whenPaneReplayed(id, ptyProcess) {
+  if (!ptyProcess?.replay) return null;
+  return waitForPaneReplay(ptyProcess, { timeoutMs: PANE_REPLAY_WAIT_MS, isAlive: () => ptys.get(id) === ptyProcess });
+}
+
+/**
  * 保持役を使わないペインの、覚えておいた出力を新しい画面へ流し、以後の出力を画面へ送る状態へ戻す。
  * 流したあとに画面の行列数へ合わせ、AI の画面を描き直させる。
  *
@@ -4273,7 +4284,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         return { ...run, launched: () => run.launched(resolvedEngine, isLaunchCurrent) };
       },
       getUserInputRevision: () => userInputRevisions.get(id),
-      waitForReplay: () => (ptyProcess.replay ? waitForPaneReplay(ptyProcess, { timeoutMs: PANE_REPLAY_WAIT_MS, isAlive: () => ptys.get(id) === ptyProcess }) : null),
+      waitForReplay: () => whenPaneReplayed(id, ptyProcess),
       waitForSends: () => externalSends.whenDone(id),
       log: (message) => console.error(`${LOG_PREFIX} ${message}`),
       // 起動試行のときだけ上書きする（ガイド用ペインとは同時に使わない）。
@@ -4783,6 +4794,7 @@ function startResidents() {
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
+    waitForReplay: id => whenPaneReplayed(id, ptys.get(id)),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
     restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal, { clearInput = false } = {}) => {
       let previous;

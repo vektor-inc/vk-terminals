@@ -87,7 +87,7 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, pendingStop: token => state.ledger.pending().find(([, owner]) => owner === token)?.[0] || null, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal, ownerToken } = {}) => {
+    getStartupDir: () => state.startupDir || directory, waitForReplay: id => state.waitForReplay?.(id), restart, pendingStop: token => state.ledger.pending().find(([, owner]) => owner === token)?.[0] || null, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal, ownerToken } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
       if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal, onSignal, ownerToken });
       await state.onStopPane?.();
@@ -3106,6 +3106,41 @@ test('#843: 画面の復元が終わらない回は、常駐の旧 AI を終了�
   pane.replay = null;
   await assertSwitched(w, original);
 });
+
+// 本体が常駐アダプターへ渡す復元の待ちを、そのまま動かす。
+function wireMainReplayWait(w, waitMs = 30) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const from = source.indexOf('function whenPaneReplayed');
+  const context = vm.createContext({ ptys: w.panes, PANE_REPLAY_WAIT_MS: waitMs, waitForPaneReplay: require('../utils/windowLifecycle').waitForPaneReplay });
+  vm.runInContext(source.slice(from, source.indexOf('\n}\n', from) + 2), context);
+  w.state.waitForReplay = vm.runInContext(`(${source.match(/^ *waitForReplay: (id => .*),$/m)[1]})`, context);
+}
+
+test('#843: 画面の復元が終わらない回は、控えた配下への指示も送らず、失敗に数えない', async t => {
+  const w = world(t);
+  await boot(w);
+  wireMainReplayWait(w);
+  const stops = [];
+  w.state.mainConfirmStopped = async id => { stops.push(id); };
+  const pane = w.panes.get('5');
+  pane.replay = { phase: 'capturing' };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual([stops, w.state.written.length, w.view().failures], [[], 1, 0]);
+  pane.replay = null;
+  await w.runtime.tick();
+  assert.deepEqual([stops, w.state.written.length], [['5'], 2]);
+});
+
+for (const [signaled, code] of [[true, 'pre-stop-failed'], [false, 'guard-deferred']]) {
+  test(`#843: 起動し直しが見送りになっても、控えた配下へ指示を${signaled ? '送った回は見送りにせず起動できなかった扱いにする' : '送っていない回は見送る'}`, async t => {
+    const w = world(t);
+    await boot(w);
+    w.state.mainConfirmStopped = async (id, { beforeSignal }) => { if (signaled) beforeSignal(); };
+    w.state.mainRestart = async () => 'deferred';
+    await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+    assert.deepEqual(w.state.deferred.map(args => args[4]), [code]);
+  });
+}
 
 const handoffState = w => [stored(w).handoffNotice, stored(w).handoffFailures];
 const unhandled = [undefined, undefined];

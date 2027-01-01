@@ -318,10 +318,15 @@ function createAgentLifecycleStore(options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? 500;
   const fastPollIntervalMs = options.pollIntervalMs ?? 100;
   const now = options.now || Date.now;
+  // 準備の期限は、壁時計の補正の影響を受けない単調時計で測る。
+  const monotonicNow = options.now || (() => performance.now());
   const acquisitionTimeoutMs = options.acquisitionTimeoutMs ?? DEFAULT_ACQUISITION_TIMEOUT_MS;
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
   const setTimer = options.setTimer || setTimeout;
   const clearTimer = options.clearTimer || clearTimeout;
+  // 照会を残り時間で打ち切るタイマー。監視や合図待ちのタイマーとは分けて差し替える。
+  const setCutoffTimer = options.setCutoffTimer || setTimeout;
+  const clearCutoffTimer = options.clearCutoffTimer || clearTimeout;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const states = new Map();
   // ペインへ書いたが、シェルが読んだと確かめられていない行（準備コマンド・移動の行。issue #843）。
@@ -415,22 +420,29 @@ function createAgentLifecycleStore(options = {}) {
     clearTimer(waiter.timer);
     waiter.resolve(started);
   };
-  // 準備の合図の待ちを 1 度だけ解決する。
+  // 準備の残り時間と、期限切れか。
+  const readyRemainingMs = (entry) => Math.max(0, entry.expiresAt - monotonicNow());
+  const isReadyExpired = (entry) => monotonicNow() >= entry.expiresAt;
+  // 準備の合図の待ちを 1 度だけ解決し、確定した値を返す。期限の後に届いた合図は、時間切れとして扱う。
   const settleReady = (entry, result) => {
     stopShellSwitchCheck(entry);
     const resolve = entry.readyResolve;
     entry.readyResolve = null;
-    if (resolve) resolve(result);
+    const arrived = result === SHELL_READY.OK || result === SHELL_READY.FAILED;
+    const settled = arrived && isReadyExpired(entry) ? SHELL_READY.TIMEOUT : result;
+    if (resolve) resolve(settled);
+    return settled;
   };
   // PTY の PID で動いているプログラム。調べられなければ null。
   const findShellProcess = async (pid) => {
     if (platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null;
     try { return await getShellProcess(pid); } catch (_error) { return null; }
   };
-  // promise の結果を ms まで待つ。過ぎたら null。promise は失敗しないものを渡す。
+  // promise の結果を ms まで待つ。過ぎた・失敗した場合は null。
   const resolveWithin = (promise, ms) => new Promise((resolve) => {
-    const timer = setTimer(() => resolve(null), ms);
-    promise.then((value) => { clearTimer(timer); resolve(value); });
+    const timer = setCutoffTimer(() => resolve(null), ms);
+    const finish = (value) => { clearCutoffTimer(timer); resolve(value); };
+    promise.then(finish, () => finish(null));
   });
   // 名前が、準備の対象（shellPath）と違うシェルのものか。
   const isSwitchedShell = (name, shellPath) => Boolean(name) && name !== pathBasename(shellPath) && isShellName(name);
@@ -451,10 +463,16 @@ function createAgentLifecycleStore(options = {}) {
     const isWaiting = () => entry.switchCheck === check && entry.readyResolve === resolve && isCurrent() &&
       unreadLines.get(id) === unread && !unread.typed && canWrite();
     let seen = null;
+    // 準備のタイマーより先に照会が戻っても、期限の後は書かずに時間切れにする。
+    const expire = () => {
+      settleReady(entry, SHELL_READY.TIMEOUT);
+      finishAcquisition(id, entry);
+    };
     const inspect = async () => {
       entry.switchTimer = null;
-      const found = await findShellProcess(shellPid);
+      const found = await resolveWithin(findShellProcess(shellPid), readyRemainingMs(entry));
       if (!isWaiting()) return;
+      if (isReadyExpired(entry)) { expire(); return; }
       const name = isSwitchedShell(found?.name, shellPath) ? found.name : null;
       // 起動設定が別のプログラムを前景で動かしている間は書かない。
       if (!name || name !== seen || !found.foreground) {
@@ -606,33 +624,37 @@ function createAgentLifecycleStore(options = {}) {
       // 起動直後に終了した AI を同じ世代で起動し直す場合（issue #621）も、追跡を最初からやり直す。
       stop(entry);
       Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
-      // プロセス一覧は直接 await する。非同期の関数を 1 段挟むと、起動の取り消しの完了通知が遅れる。
+      // この準備の絶対期限。一覧・照会・未読の待ち・準備の合図の待ちは、すべてこの残り時間で打ち切る。
+      entry.expiresAt = monotonicNow() + readyTimeoutMs;
       const canReadTable = Number.isSafeInteger(shellPid) && shellPid > 0;
+      const readShellTable = () => (canReadTable ? resolveWithin(readProcesses(isCurrent), readyRemainingMs(entry)) : null);
+      const hooked = supportsPromptHook(shellPath, platform);
       let shellName = null;
       // 準備コマンドを書く前のプロセス一覧。シェルの名前と、起動前の一覧の両方に使う。undefined は未取得か、古くて取り直すもの。
       let processes;
       if (checkShell && platform !== 'win32') {
-        const startedAt = now();
-        const remainingMs = () => readyTimeoutMs - (now() - startedAt);
-        processes = null;
-        if (canReadTable) {
-          try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
+        let found;
+        // 合図に未対応のシェルは一覧を使わないため、PID 1 つの照会にする（一覧の順番待ちで起動を遅らせない）。
+        if (hooked) {
+          processes = await readShellTable();
+          const row = processes?.get(shellPid);
+          found = row?.ucomm ? { name: row.ucomm, foreground: row.pgid === row.tpgid } : null;
+        } else {
+          found = await resolveWithin(findShellProcess(shellPid), readyRemainingMs(entry));
         }
-        const row = processes?.get(shellPid);
-        let found = row?.ucomm ? { name: row.ucomm, foreground: row.pgid === row.tpgid } : null;
         // 別のシェルに切り替わっていれば、そのシェルが端末の前景に来てから書く。
         let waited = false;
         for (;;) {
           if (!isCurrent() || !canWrite()) return { status: 'cancelled' };
-          // 待った後は、前景かどうかより先に期限を確かめる。
-          if (waited && remainingMs() <= 0) return { status: 'not-ready' };
-          if (!isSwitchedShell(found?.name, shellPath)) break;
-          dropSwitchedSetup(id, found.name);
-          if (found.foreground) break;
+          const switched = isSwitchedShell(found?.name, shellPath);
+          if (switched) dropSwitchedSetup(id, found.name);
+          // 結果が期限の後に届いたら、前景でも使わない。
+          if (isReadyExpired(entry)) return { status: 'not-ready' };
+          if (!switched || found.foreground) break;
           waited = true;
-          if (remainingMs() > 0) await new Promise((resolve) => { setTimer(resolve, Math.min(SHELL_SWITCH_CONFIRM_MS, remainingMs())); });
+          await new Promise((resolve) => { setTimer(resolve, Math.min(SHELL_SWITCH_CONFIRM_MS, readyRemainingMs(entry))); });
           // 照会に失敗した回は、直前に分かった状態のまま扱う。
-          if (remainingMs() > 0) found = await resolveWithin(findShellProcess(shellPid), remainingMs()) || found;
+          if (!isReadyExpired(entry)) found = await resolveWithin(findShellProcess(shellPid), readyRemainingMs(entry)) || found;
         }
         shellName = found?.name ?? null;
         // 待つ間にプロセスが入れ替わりうる。
@@ -640,18 +662,16 @@ function createAgentLifecycleStore(options = {}) {
       }
       // プロンプトフックに未対応のシェルと、別のシェルに切り替わっている場合は、そのまま起動コマンドを送る。
       // 切り替わっている場合は、前の未読の行があっても待たない。
-      if (!supportsPromptHook(shellPath, platform) || isSwitchedShell(shellName, shellPath)) {
+      if (!hooked || isSwitchedShell(shellName, shellPath)) {
         return { status: 'passthrough', command, ...(shellName ? { shellName } : {}) };
       }
-      // 前に書いた行が未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待ち、待った分は準備待ちの上限から引く。
-      let waitedMs = 0;
+      // 前に書いた行が未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待つ。
       const unread = unreadLines.get(id);
       if (unread) {
-        const startedAt = now();
         let finish;
         const read = new Promise((resolve) => { finish = resolve; });
         entry.readyResolve = finish;
-        entry.readyTimer = setTimer(() => settleReady(entry, SHELL_READY.TIMEOUT), readyTimeoutMs);
+        entry.readyTimer = setTimer(() => settleReady(entry, SHELL_READY.TIMEOUT), readyRemainingMs(entry));
         const settleRead = () => { if (entry.readyResolve === finish) settleReady(entry, SHELL_READY.OK); };
         unread.read.then(settleRead);
         // 未読の行のあとに Ctrl+C が通り、その後の入力が無ければ、入力行は空になっている。短い行を送り、
@@ -665,19 +685,15 @@ function createAgentLifecycleStore(options = {}) {
         if (!isCurrent() || outcome === SHELL_READY.CANCELLED) return { status: 'cancelled' };
         clearTimer(entry.readyTimer);
         entry.readyTimer = null;
-        if (outcome !== SHELL_READY.OK) return { status: 'not-ready', reason: 'unread' };
-        waitedMs = now() - startedAt;
+        // 読まれた合図が期限の後に届いた場合は、未読を理由にしない。
+        if (outcome !== SHELL_READY.OK) return { status: 'not-ready', ...(unreadLines.get(id) === unread ? { reason: 'unread' } : {}) };
         // 待つ間にプロセスが入れ替わりうる。
         processes = undefined;
       }
       // プロセス一覧を取れないときも、準備の合図は待つ。AI の生死は追跡できないため「不明」になる。
-      if (processes === undefined) {
-        processes = null;
-        if (canReadTable) {
-          try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
-        }
-      }
+      if (processes === undefined) processes = await readShellTable();
       if (!isCurrent()) return { status: 'cancelled' };
+      if (isReadyExpired(entry)) return { status: 'not-ready' };
       const shell = processes?.get(shellPid);
       if (shell) {
         entry.shellLstart = shell.lstart;
@@ -693,7 +709,7 @@ function createAgentLifecycleStore(options = {}) {
         // stop の「取り消し」より先に、時間切れとして解決する。
         settleReady(entry, SHELL_READY.TIMEOUT);
         finishAcquisition(id, entry);
-      }, Math.max(0, readyTimeoutMs - waitedMs));
+      }, readyRemainingMs(entry));
       const cleanupCommand = pathBasename(shellPath) === 'bash'
         ? `type vk_agent_cleanup_${hookMarker} >/dev/null 2>&1 && vk_agent_cleanup_${hookMarker}`
         : null;
@@ -932,10 +948,10 @@ function createAgentLifecycleStore(options = {}) {
       if (entry.marker && (visible.includes(readyOk) || visible.includes(readyFail))) {
         const ok = visible.includes(readyOk);
         visible = visible.replaceAll(readyOk, '').replaceAll(readyFail, '');
-        settleReady(entry, ok ? SHELL_READY.OK : SHELL_READY.FAILED);
+        const settled = settleReady(entry, ok ? SHELL_READY.OK : SHELL_READY.FAILED);
         if (entry.readyTimer) clearTimer(entry.readyTimer);
         entry.readyTimer = null;
-        if (!ok) {
+        if (!ok || settled === SHELL_READY.TIMEOUT) {
           finishAcquisition(id, entry);
         }
       }

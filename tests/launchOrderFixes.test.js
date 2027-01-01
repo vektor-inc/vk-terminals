@@ -85,9 +85,10 @@ test('起動コマンドを書いた直後の最初の出力に信頼確認が�
     command: 'agent',
     store: {
       cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true, waitForStart: async () => true,
+      hasCompleted: () => false,
       prepare: async (id, generation, token, pid, command) => ({
         status: 'ready', command, setupCommand: 'setup', ready: Promise.resolve('ok'),
-        prepareMove: () => ({ line: 'move', moved: new Promise((resolve) => { resolveMove = resolve; }), markWritten() {} }),
+        prepareMove: () => ({ line: 'move', result: new Promise((resolve) => { resolveMove = resolve; }), promptReady: Promise.resolve('ok'), markWritten() {} }),
       }),
     },
   }, { changeDirectory: "cd -- '/work'", overrides: { attachTrustAutoResponder } });
@@ -406,3 +407,94 @@ test('起動回の入力の押さえは、移動の行を書いた後も続く',
   await run.ready();
   assert.equal(run.runs.isReserved(run.shell), true);
 });
+
+// ─── 終了の合図と、移動後のプロンプトの待ち ───
+
+for (const [name, completeWhileReading] of [['確かめる前', false], ['プロセス一覧の取得中', true]]) {
+  test(`終了の合図を${name}に受け取ったら、古いプロセス表で前景と判断しない`, async () => {
+    const lstart = 'Fri Dec 18 09:00:01 2026';
+    const table = parseProcessTable(`10 1 10 20 Ss Fri Dec 18 09:00:00 2026\n20 10 20 20 S+ ${lstart}\n`);
+    let hold = null;
+    const store = createAgentLifecycleStore({
+      listProcesses: () => (hold ? hold.promise : Promise.resolve(table)), setTimer: () => 0, clearTimer: () => {},
+    });
+    const token = store.initialize('1', 1);
+    const prepared = await store.prepare('1', 1, token, 10, 'agent', '/bin/zsh');
+    await store.activate('1', 1, token);
+    store.getEntry('1', 1).trackedGroups = new Map([[20, new Map([[20, table.get(20).lstart]])]]);
+    assert.equal(await store.isForeground('1', 1, token), true);
+    const marker = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
+    let release;
+    if (completeWhileReading) hold = { promise: new Promise((resolve) => { release = resolve; }) };
+    const pending = completeWhileReading ? store.isForeground('1', 1, token) : null;
+    store.filterOutput('1', `\x1b]1337;VKAgentLifecycle=${marker}\x07`);
+    release?.(table);
+    assert.equal(await (pending || store.isForeground('1', 1, token)), false);
+    assert.equal(store.hasCompleted('1', 1, token), true);
+    await store.close();
+  });
+}
+
+test('再起動した AI の終了の合図を受け取ったら、初期指示を書く直前の確認が通らない', async () => {
+  const run = createMatrixRun(loadRestart);
+  await run.start();
+  await run.stop();
+  await run.ready();
+  await run.move();
+  await run.activate();
+  await run.confirm();
+  assert.equal(run.isWatchedLaunchCurrent(), true);
+  run.emit(run.completionSignal());
+  assert.equal(run.isWatchedLaunchCurrent(), false);
+});
+
+// 移動の合図だけを先に届け、プロンプトの合図を別に届けられる状態まで進める。
+async function movedWithoutPrompt(overrides) {
+  const run = createMatrixRun(loadRestart, { overrides });
+  await run.start();
+  await run.stop();
+  await run.ready();
+  run.emit(run.moveSignal('ok').replace(run.readySignal(), ''));
+  await settle();
+  return run;
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('移動の確認の上限を過ぎてからプロンプトが表示されても起動する', async () => {
+  const run = await movedWithoutPrompt({ MOVE_CONFIRM_TIMEOUT_MS: 20 });
+  await wait(80);
+  run.emit(run.readySignal());
+  await run.activate();
+  assert.equal(run.written[2], 'agent\r');
+});
+
+// 要求の期限が無い呼び出し（常駐エージェント）でも、プロンプトの上限が効く。
+for (const [name, restartOptions] of [['期限のある再起動', undefined], ['期限の無い再起動', {}]]) {
+  test(`移動後のプロンプトが上限まで表示されなければ起動しない: ${name}`, { timeout: 5000 }, async () => {
+    let result;
+    const written = [];
+    const shell = { pid: 10, write: (data) => written.push(data) };
+    let resolveResult;
+    const restart = loadRestart({
+      shell,
+      command: 'agent',
+      store: {
+        cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true, hasCompleted: () => false,
+        prepare: async (id, generation, token, pid, command) => ({
+          status: 'ready', command, setupCommand: 'setup', ready: Promise.resolve('ok'),
+          prepareMove: () => ({ line: 'move', result: new Promise((resolve) => { resolveResult = resolve; }), promptReady: new Promise(() => {}), markWritten() {} }),
+        }),
+      },
+    }, {
+      changeDirectory: "cd -- '/work'",
+      restartOptions: restartOptions || { deadline: createDeadline(25000) },
+      overrides: { DEFAULT_SHELL_READY_TIMEOUT_MS: 30, RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
+    });
+    const running = restart().then((value) => { result = value; });
+    await settle();
+    resolveResult('ok');
+    await running;
+    assert.equal(result, 'shell-not-ready');
+    assert.deepEqual(written, ['setup\r', 'move\r']);
+  });
+}

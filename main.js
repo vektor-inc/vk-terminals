@@ -298,6 +298,7 @@ const {
   mergeAgentLifecycleStates,
   listProcessTable,
   SHELL_READY,
+  DEFAULT_SHELL_READY_TIMEOUT_MS,
 } = require('./utils/agentLifecycle');
 // 最初のペインで起動する AI エンジン・モデルの設定解決（issue #419）と、
 // ペインのシェルへ渡す環境変数（Volta の bin を PATH へ補う）の組み立て。
@@ -5235,6 +5236,7 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
     prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); } }),
     waitForStart: launch => agentLifecycles.waitForStart(termId, launch.generation, launch.launchToken, AGENT_START_CONFIRM_TIMEOUT_MS),
     isForeground: launch => agentLifecycles.isForeground(termId, launch.generation, launch.launchToken),
+    hasCompleted: launch => agentLifecycles.hasCompleted(termId, launch.generation, launch.launchToken),
     // 任意。起動コマンドを書く直前に呼ぶ。以後は起動した可能性があるため、呼び出し側は起動用の資材を残す。
     ...(hooks.onLaunchAttempt ? { onLaunchAttempt: hooks.onLaunchAttempt } : {}),
     afterStop: () => hooks.afterStop ? hooks.afterStop() : true,
@@ -5395,11 +5397,17 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
         const move = prepared.prepareMove(changeDirectoryCommand, { hooked: readiness === SHELL_READY.OK });
         ptyProcess.write(`${move.line}\r`);
         move.markWritten();
-        const answered = Promise.race([move.moved, run.interrupted.then(() => 'user-input')]);
-        const moved = await deadline.race(createDeadline(MOVE_CONFIRM_TIMEOUT_MS).race(answered, 'timeout'), 'timeout');
+        // 移動の結果と、移動後のプロンプト表示は、別々の上限で待つ。どちらも要求の期限を超えない。
+        const waitForMove = (signal, limit) => deadline.race(
+          createDeadline(limit).race(Promise.race([signal, run.interrupted.then(() => 'user-input')]), 'timeout'), 'timeout');
+        const moved = await waitForMove(move.result, MOVE_CONFIRM_TIMEOUT_MS);
         if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
         if (!isLaunchStillCurrent()) return false;
         if (moved !== 'ok') return moved === 'failed' ? RESTART_MOVE_FAILED : RESTART_MOVE_UNCONFIRMED;
+        const prompted = await waitForMove(move.promptReady, DEFAULT_SHELL_READY_TIMEOUT_MS);
+        if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
+        if (!isLaunchStillCurrent()) return false;
+        if (prompted !== 'ok') return RESTART_SHELL_NOT_READY;
       }
       if (readiness === SHELL_READY.OK) await deadline.race(lifecycleLaunch.activate(launch), false);
       if (!isLaunchStillCurrent()) {
@@ -5410,7 +5418,8 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     }
     // 期限を過ぎて応答したあとに、起動コマンドを書かない。
     if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-    const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch);
+    // 初期指示を書く直前にも、この起動が終了していないことを確かめる。
+    const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch) && !lifecycleLaunch.hasCompleted(launch);
     if (prepared.status === 'ready') run.observe();
     // 合図に未対応のシェルには、移動と起動を続けて送る。
     else if (changeDirectoryCommand !== null) ptyProcess.write(`${changeDirectoryCommand}\r`);

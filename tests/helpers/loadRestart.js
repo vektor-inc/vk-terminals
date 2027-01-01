@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { SHELL_READY } = require('../../utils/agentLifecycle');
+const { SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS } = require('../../utils/agentLifecycle');
 
 // main.js の再起動の処理を、そのままの形で取り出して動かす。
 function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptions, shellPath = '/bin/zsh' } = {}) {
@@ -11,7 +11,7 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
   const end = source.indexOf('// ─── HTTP API', start);
   let generation = 1;
   const context = vm.createContext({
-    agentLifecycles: zsh.store, SHELL_READY,
+    agentLifecycles: zsh.store, SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS,
     supportsPromptHook: require('../../utils/agentLifecycle').supportsPromptHook,
     externalSends: require('../../utils/externalSendTracker').createExternalSendTracker(),
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',

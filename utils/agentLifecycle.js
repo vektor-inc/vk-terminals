@@ -295,7 +295,12 @@ function createAgentLifecycleStore(options = {}) {
   const outputBuffers = new Map();
   // ペインごとの、作業フォルダの移動の合図の待ち。
   const moves = new Map();
-  const dropMove = (id) => { moves.get(id)?.resolve('cancelled'); moves.delete(id); };
+  const dropMove = (id) => {
+    const move = moves.get(id);
+    move?.resolve('cancelled');
+    move?.resolvePrompt('cancelled');
+    moves.delete(id);
+  };
   // 書いた行を、読まれた合図（signals のどれか）が届くまで未読として覚える。
   const trackUnreadLine = (id, signals) => {
     let resolve;
@@ -566,17 +571,20 @@ function createAgentLifecycleStore(options = {}) {
         : null;
       // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の行を書かせない。
       const markSetupWritten = () => trackUnreadLine(id, readySignals(setupMarker));
-      // 移動だけの行と、その結果（'ok' / 'failed' / 'cancelled'）の合図の待ちを作る。行を書いた直後に markWritten を呼ぶ。
-      // hooked（準備の hook が設定できた）なら、同じ行で hook を掛け直し、その後のプロンプト表示まで待って 'ok' にする。
+      // 移動だけの行と、2 つの待ちを作る。行を書いた直後に markWritten を呼ぶ。
+      // result は移動の結果（'ok' / 'failed' / 'cancelled'）、promptReady は移動後に入力を読めるようになったか（'ok' / 'cancelled'）。
+      // hooked（準備の hook が設定できた）なら、同じ行で hook を掛け直し、その後のプロンプト表示で promptReady を解決する。
       const prepareMove = (changeDirectoryCommand, { hooked }) => {
         dropMove(id);
         const move = { marker: crypto.randomBytes(24).toString('hex'), succeeded: false, prompt: hooked ? readySignals(setupMarker)[0] : null };
-        const moved = new Promise((resolve) => { move.resolve = resolve; });
+        const result = new Promise((resolve) => { move.resolve = resolve; });
+        const promptReady = new Promise((resolve) => { move.resolvePrompt = resolve; });
+        if (!hooked) move.resolvePrompt('ok');
         moves.set(id, move);
         const signal = (result) => `printf %b ${markerArgument(`VKAgentLifecycleMove=${move.marker}:${result}`)}`;
         const rearm = hooked ? ` && ${buildPromptHookRearm(setupMarker, shellPath)}` : '';
         const markWritten = () => trackUnreadLine(id, ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`));
-        return { line: `${changeDirectoryCommand}${rearm} && ${signal('ok')} || ${signal('fail')}`, moved, markWritten };
+        return { line: `${changeDirectoryCommand}${rearm} && ${signal('ok')} || ${signal('fail')}`, result, promptReady, markWritten };
       };
       return { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten, prepareMove };
     },
@@ -719,7 +727,10 @@ function createAgentLifecycleStore(options = {}) {
     async isForeground(termId, generation, launchToken) {
       const id = String(termId);
       const entry = states.get(id);
-      const isCurrent = () => !closed && states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken;
+      const revision = entry?.watchRevision;
+      // 確かめている間に終了の合図を受け取った場合は、取得済みのプロセス表を使わない。
+      const isCurrent = () => !closed && states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken
+        && entry.watchRevision === revision && !entry.completionReceived;
       if (!isCurrent() || entry.cancelled || !entry.activated) return false;
       let processes;
       try { processes = await readProcesses(isCurrent); } catch (_error) { return false; }
@@ -730,6 +741,11 @@ function createAgentLifecycleStore(options = {}) {
         const found = processes.get(pid);
         return found?.pgid === shell.tpgid && isSameProcessStart(found.lstart, lstart);
       });
+    },
+    // この起動の終了の合図を受け取ったか。
+    hasCompleted(termId, generation, launchToken) {
+      const entry = states.get(String(termId));
+      return Boolean(entry && entry.generation === generation && entry.launchToken === launchToken && entry.completionReceived);
     },
     filterOutput(termId, data) {
       if (typeof data !== 'string') return data;
@@ -750,9 +766,9 @@ function createAgentLifecycleStore(options = {}) {
       if (move) {
         const [moved, failed] = moveMarkers.map((value) => visible.indexOf(value));
         if (failed >= 0 && !move.succeeded && (moved < 0 || failed < moved)) move.resolve('failed');
-        if (moved >= 0) move.succeeded = true;
+        if (moved >= 0) { move.succeeded = true; move.resolve('ok'); }
         // 掛け直した hook の合図は、移動の合図より後に届いたものだけを数える。
-        if (move.succeeded && (!move.prompt || visible.indexOf(move.prompt, Math.max(0, moved)) >= 0)) move.resolve('ok');
+        if (move.succeeded && move.prompt && visible.indexOf(move.prompt, Math.max(0, moved)) >= 0) move.resolvePrompt('ok');
       }
       if (unreadMarkers.some((value) => visible.includes(value))) {
         unreadLines.delete(id);

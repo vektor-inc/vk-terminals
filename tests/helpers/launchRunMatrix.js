@@ -34,7 +34,7 @@ function createTimers() {
   };
 }
 
-function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}) {
+function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overrides = {} } = {}) {
   const written = [];
   const clock = createTimers();
   const stopped = deferred();
@@ -56,6 +56,7 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
   const shell = { pid: SHELL_PID, write: (data) => written.push(data), onData: () => ({ dispose() {} }) };
   const events = [];
   let notices = 0;
+  let isLaunchCurrent = null;
   const deadline = createDeadline(25000, { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   const restart = loadRestart({ shell, command: 'agent', store: wrapped }, {
     changeDirectory,
@@ -68,9 +69,10 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
       paneLaunchGates: new Map([['1', {
         suspend: () => events.push('suspend'),
         observe: () => events.push('observe'),
-        launchWritten: () => events.push('written'),
+        launchWritten: (engine, isCurrent) => { events.push('written'); isLaunchCurrent = isCurrent; },
         abort: () => events.push('abort'),
       }]]),
+      ...overrides,
     },
   });
   const runs = restart.context.paneLaunchRuns;
@@ -104,6 +106,10 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
     shell,
     emit,
     notices: () => notices,
+    // 初期指示の監視へ渡した、書く直前の確認。
+    isWatchedLaunchCurrent: () => isLaunchCurrent(),
+    // 起動した AI の終了の合図。
+    completionSignal: () => `\x1b]1337;VKAgentLifecycle=${setupLine().match(/VKAgentLifecycle=([a-f0-9]+)/)[1]}\x07`,
     readySignal,
     moveSignal,
     start() {

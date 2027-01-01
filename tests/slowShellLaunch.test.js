@@ -29,10 +29,10 @@ async function waitFor(predicate, timeoutMs, name) {
   }
 }
 
-function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin/zsh', agentSeconds = 0 }) {
+function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin/zsh', agentSeconds = 0, zshrc = '' }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-slow-zsh-')));
   for (const name of ['.zshrc', '.bashrc', '.bash_profile']) {
-    fs.writeFileSync(path.join(root, name), `sleep ${startupSeconds}\nPS1='VK_PROMPT> '\n`);
+    fs.writeFileSync(path.join(root, name), `sleep ${startupSeconds}\nPS1='VK_PROMPT> '\n${zshrc}`);
   }
   const calls = path.join(root, 'calls');
   const agent = path.join(root, 'fake-ai');
@@ -159,6 +159,7 @@ function createFakePane({ status = 'ready' } = {}) {
     command: 'agent',
     store: {
       cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true, waitForStart: async () => true,
+      hasCompleted: () => false,
       prepare: async (id, generation, token, pid, command) => (status === 'ready'
         ? { status, command, setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', ready }
         : { status, command }),
@@ -476,3 +477,14 @@ for (const shellPath of ['/bin/zsh', '/bin/bash']) {
     assert.deepEqual(zsh.calls(), []);
   });
 }
+
+test('zsh: 移動先のプロンプトの処理が約 6 秒かかっても起動する（#843）', { skip, timeout: 40000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: 'precmd_functions+=(vk_slow); vk_slow() { [[ $PWD == */slow ]] && sleep 6 }\n' });
+  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+  const directory = path.join(path.dirname(zsh.command.split(' ')[0]), 'slow');
+  fs.mkdirSync(directory);
+  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${directory}'` })(), true);
+  await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+  await sleep(500);
+  assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+});

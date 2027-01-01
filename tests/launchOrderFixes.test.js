@@ -364,22 +364,6 @@ test('本文の受信が時間切れになった後の超過や完了には、�
 
 // ─── 案内 ───
 
-test('常駐エージェントのペインには、自動で起動し直す案内を出す', () => {
-  const sent = [];
-  const pane = {};
-  const context = vm.createContext({
-    ptys: new Map([['1', pane]]), outputReplay: { append() {}, isHeld: () => false },
-    win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args[2]) } },
-  });
-  vm.runInContext(slice('const LAUNCH_CANCELLED_NOTICE', '// POST /api/restart-agent 全体の期限'), context);
-  vm.runInContext(`${slice('function notifyLaunchCancelled(', '\n}\n')}\n}`, context);
-  context.notifyLaunchCancelled('1', pane, { resident: true });
-  context.notifyLaunchCancelled('1', pane);
-  assert.match(sent[0], /少し待つと自動で起動し直します。起動するまで入力しないでください。/);
-  assert.doesNotMatch(sent[0], /閉じて開き直して/);
-  assert.match(sent[1], /閉じて開き直してください。/);
-});
-
 test('常駐エージェントの再起動で入力により取りやめると、常駐向けの案内になる', async () => {
   const notices = [];
   let resolveReady;

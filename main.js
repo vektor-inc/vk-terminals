@@ -604,9 +604,12 @@ const RESTART_EXPIRED_AFTER_STOP = 'expired-after-stop';
 // AI のプロセスの確認を待つ上限。
 const AGENT_START_CONFIRM_TIMEOUT_MS = 10000;
 // 準備中の入力で AI の自動起動を取りやめたときに、ペインの表示へ出す案内。
-const LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に入力があったため、AI の自動起動を取りやめました。AI を使うには、このペインを閉じて開き直してください。';
-// 常駐エージェントのペインは閉じられず、次の周期で起動し直すため、案内を分ける。
+const LAUNCH_CANCELLED_NOTICE = command => `[VK Terminals] 起動の準備中に入力があったため、AI の自動起動を取りやめました。AI を使うには、シェルが入力できる状態になってから、残っている文字を消して ${command} と入力し、Enter キーを押してください。`;
+// 常駐エージェントは次の周期で起動し直すため、案内を分ける。
 const RESIDENT_LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に入力があったため、今回の起動を取りやめました。少し待つと自動で起動し直します。起動するまで入力しないでください。';
+// 画面の隅に出す案内。ペインや常駐エージェントを示す接頭辞は、画面側で付ける。
+const LAUNCH_CANCELLED_TOAST = command => `起動の準備中に入力があったため、AI の自動起動を取りやめました。そのペインで AI を使うには、シェルが入力できる状態になってから、残っている文字を消して ${command} と入力し、Enter キーを押してください。自動起動で渡す予定だった指示や指定は反映されません。`;
+const RESIDENT_LAUNCH_CANCELLED_TOAST = '起動の準備中に入力があったため、今回の起動を取りやめました。自動で起動し直します。AI の画面が表示されるまで、このエージェントには入力しないでください。';
 // POST /api/restart-agent 全体の期限。VK Orchestrator が応答を打ち切る 30 秒より短くする（issue #843）。
 const RESTART_AGENT_DEADLINE_MS = 25000;
 // 動いている AI を止めてよい残り時間の下限（停止・準備の確認・起動コマンドの書き込みに使う分）。
@@ -3274,13 +3277,17 @@ ipcMain.handle('clipboard:write-text', async (_event, text) => {
   }
 });
 
-// ペインの表示にだけ 1 行出す。PTY へは書かず、合図・初期指示・信頼確認の監視にも渡さない。
-function notifyLaunchCancelled(id, ptyProcess, { resident = false } = {}) {
+// ペインの表示に 1 行出し、画面の隅の案内も送る。PTY へは書かず、合図・初期指示・信頼確認の監視にも渡さない。
+function notifyLaunchCancelled(id, ptyProcess, { resident = false, engine } = {}) {
   if (ptys.get(id) !== ptyProcess) return;
-  const text = `\r\n${resident ? RESIDENT_LAUNCH_CANCELLED_NOTICE : LAUNCH_CANCELLED_NOTICE}\r\n`;
+  const command = engine === 'codex' ? 'codex' : 'claude';
+  const text = `\r\n${resident ? RESIDENT_LAUNCH_CANCELLED_NOTICE : LAUNCH_CANCELLED_NOTICE(command)}\r\n`;
   if (!ptyProcess.isTmuxPane) outputReplay.append(id, text);
+  if (!win || win.isDestroyed()) return;
+  // ペインの中の 1 行は再描画やペインの作り直しで消えるため、画面の復元中でも画面の隅の案内は送る。
+  win.webContents.send('terminal:launch-cancelled', id, { resident, message: resident ? RESIDENT_LAUNCH_CANCELLED_TOAST : LAUNCH_CANCELLED_TOAST(command) });
   if (outputReplay.isHeld(id)) return;
-  if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, text, null);
+  win.webContents.send('terminal:data', id, text, null);
 }
 
 // 新規作成と再接続で、入力・出力・終了時の管理を同じ経路へ登録する。
@@ -4310,7 +4317,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         // 合図に未対応のシェルでは入力を押さえず、送信もキー入力もそのまま通す。
         const run = paneLaunchRuns.begin(ptyProcess, paneLaunchGates.get(id), {
           reserve: supportsPromptHook(shell),
-          onCancelled: () => notifyLaunchCancelled(id, ptyProcess),
+          onCancelled: () => notifyLaunchCancelled(id, ptyProcess, { engine: resolvedEngine }),
         });
         // 初期指示と信頼確認への Enter は、この起動が終了していない間だけ書く。
         const isLaunchCurrent = () => agentLifecycles.isCurrent(id, 1, initialLaunchToken) && !agentLifecycles.hasCompleted(id, 1, initialLaunchToken);
@@ -5356,7 +5363,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     lifecycleLaunch.cancelPending();
     run = paneLaunchRuns.begin(ptyProcess, paneLaunchGates.get(request.termId), {
       reserve: reservable,
-      onCancelled: () => notifyLaunchCancelled(request.termId, ptyProcess, { resident: Boolean(launchOptions.residentCommand) }),
+      onCancelled: () => notifyLaunchCancelled(request.termId, ptyProcess, { resident: Boolean(launchOptions.residentCommand), engine: request.engine }),
     });
   };
   const guard = lifecycleLaunch.beforeStop ? willSignal => {

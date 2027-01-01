@@ -121,25 +121,108 @@ test('入力で取りやめた通知は、起動回につき 1 回だけ出す',
   assert.equal(notices, 1);
 });
 
-test('取りやめの案内は、PTY や監視を通さずに画面の表示だけへ流す', () => {
+// main.js の案内の定数と通知の関数を取り出し、送った内容と出力の控えを集める。
+function loadCancelNotice({ held = false, isTmuxPane = false, destroyed = false, noWindow = false } = {}) {
   const from = mainSource.indexOf('const LAUNCH_CANCELLED_NOTICE');
   const notice = mainSource.slice(from, mainSource.indexOf('// POST /api/restart-agent 全体の期限', from));
   const start = mainSource.indexOf('function notifyLaunchCancelled(');
   const body = mainSource.slice(start, mainSource.indexOf('\n}\n', start) + 2);
   const sent = [];
   const replay = [];
-  const pane = { write: () => assert.fail('PTY へ書かない') };
+  const pane = { isTmuxPane, write: () => assert.fail('PTY へ書かない') };
   const context = vm.createContext({
-    ptys: new Map([['1', pane]]),
-    outputReplay: { append: (id, data) => replay.push(data), isHeld: () => false },
-    win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
+    ptys: new Map([['3', pane]]),
+    outputReplay: { append: (id, data) => replay.push(data), isHeld: () => held },
+    win: noWindow ? null : {
+      isDestroyed: () => destroyed,
+      webContents: { send: (...args) => { assert.equal(destroyed, false); sent.push(args); } },
+    },
   });
   vm.runInContext(`${notice}\n${body}`, context);
-  context.notifyLaunchCancelled('1', pane);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0][0], 'terminal:data');
-  assert.match(sent[0][2], /AI の自動起動を取りやめました/);
-  assert.deepEqual(replay, [sent[0][2]]);
+  return { sent, replay, notify: (options) => context.notifyLaunchCancelled('3', pane, options) };
+}
+
+test('取りやめの案内は、PTY や監視を通さずに画面へ流す', () => {
+  const { sent, replay, notify } = loadCancelNotice();
+  notify({ engine: 'claude' });
+  assert.deepEqual(sent.map(args => args[0]), ['terminal:launch-cancelled', 'terminal:data']);
+  assert.equal(sent[1][2], '\r\n[VK Terminals] 起動の準備中に入力があったため、AI の自動起動を取りやめました。AI を使うには、シェルが入力できる状態になってから、残っている文字を消して claude と入力し、Enter キーを押してください。\r\n');
+  assert.equal(sent[0][2].resident, false);
+  assert.equal(sent[0][2].message, '起動の準備中に入力があったため、AI の自動起動を取りやめました。そのペインで AI を使うには、シェルが入力できる状態になってから、残っている文字を消して claude と入力し、Enter キーを押してください。自動起動で渡す予定だった指示や指定は反映されません。');
+  assert.deepEqual(replay, [sent[1][2]]);
+});
+
+test('取りやめの案内のコマンド名は、起動する予定だったエンジンに合わせる', () => {
+  for (const [engine, command] of [['codex', 'codex'], ['claude', 'claude'], [undefined, 'claude']]) {
+    const { sent, notify } = loadCancelNotice();
+    notify({ engine });
+    assert.match(sent[0][2].message, new RegExp(`残っている文字を消して ${command} と入力し`));
+    assert.match(sent[1][2], new RegExp(`残っている文字を消して ${command} と入力し`));
+  }
+  // 呼び出し元は、起動コマンドを組み立てるのと同じエンジンを渡す。
+  assert.match(mainSource, /notifyLaunchCancelled\(id, ptyProcess, \{ engine: resolvedEngine \}\)/);
+  assert.match(mainSource, /resident: Boolean\(launchOptions\.residentCommand\), engine: request\.engine \}\)/);
+});
+
+test('常駐エージェントの取りやめの案内は、自動で起動し直すことを伝える', () => {
+  const { sent, notify } = loadCancelNotice();
+  notify({ resident: true, engine: 'codex' });
+  assert.equal(sent[0][2].resident, true);
+  assert.equal(sent[0][2].message, '起動の準備中に入力があったため、今回の起動を取りやめました。自動で起動し直します。AI の画面が表示されるまで、このエージェントには入力しないでください。');
+  assert.match(sent[1][2], /少し待つと自動で起動し直します/);
+});
+
+test('画面の復元中や保持役のペインでも、画面の隅の案内は送る', () => {
+  for (const isTmuxPane of [false, true]) {
+    const { sent, replay, notify } = loadCancelNotice({ held: true, isTmuxPane });
+    notify({ engine: 'claude' });
+    assert.deepEqual(sent.map(args => args[0]), ['terminal:launch-cancelled']);
+    assert.equal(replay.length, isTmuxPane ? 0 : 1);
+  }
+});
+
+test('ウィンドウが無いときの取りやめは、何も送らず例外も出さない', () => {
+  for (const options of [{ noWindow: true }, { destroyed: true }]) {
+    const { sent, notify } = loadCancelNotice(options);
+    assert.doesNotThrow(() => notify({ engine: 'claude' }));
+    assert.deepEqual(sent, []);
+  }
+});
+
+const appSource = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+
+// 画面側の受信処理を取り出し、トーストの呼び出しを集める。
+function loadCancelToast(definitions) {
+  const start = appSource.indexOf("VKIpc.on('terminal:launch-cancelled'");
+  const body = appSource.slice(start, appSource.indexOf('\n});\n', start) + 4);
+  const calls = [];
+  let receive;
+  vm.runInNewContext(body, {
+    VKIpc: { on: (channel, handler) => { receive = handler; } },
+    getPaneIdBadgeLabel: require('../renderer/paneIdBadge').getPaneIdBadgeLabel,
+    residentSidebar: definitions && { definitionForTermId: id => definitions[id] || null },
+    showGenericToast: (...args) => calls.push(JSON.parse(JSON.stringify(args))),
+  });
+  return { calls, receive };
+}
+
+test('画面の隅の案内は、ペインの番号か常駐エージェントの名前を添え、閉じるまで残す', () => {
+  const options = ['default', { persistent: true, key: 'launch-cancelled' }];
+  const named = loadCancelToast({ 7: { name: '<b>見張り</b>' } });
+  named.receive('3', { resident: false, message: '本文' });
+  named.receive('7', { resident: true, message: '本文' });
+  named.receive('8', { resident: true, message: '本文' });
+  assert.deepEqual(named.calls, [
+    ['ペイン 3：本文', ...options],
+    ['常駐エージェント「<b>見張り</b>」：本文', ...options],
+    ['常駐エージェント：本文', ...options],
+  ]);
+  const without = loadCancelToast(null);
+  without.receive('7', { resident: true, message: '本文' });
+  assert.deepEqual(without.calls, [['常駐エージェント：本文', ...options]]);
+  // 名前は HTML として解釈させない。
+  assert.match(appSource, /messageEl\.textContent = text;/);
+  assert.match(fs.readFileSync(require.resolve('../preload.js'), 'utf8'), /'terminal:launch-cancelled',/);
 });
 
 test('初回起動は、合図が来なくても利用者の入力があった時点で取りやめる', async () => {

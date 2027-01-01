@@ -78,6 +78,54 @@ async function waitForCalls(capturePath, expected, timeoutMs = 10_000) {
   throw new Error(`fake executable was not called ${expected} time(s)`);
 }
 
+// 起動の準備中の入力で取りやめた案内が、main から画面の隅まで届くことを確かめる（issue #843）。
+test('起動の準備中に入力すると、取りやめの案内を閉じるまで画面の隅に出す', async () => {
+  test.skip(process.platform === 'win32', '準備の合図に対応するシェルが無い');
+  const port = await getFreePort();
+  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-slow-shell-'));
+  // 起動に時間のかかる bash。名前が bash のため、準備の合図に対応するシェルとして扱われる。
+  const slowShell = path.join(fixtureRoot, 'bash');
+  fs.writeFileSync(slowShell, '#!/bin/sh\nsleep 8\nexec /bin/bash "$@"\n', { mode: 0o755 });
+  // 取りやめに失敗しても実物の Codex を起動しないように、偽 codex を PATH の先頭へ置く。
+  const fakeCodex = createFakeExecutable(fixtureRoot, 'codex', 'VK_TERMINALS_E2E_CODEX_CAPTURE');
+  let launched;
+  try {
+    launched = await launchAppAndWait({
+      port,
+      prefix: 'vk-terminals-e2e-slow-shell-app-',
+      env: {
+        SHELL: slowShell,
+        PATH: `${fakeCodex.binDir}${path.delimiter}${process.env.PATH || ''}`,
+        VK_TERMINALS_E2E_CODEX_CAPTURE: fakeCodex.capturePath,
+      },
+    });
+    const { win } = launched;
+    await waitForPaneCount(port, 1);
+    const created = await postNewPane(port, { engine: 'codex', noClaude: false });
+    expect(created.status).toBe(200);
+    const { termId } = created.body;
+
+    // 起動の準備が始まってから、起動コマンドが書かれる前に、新しいペインへ 1 文字入力する。
+    const pane = win.locator('.pane').filter({ hasText: `ペイン ${termId}` });
+    // 準備はペインの作成の少し後に始まり、画面に目印が無いため、時間で待つ（シェルは 8 秒後に起動する）。
+    await win.waitForTimeout(1000);
+    await pane.locator('.xterm-screen').click();
+    await win.keyboard.type('x');
+
+    const message = win.locator('.vk-toast-message').first();
+    await expect(message).toContainText(`ペイン ${termId}：起動の準備中に入力があったため`);
+    await expect(message).toContainText('残っている文字を消して codex と入力し');
+    // 自動では消えず、「閉じる」で消える。
+    await win.waitForTimeout(6000);
+    await expect(message).toBeVisible();
+    await win.locator('.vk-toast-close').click();
+    await expect(message).toBeHidden();
+  } finally {
+    if (launched) await closeApp(launched);
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
 test('POST /api/new-pane は engine を許可リストで検証し、codex を安全に起動する', async () => {
   const port = await getFreePort();
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-engine-fixture-'));

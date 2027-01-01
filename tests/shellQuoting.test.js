@@ -217,10 +217,12 @@ test('restart-agent は移動のコマンドを共通の処理で作り、AI を
   const commandAt = handler.indexOf('buildChangeDirectoryCommand(request.cwd, ptyShellExecutables.get(request.termId))');
   const rejectedAt = handler.indexOf('changeDirectoryCommand === null');
   const launchAt = handler.indexOf('launchResolution = resolveCodexLaunchOptions(');
-  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline })');
+  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline, cwd: request.cwd })');
   assert.ok(commandAt >= 0 && rejectedAt > commandAt && launchAt > rejectedAt && restartAt > launchAt);
   const restartFunction = mainSource.slice(mainSource.indexOf('async function restartAgentInTerminal'));
-  assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\}\\r`\)/);
+  // 別のシェルが動いている場合も、同じ共通の処理で作り直す。
+  assert.match(restartFunction, /buildChangeDirectoryCommand\(cwd, prepared\.switchedShell\)\n\s*: changeDirectoryCommand\);/);
+  assert.match(restartFunction, /ptyProcess\.write\(`\$\{moveCommand\}\\r`\)/);
   // 準備を確かめたシェルには、移動の行を先に送り、成功してから起動する（issue #843）。
-  assert.match(restartFunction, /prepared\.prepareMove\(changeDirectoryCommand, \{ hooked: [^}]+\}\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`\)/);
+  assert.match(restartFunction, /prepared\.prepareMove\(moveCommand, \{ hooked: [^}]+\}\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`\)/);
 });

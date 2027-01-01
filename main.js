@@ -4225,7 +4225,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       id,
       ptyProcess,
       command: launchCommand,
-      prepareCommand: (command) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data) }),
+      prepareCommand: (command, { relaunch }) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data), checkShell: relaunch }),
       activateCommand: () => agentLifecycles.activate(id, 1, initialLaunchToken),
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
       discard: () => {
@@ -5233,7 +5233,7 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
       hooks.beforeWrite?.(generation, launchToken);
       return { generation, launchToken };
     },
-    prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); } }),
+    prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); }, checkShell: true }),
     waitForStart: launch => agentLifecycles.waitForStart(termId, launch.generation, launch.launchToken, AGENT_START_CONFIRM_TIMEOUT_MS),
     isForeground: launch => agentLifecycles.isForeground(termId, launch.generation, launch.launchToken),
     hasCompleted: launch => agentLifecycles.hasCompleted(termId, launch.generation, launch.launchToken),
@@ -5257,7 +5257,7 @@ function claimPaneRestartSlot(termId) {
   return { slot, release };
 }
 
-async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline = createDeadline(Infinity) } = {}) {
+async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline = createDeadline(Infinity), cwd } = {}) {
   // 残り時間が足りなければ、何にも触れずに返す。
   if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
@@ -5367,6 +5367,10 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
     const interruptedByUser = () => prepared.status === 'ready' && run?.hasUserInput() === true;
     const cancelByUser = () => { run.cancelledByUser(); return RESTART_INPUT_CANCELLED; };
+    // 移動の行は、実際に動いているシェルに合わせて作る。そのシェル向けに作れなければ null。
+    const resolveChangeDirectory = () => (changeDirectoryCommand !== null && prepared.switchedShell
+      ? buildChangeDirectoryCommand(cwd, prepared.switchedShell)
+      : changeDirectoryCommand);
     if (prepared.status === 'ready') {
       let cleanupAllowed = false;
       const cleanupPromptHook = () => {
@@ -5395,7 +5399,9 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       if (changeDirectoryCommand !== null) {
         if (interruptedByUser()) return cancelByUser();
         if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-        const move = prepared.prepareMove(changeDirectoryCommand, { hooked: readiness === SHELL_READY.OK });
+        const moveCommand = resolveChangeDirectory();
+        if (moveCommand === null) return RESTART_MOVE_FAILED;
+        const move = prepared.prepareMove(moveCommand, { hooked: readiness === SHELL_READY.OK });
         ptyProcess.write(`${move.line}\r`);
         move.markWritten();
         // 移動の結果と、移動後のプロンプト表示は、それぞれシェルの準備の上限まで待つ。どちらも要求の期限を超えない。
@@ -5423,7 +5429,11 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch) && !lifecycleLaunch.hasCompleted(launch);
     if (prepared.status === 'ready') run.observe();
     // 合図に未対応のシェルには、移動と起動を続けて送る。
-    else if (changeDirectoryCommand !== null) ptyProcess.write(`${changeDirectoryCommand}\r`);
+    else if (changeDirectoryCommand !== null) {
+      const moveCommand = resolveChangeDirectory();
+      if (moveCommand === null) return RESTART_MOVE_FAILED;
+      ptyProcess.write(`${moveCommand}\r`);
+    }
     lifecycleLaunch.onLaunchAttempt?.();
     ptyProcess.write(`${prepared.command}\r`);
     if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
@@ -7034,14 +7044,14 @@ function startHttpApi() {
             resumeRollout = located.rollout || null;
           }
           // 到達確認の打ち切り時間は、AI を止める前に残しておく時間を除いた残り時間を超えない。
-          // 時間が残っていなければ確認せず、期限で打ち切りを短くした確認の失敗とあわせて、到達できない失敗と区別する。
+          // 時間が残っていなければ確認せず、確認の失敗が戻った時点で期限が切れている場合とあわせて、到達できない失敗と区別する。
           let reachabilityOutOfTime = false;
           const boundedReachabilityCheck = async (options) => {
             const available = Math.floor(deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS);
             if (available <= 0) { reachabilityOutOfTime = true; return { ok: false }; }
             const result = await githubReachabilityCheck({ ...options, timeoutMs: Math.min(GITHUB_REACHABILITY_TIMEOUT_MS, available) });
             // タイマーはわずかに早く発火するため、残り 1ms 以下も期限切れとみなす。
-            if (!result.ok && available < GITHUB_REACHABILITY_TIMEOUT_MS && deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS <= 1) reachabilityOutOfTime = true;
+            if (!result.ok && deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS <= 1) reachabilityOutOfTime = true;
             return result;
           };
           const gate = await runGitHubReachabilityGate(policyCheck, { check: boundedReachabilityCheck, proceed: async () => {
@@ -7185,7 +7195,7 @@ function startHttpApi() {
             // 最初の非同期待機より前に旧画面の識別値を無効化し、停止処理中のペインへ
             // 直前の確認結果を使った Enter が割り込まないようにする。
             conditionalTerminalInput.markChanged(request.termId);
-            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline });
+            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline, cwd: request.cwd });
             // Map に入れるのは operation 自身ではなく「このハンドラーの完了（finally）で解決する
             // Promise」にする。operation は停止と起動コマンドの書き込みで解決するが、その後に
             // 早期終了待ち（会話の再開時は最大 RESUME_EARLY_EXIT_WINDOW_MS）が続く。解決済みの Promise を

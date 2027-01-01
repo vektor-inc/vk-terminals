@@ -124,7 +124,7 @@ for (const [name, inputs, probed] of [
 }
 
 test('復旧用の短い行は、同じ PTY にだけ書く', () => {
-  assert.match(mainSource, /\{ write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data\); \} \}\)/);
+  assert.match(mainSource, /write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data\); \}, checkShell: true \}\)/);
 });
 
 // ─── 期限 ───
@@ -540,7 +540,7 @@ test('再起動した AI の終了の合図を受け取ったら、信頼確認�
 });
 
 // 到達確認が要る再起動。期限の残りは MIN_BEFORE_STOP との差で決まる。
-function callRestartWithReachability({ deadlineMs, githubCheck = { repo: 'o/r' }, check }) {
+function callRestartWithReachability({ deadlineMs, githubCheck = { repo: 'o/r' }, check, ...overrides }) {
   const { runGitHubReachabilityGate } = require('../utils/githubReachability');
   const calls = { check: [], restart: 0 };
   return callRestartRoute(() => { calls.restart += 1; return true; }, {
@@ -548,6 +548,7 @@ function callRestartWithReachability({ deadlineMs, githubCheck = { repo: 'o/r' }
     runGitHubReachabilityGate,
     resolveCodexLaunchOptions: () => ({ ok: true, options: {}, discard() {}, ...(githubCheck ? { githubCheck } : {}) }),
     githubReachabilityCheck: async (options) => { calls.check.push(options.timeoutMs); return check(options); },
+    ...overrides,
   }).then((reply) => { console.log(reply.body); return { ...reply, calls }; });
 }
 const unreachable = { ok: false, reason: 'unreachable' };
@@ -581,3 +582,14 @@ test('到達確認が要らない再起動は、残り時間にかかわらず�
   const reply = await callRestartWithReachability({ deadlineMs: 9000, githubCheck: null, check: () => assert.fail('確認しない') });
   assert.equal(reply.calls.restart, 1);
 });
+
+for (const [name, remaining, status] of [['1ms 以下なら 504', 10001, 504], ['1ms を超えていれば 503', 10002, 503]]) {
+  test(`使える時間が上限ちょうどの到達確認が失敗し、戻った時点の残りが ${name} を返す`, async () => {
+    // 確認の開始時はちょうど上限が使え、戻った時点の残りを差し替える。
+    let left = 20000;
+    const reply = await callRestartWithReachability({ deadlineMs: 25000, check: () => { left = remaining; return unreachable; },
+      createDeadline: () => ({ remaining: () => left, expired: () => false, race: (promise) => promise }) });
+    assert.deepEqual(reply.calls.check, [10000]);
+    assert.equal(reply.status, status);
+  });
+}

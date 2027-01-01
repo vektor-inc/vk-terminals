@@ -46,6 +46,8 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overr
   // 準備待ちの時間切れは、時計で動かせるようにする。
   const waiting = createAgentLifecycleStore({
     listProcesses: async () => PROCESS_TABLE, setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: clock.now,
+    // 偽の PID を実際の ps で調べないようにする。
+    readShellProcess: async () => null,
   });
   store.close();
   const wrapped = {

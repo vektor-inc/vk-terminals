@@ -20,7 +20,7 @@ function createUnreservedRun() {
  * @param {string} params.id ペイン ID
  * @param {{write: Function}} params.ptyProcess 書き込み先の PTY
  * @param {string} params.command 書き込む起動コマンド（改行は付けない）
- * @param {(command: string) => object|Promise<object>} [params.prepareCommand] 書き込み直前の変換
+ * @param {(command: string, options: {relaunch: boolean}) => object|Promise<object>} [params.prepareCommand] 書き込み直前の変換
  * @param {() => boolean|Promise<boolean>} [params.activateCommand] ready 後の取得開始
  * @param {() => boolean} [params.isLaunchCurrent] 起動世代と token の最終照合
  * @param {() => unknown} params.discard 書き込めなかったときに専用 CODEX_HOME を回収する関数
@@ -216,7 +216,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
     };
     function runPrepare() {
       try {
-        const preparedCommand = prepareCommand(command);
+        const preparedCommand = prepareCommand(command, { relaunch: relaunching });
         if (preparedCommand && typeof preparedCommand.then === 'function') {
           preparedCommand.then(writePreparedCommand, (error) => {
             log(`failed to prepare launch command for terminal ${id}: ${error && error.message ? error.message : error}`);

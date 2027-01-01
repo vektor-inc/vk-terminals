@@ -13,6 +13,7 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
   const context = vm.createContext({
     agentLifecycles: zsh.store, SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS,
     supportsPromptHook: require('../../utils/agentLifecycle').supportsPromptHook,
+    buildChangeDirectoryCommand: require('../../utils/shellQuoting').buildChangeDirectoryCommand,
     externalSends: require('../../utils/externalSendTracker').createExternalSendTracker(),
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
     RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 300,

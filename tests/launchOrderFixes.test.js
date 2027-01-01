@@ -124,7 +124,7 @@ for (const [name, inputs, probed] of [
 }
 
 test('復旧用の短い行は、同じ PTY にだけ書く', () => {
-  assert.match(mainSource, /write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data, \{ immediate: true \}\); \}, checkShell: true, canWrite \}\)/);
+  assert.match(mainSource, /write: data => \{ if \(ptys\.get\(termId\) === ptyProcess\) ptyProcess\.write\(data, \{ launch: true \}\); \}, checkShell: true, canWrite \}\)/);
 });
 
 // ─── 期限 ───
@@ -250,7 +250,7 @@ function createCreationWatcher() {
       shouldStopWatching: () => false, disableDelayedRestrictedResponse() {}, canAutoRespondToPrompt: () => false,
       markTrustHandled() {}, markReadyDetected() {},
     },
-    getReadyPatternForEngine, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
+    getReadyPatternForEngine, skipsAutoInput: require('../utils/trustPromptWatcher').skipsAutoInput, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
     setTimeout: (callback) => { timers.push(callback); return timers.length; },
     clearTimeout: (timer) => { timers[timer - 1] = null; },
   });

@@ -12,7 +12,7 @@ const { EventEmitter } = require('node:events');
 const { createAgentLifecycleStore, parseProcessTable } = require('../utils/agentLifecycle');
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
 const { createPaneLaunchRuns } = require('../utils/paneLaunchRun');
-const { attachTrustAutoResponder, getReadyPatternForEngine } = require('../utils/trustPromptWatcher');
+const { attachTrustAutoResponder, getReadyPatternForEngine, skipsAutoInput } = require('../utils/trustPromptWatcher');
 const { createTrustPromptGate } = require('../utils/trustPromptGate');
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
@@ -124,16 +124,17 @@ test('履歴の取得に失敗しても、復元中に届いた出力は、取�
   assert.deepEqual(screen.filter(Boolean), ['during-capture ', 'after-capture']);
 });
 
-for (const [label, send, expected] of [
-  ['復元した内容', (terminal) => { terminal.pane.beginReplay(); terminal.pane.finishReplay('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n', ''); }, ''],
-  ['復元中に届いた出力', (terminal) => { terminal.pane.beginReplay(); terminal.output('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n'); terminal.pane.finishReplay('', ''); }, '\r'],
-  ['届いた出力', (terminal) => { terminal.output('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n'); }, '\r'],
+for (const [label, send, watched] of [
+  ['復元した内容', (terminal) => { terminal.pane.beginReplay(); terminal.pane.finishReplay('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n', ''); }, false],
+  ['復元中に届いた出力', (terminal) => { terminal.pane.beginReplay(); terminal.output('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n'); terminal.pane.finishReplay('', ''); }, true],
+  ['届いた出力', (terminal) => { terminal.output('Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n'); }, true],
 ]) {
-  test(`${expected ? `${label}は監視にも渡す` : `${label}は画面の表示だけに使う`}（#843）`, () => {
+  test(`${watched ? `${label}は監視にも渡す` : `${label}は画面の表示だけに使う`}（#843）`, () => {
     const terminal = createRegisteredPane();
-    const responder = attachTrustAutoResponder(terminal.pane, { spawnTime: performance.now(), engine: 'claude' });
+    const logs = [];
+    const responder = attachTrustAutoResponder(terminal.pane, { spawnTime: performance.now(), engine: 'claude', log: (message) => logs.push(message) });
     send(terminal);
-    assert.equal(terminal.sent(), expected);
+    assert.equal(logs.some((message) => message.includes('trust prompt')), watched);
     responder.dispose();
   });
 }
@@ -144,7 +145,7 @@ test('起動の行は、保留していた入力を順番どおりに 1 回だ�
   pane.write('first ');
   pane.write('second ');
   assert.equal(sent(), '');
-  pane.write('launch\r', { immediate: true });
+  pane.write('launch\r', { launch: true });
   assert.equal(sent(), 'first second launch\r');
   pane.write('third');
   assert.equal(sent(), 'first second launch\r');
@@ -176,27 +177,29 @@ test('再起動と起動の処理が書く行は、すべて復元中も保留�
   for (const source of [restart, delayed]) {
     const writes = source.match(/ptyProcess\.write\(.*\);/g);
     assert.ok(writes.length >= 4);
-    assert.deepEqual(writes.filter((line) => !line.includes('{ immediate: true }')), []);
+    assert.deepEqual(writes.filter((line) => !line.includes('{ launch: true }')), []);
   }
 });
 
 const TRUST_SCREEN = 'Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n';
 const READY_SCREEN = '? for shortcuts';
 
-// ペイン作成時の監視を main.js から取り出し、登録した保持役のペインで動かす。launch.current は起動回が続いているか。
-function createCreationWatchedPane() {
+// ペイン作成時の監視を main.js から取り出し、登録した保持役のペインで動かす。タイマーは手で進める。
+function createCreationWatchedPane(launchOptions) {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const from = main.indexOf('    const stopWatchingIfDone = ');
   const source = main.slice(from, main.indexOf('    // restartAgentInTerminal が同じ pty へ来た場合', from));
   let watcher = null;
   const terminal = createRegisteredPane({}, { getPromptWatcher: () => watcher });
   const gates = new Map();
+  const timers = [];
   const context = vm.createContext({
     ptys: new Map([['1', terminal.pane]]), id: '1', ptyProcess: terminal.pane, paneLaunchGates: gates, isFirstTerminal: true,
     config: { initialCommand: 'hello' }, resolvedEngine: 'claude', work: null, WATCH_TIMEOUT_MS: 10000,
     trustGate: createTrustPromptGate({ spawnTime: performance.now() }),
-    getReadyPatternForEngine, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
-    setTimeout: () => 1, clearTimeout() {},
+    getReadyPatternForEngine, skipsAutoInput, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
+    setTimeout: (callback) => { timers.push(callback); return timers.length; },
+    clearTimeout: (timer) => { timers[timer - 1] = null; },
   });
   vm.runInContext(`
     let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, agentLaunchWritten = false, observingLaunch = false;
@@ -206,17 +209,16 @@ function createCreationWatchedPane() {
     globalThis.emit = (data) => promptWatcher && promptWatcher(data);
   `, context);
   watcher = (data) => context.emit(data);
-  const launch = { current: true };
-  gates.get('1').launchWritten('claude', () => launch.current);
-  return { ...terminal, launch };
+  gates.get('1').launchWritten('claude', () => true, launchOptions);
+  const fireTimers = () => timers.splice(0, timers.length).forEach((callback) => callback?.());
+  return { ...terminal, fireTimers };
 }
 
 // 再起動後の監視を、登録した保持役のペインへ取り付ける。
 function createRestartWatchedPane() {
   const terminal = createRegisteredPane();
-  const launch = { current: true };
-  const responder = attachTrustAutoResponder(terminal.pane, { spawnTime: performance.now(), engine: 'claude', isAlive: () => launch.current });
-  return { ...terminal, launch, responder };
+  const responder = attachTrustAutoResponder(terminal.pane, { spawnTime: performance.now(), engine: 'claude' });
+  return { ...terminal, responder };
 }
 
 for (const [label, create, screenText, input] of [
@@ -224,48 +226,80 @@ for (const [label, create, screenText, input] of [
   ['再起動時の信頼確認への Enter', createRestartWatchedPane, TRUST_SCREEN, '\r'],
   ['初期指示', createCreationWatchedPane, READY_SCREEN, 'hello\r'],
 ]) {
-  test(`${label}は、復元中でもその場で 1 回だけ送る（#843）`, () => {
+  test(`${label}は、画面の復元中は送らず、復元の後にも送らない（#843）`, () => {
     const terminal = create();
     terminal.pane.beginReplay();
     terminal.output(screenText);
-    assert.equal(terminal.sent(), input);
+    assert.equal(terminal.sent(), '');
     terminal.pane.finishReplay('', '');
+    terminal.output(' ');
+    assert.equal(terminal.sent(), '');
+    terminal.responder?.dispose();
+  });
+
+  test(`${label}は、復元中でなければ送る（#843）`, () => {
+    const terminal = create();
+    terminal.output(screenText);
     assert.equal(terminal.sent(), input);
     terminal.responder?.dispose();
   });
 
-  test(`${label}は、保留している利用者の入力を順番どおりに先に送ってから送る（#843）`, () => {
+  test(`${label}は、復元中に保留した入力と、分けて届く本文と Enter の間に混ざらない（#843）`, () => {
     const terminal = create();
     terminal.pane.beginReplay();
     terminal.pane.write('first ');
-    terminal.pane.write('second ');
+    terminal.pane.write('body');
     terminal.output(screenText);
-    assert.equal(terminal.sent(), `first second ${input}`);
+    terminal.pane.write('\r');
     terminal.pane.finishReplay('', '');
-    assert.equal(terminal.sent(), `first second ${input}`);
-    terminal.responder?.dispose();
-  });
-
-  test(`${label}は、AI が終了した後の復元の完了では送らない（#843）`, () => {
-    const terminal = create();
-    terminal.pane.beginReplay();
-    terminal.output(screenText);
-    // AI の終了より後に端末へ届いた分だけを比べる。
-    terminal.launch.current = false;
-    const sentBeforeExit = terminal.sent();
-    terminal.pane.finishReplay('', '');
-    assert.equal(terminal.sent(), sentBeforeExit);
-    terminal.responder?.dispose();
-  });
-
-  test(`${label}は、復元中に始まる次の起動回で利用者の入力に数えない（#843）`, () => {
-    const terminal = create();
-    terminal.pane.beginReplay();
-    terminal.output(screenText);
-    const run = createPaneLaunchRuns().begin(terminal.pane);
-    assert.equal(run.hasUserInput(), false);
-    terminal.pane.finishReplay('', '');
-    assert.equal(terminal.sent(), input);
+    assert.equal(terminal.sent(), 'first body\r');
     terminal.responder?.dispose();
   });
 }
+
+test('作成時の信頼確認への Enter を復元中に送らなかった後は、時間切れで初期指示を送らず、新しい ready で 1 回だけ送る（#843）', () => {
+  const terminal = createCreationWatchedPane();
+  terminal.pane.beginReplay();
+  terminal.output(TRUST_SCREEN);
+  terminal.pane.finishReplay('', '');
+  terminal.fireTimers();
+  assert.equal(terminal.sent(), '');
+  terminal.output(READY_SCREEN);
+  terminal.output(READY_SCREEN);
+  assert.equal(terminal.sent(), 'hello\r');
+});
+
+for (const [label, trigger] of [
+  ['ready の検知', (terminal) => terminal.output(READY_SCREEN)],
+  ['時間切れ', (terminal) => terminal.fireTimers()],
+]) {
+  test(`${label}の初期指示を復元中に送らなかった後は、新しい ready で 1 回だけ送る（#843）`, () => {
+    const terminal = createCreationWatchedPane();
+    terminal.pane.beginReplay();
+    trigger(terminal);
+    terminal.pane.finishReplay('', '');
+    terminal.output(' ');
+    terminal.fireTimers();
+    assert.equal(terminal.sent(), '');
+    terminal.output(READY_SCREEN);
+    terminal.output(READY_SCREEN);
+    assert.equal(terminal.sent(), 'hello\r');
+  });
+}
+
+test('前景の確認を待つ間に画面の復元が始まった場合は、初期指示を送らず、復元の後の新しい ready で送る（#843）', async () => {
+  const answers = [];
+  const terminal = createCreationWatchedPane({ restart: true, confirmForeground: () => new Promise((resolve) => answers.push(resolve)) });
+  terminal.output(READY_SCREEN);
+  terminal.pane.beginReplay();
+  answers.shift()(true);
+  await turn();
+  assert.equal(terminal.sent(), '');
+  terminal.pane.finishReplay('', '');
+  terminal.output(' ');
+  assert.equal(answers.length, 0);
+  terminal.output(READY_SCREEN);
+  answers.shift()(true);
+  await turn();
+  assert.equal(terminal.sent(), 'hello\r');
+});

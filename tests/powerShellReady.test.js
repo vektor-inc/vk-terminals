@@ -160,7 +160,7 @@ function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = 
     promptWatcher: null, promptWatcherTimeoutId: null, spawnTime: 0, paneLaunchGates: new Map(), taskPolicyLaunch: false,
     RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 1000, WATCH_TIMEOUT_MS: 10000,
     LOG_PREFIX: 'test', performance: { now: () => 0 }, stripAnsiForPattern: (data) => data,
-    READY_PATTERN: /READY/, getReadyPatternForEngine: require('../utils/trustPromptWatcher').getReadyPatternForEngine, console: { log() {}, warn: (message) => warnings.push(message) },
+    READY_PATTERN: /READY/, getReadyPatternForEngine: require('../utils/trustPromptWatcher').getReadyPatternForEngine, skipsAutoInput: require('../utils/trustPromptWatcher').skipsAutoInput, console: { log() {}, warn: (message) => warnings.push(message) },
     createTrustPromptGate: () => ({
       shouldStopWatching: () => false, canAutoRespondToPrompt: (buffer) => buffer.includes('TRUST'),
       markTrustHandled() {}, markReadyDetected() {}, disableDelayedRestrictedResponse() {},

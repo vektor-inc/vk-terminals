@@ -140,10 +140,11 @@ function attachTrustAutoResponder(ptyProcess, options = {}) {
     if (trustGate.canAutoRespondToPrompt(buffer, nowValue, recentOutput)) {
       trustGate.markTrustHandled();
       buffer = '';
-      log('trust prompt detected after restart, sending Enter');
-      if (isAlive()) {
-        // 自動の入力は、画面の復元中でもその場で送る。
-        ptyProcess.write('\r', { immediate: true });
+      if (!skipsAutoInput(ptyProcess, 'trust prompt Enter', log)) {
+        log('trust prompt detected after restart, sending Enter');
+        if (isAlive()) {
+          ptyProcess.write('\r');
+        }
       }
       stopIfDone(nowValue);
       return;
@@ -162,7 +163,22 @@ function attachTrustAutoResponder(ptyProcess, options = {}) {
   };
 }
 
+/**
+ * 画面の復元中は、画面を見て自動で送る入力を送らない。送らないと決めた場合はログを残す。
+ *
+ * @param {{ replay?: object|null }} ptyProcess - 送り先。保持役のペインは復元中だけ replay を持つ。
+ * @param {string} label - ログに出す入力の名前。
+ * @param {(message: string) => void} log - ログの出力先。
+ * @returns {boolean} 送らない場合は true。
+ */
+function skipsAutoInput(ptyProcess, label, log) {
+  if (!ptyProcess.replay) return false;
+  log(`screen is being restored, ${label} was not sent`);
+  return true;
+}
+
 module.exports = {
+  skipsAutoInput,
   getReadyPatternForEngine,
   attachTrustAutoResponder,
 };

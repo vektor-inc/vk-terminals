@@ -186,7 +186,7 @@ const {
 // （POST /api/restart-agent）の両方から同じ判定で使うための共通配線（issue #392）。
 // getReadyPatternForEngine は「起動完了検知」の正規表現選択、attachTrustAutoResponder は
 // pty の出力を読んで trustPromptGate へ渡し、許可されたときだけ Enter を書き込む監視。
-const { getReadyPatternForEngine, attachTrustAutoResponder } = require('./utils/trustPromptWatcher');
+const { getReadyPatternForEngine, attachTrustAutoResponder, skipsAutoInput } = require('./utils/trustPromptWatcher');
 // 終了時、各 pty の onExit（終了通知）が届くまで待ってから終わらせるための小道具
 // （issue #409）。詳細は utils/ptyShutdown.js のコメントを参照。
 const { terminatePtyAndWait, terminateAllPtysAndWaitIncludingExiting } = require('./utils/ptyShutdown');
@@ -3979,8 +3979,17 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       }
     };
 
+    // 画面の復元中は初期指示を送らない。控えた出力も捨て、後で新しく ready を検知したときに送れるようにする。
+    const skipInitialCommand = () => {
+      if (!skipsAutoInput(ptyProcess, 'initialCommand', (message) => console.log(`${LOG_PREFIX} ${message}`))) return false;
+      sent = false;
+      buffer = '';
+      recentChunks = [];
+      return true;
+    };
+
     const sendInitialCommand = (reason) => {
-      if (sent || initialCommandAborted || !config.initialCommand) return;
+      if (sent || initialCommandAborted || !config.initialCommand || skipInitialCommand()) return;
       sent = true;
       if (!confirmWatchedForeground) {
         writeInitialCommand(reason);
@@ -3995,12 +4004,11 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     };
     const writeInitialCommand = (reason) => {
       // 同じ PTY の、監視を始めたときと同じ起動回にだけ送る。
-      if (ptys.get(id) === ptyProcess && isWatchedLaunchCurrent()) {
-        // 自動の入力は、画面の復元中でもその場で送る。
+      if (ptys.get(id) === ptyProcess && isWatchedLaunchCurrent() && !skipInitialCommand()) {
         // initialCommand 後に過去の表示を根拠として猶予後の例外応答をしない。
         // ready 猶予内の通常応答は、分割された信頼確認画面を処理するため維持する。
         trustGate.disableDelayedRestrictedResponse();
-        ptyProcess.write(config.initialCommand + '\r', { immediate: true });
+        ptyProcess.write(config.initialCommand + '\r');
         console.log(`${LOG_PREFIX} initialCommand sent (${reason})`);
       }
       stopWatchingIfDone();
@@ -4103,10 +4111,15 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       if (!work && trustGate.canAutoRespondToPrompt(buffer, now, recentOutput)) {
         trustGate.markTrustHandled();
         buffer = '';
+        // 画面の復元中は Enter を送らず、時間切れで初期指示を送るタイマーも解除する。
+        if (skipsAutoInput(ptyProcess, 'trust prompt Enter', (message) => console.log(`${LOG_PREFIX} ${message}`))) {
+          clearInitialCommandTimer();
+          stopWatchingIfDone(now);
+          return;
+        }
         console.log(`${LOG_PREFIX} trust prompt detected, sending Enter (terminal ${id})`);
         if (ptys.has(id) && isWatchedLaunchCurrent()) {
-          // 自動の入力は、画面の復元中でもその場で送る。
-          ptyProcess.write('\r', { immediate: true });
+          ptyProcess.write('\r');
         }
         // 信頼承認後はタイムアウトをリセット（initialCommand 待ち継続）。
         // ここも engine が 'claude' のときだけ盲打ちフォールバックを再設定する（issue #367）。
@@ -4249,7 +4262,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       id,
       ptyProcess,
       command: launchCommand,
-      prepareCommand: (command, { relaunch, canWrite }) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data, { immediate: true }), checkShell: relaunch, canWrite }),
+      prepareCommand: (command, { relaunch, canWrite }) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell, { write: (data) => ptyProcess.write(data, { launch: true }), checkShell: relaunch, canWrite }),
       activateCommand: () => agentLifecycles.activate(id, 1, initialLaunchToken),
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
       discard: () => {
@@ -5261,7 +5274,7 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
       hooks.beforeWrite?.(generation, launchToken);
       return { generation, launchToken };
     },
-    prepareWrite: (launch, command, canWrite) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data, { immediate: true }); }, checkShell: true, canWrite }),
+    prepareWrite: (launch, command, canWrite) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data, { launch: true }); }, checkShell: true, canWrite }),
     waitForStart: launch => agentLifecycles.waitForStart(termId, launch.generation, launch.launchToken, AGENT_START_CONFIRM_TIMEOUT_MS),
     isForeground: launch => agentLifecycles.isForeground(termId, launch.generation, launch.launchToken),
     hasCompleted: launch => agentLifecycles.hasCompleted(termId, launch.generation, launch.launchToken),
@@ -5383,7 +5396,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     }
 
     if (lifecycleLaunch.clearInput) {
-      ptyProcess.write('\x03', { immediate: true });
+      ptyProcess.write('\x03', { launch: true });
       await new Promise(resolve => setTimeout(resolve, RESIDENT_CLEAR_INPUT_DELAY_MS));
       if (ptys.get(request.termId) !== ptyProcess) return false;
     }
@@ -5423,11 +5436,11 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       const cleanupPromptHook = () => {
         // 利用者が入力した行や、後の起動回が使うシェルへは書かない。
         if (!cleanupAllowed || !prepared.cleanupCommand || ptys.get(request.termId) !== ptyProcess || interruptedByUser() || !run.isCurrent()) return;
-        try { ptyProcess.write(`${prepared.cleanupCommand}\r`, { immediate: true }); } catch (_error) {}
+        try { ptyProcess.write(`${prepared.cleanupCommand}\r`, { launch: true }); } catch (_error) {}
       };
       if (interruptedByUser()) return cancelByUser();
       if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-      ptyProcess.write(`${prepared.setupCommand}\r`, { immediate: true });
+      ptyProcess.write(`${prepared.setupCommand}\r`, { launch: true });
       prepared.markSetupWritten?.();
       // 利用者の入力があれば、合図を待たずに取りやめる。
       const readiness = await deadline.race(Promise.race([prepared.ready, run.interrupted.then(() => 'user-input')]), SHELL_READY.TIMEOUT);
@@ -5450,7 +5463,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
         const moveCommand = resolveMoveCommand(readiness);
         if (moveCommand === null) return RESTART_MOVE_FAILED;
         const move = prepared.prepareMove(moveCommand, { hooked: readiness === SHELL_READY.OK });
-        ptyProcess.write(`${move.line}\r`, { immediate: true });
+        ptyProcess.write(`${move.line}\r`, { launch: true });
         move.markWritten();
         // 移動の結果と、移動後のプロンプト表示は、それぞれシェルの準備の上限まで待つ。どちらも要求の期限を超えない。
         const waitForMove = (signal) => deadline.race(
@@ -5482,10 +5495,10 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     else if (moveRequested) {
       const moveCommand = resolveMoveCommand();
       if (moveCommand === null) return RESTART_MOVE_FAILED;
-      ptyProcess.write(`${moveCommand}\r`, { immediate: true });
+      ptyProcess.write(`${moveCommand}\r`, { launch: true });
     }
     lifecycleLaunch.onLaunchAttempt?.();
-    ptyProcess.write(`${prepared.command}\r`, { immediate: true });
+    ptyProcess.write(`${prepared.command}\r`, { launch: true });
     if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
     // ペイン作成時の起動を取り消して再起動した場合は、initialCommand の待ちをこの起動へ作り直す。
     // 合図に対応するシェルでは、AI のプロセスを確かめてから監視を有効にする。確かめられなければ中止する。

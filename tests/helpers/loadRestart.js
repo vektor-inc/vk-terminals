@@ -30,7 +30,8 @@ function loadRestart(zsh, { overrides = {}, cwd, restartOptions, shellPath = '/b
     workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {}, markInputSent() {} }),
     RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 3000, RESIDENT_CLEAR_INPUT_DELAY_MS: 200,
     isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
-    performance, process, setTimeout, console: { log() {}, warn() {} }, LOG_PREFIX: 'test',
+    performance, process, setTimeout, PANE_REPLAY_WAIT_MS: 15000,
+    waitForPaneReplay: require('../../utils/windowLifecycle').waitForPaneReplay, console: { log() {}, warn() {} }, LOG_PREFIX: 'test',
     ...overrides,
   });
   vm.runInContext(source.slice(start, end), context);

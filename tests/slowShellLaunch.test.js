@@ -989,3 +989,81 @@ test('起動し直しでは、先に実際のシェルを調べる指定を渡�
   assert.deepEqual(options, [{ relaunch: false }, { relaunch: true }]);
   assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data\), checkShell: relaunch, canWrite \}/);
 });
+
+// 画面の復元中のペインの再起動。停止の回数も数える。
+function createReplayingRestart(deadlineMs) {
+  const pane = createFakePane({ status: 'passthrough' });
+  pane.shell.replay = { phase: 'capturing' };
+  const stops = [];
+  const restart = loadRestart(pane, {
+    overrides: { stopAgentChildren: async () => { stops.push(1); return true; } },
+    restartOptions: { deadline: createDeadline(deadlineMs) },
+  });
+  return { pane, restart, stops };
+}
+
+test('画面の復元中の再起動は、復元が終わってから AI を止めて起動する（#843）', { timeout: 5000 }, async () => {
+  const { pane, restart, stops } = createReplayingRestart(30000);
+  const running = restart();
+  await sleep(250);
+  assert.deepEqual([stops.length, pane.written], [0, []]);
+  pane.shell.replay = null;
+  assert.equal(await running, true);
+  assert.deepEqual([stops.length, pane.written], [1, ['agent\r']]);
+});
+
+test('画面の復元が期限の範囲で終わらない再起動は、何も止めずに時間が足りない失敗を返す（#843）', { timeout: 5000 }, async () => {
+  const { pane, restart, stops } = createReplayingRestart(10150);
+  assert.equal(await restart(), 'out-of-time');
+  assert.deepEqual([stops.length, pane.written], [0, []]);
+});
+
+test('画面の復元を待つ間にペインが閉じた再起動は、何もしない（#843）', { timeout: 5000 }, async () => {
+  const { pane, restart, stops } = createReplayingRestart(30000);
+  const running = restart();
+  await sleep(50);
+  restart.context.ptys.delete('1');
+  assert.equal(await running, false);
+  assert.deepEqual([stops.length, pane.written], [0, []]);
+});
+
+for (const [label, replayed, expected] of [
+  ['復元が終わってから起動し直す', true, ['agent\r', '\x15', 'agent\r']],
+  ['復元が終わらなければ起動し直さない', false, ['agent\r']],
+]) {
+  test(`起動し直しの時点で画面の復元中なら、${label}（#843）`, async () => {
+    const pane = createFakePane({ status: 'passthrough' });
+    const timers = [];
+    let finish;
+    scheduleLaunchCommand({
+      ptys: new Map([['1', pane.shell]]), id: '1', ptyProcess: pane.shell, command: 'agent', delayMs: 200, discard: () => {},
+      setTimer: (callback) => { timers.push(callback); },
+      waitForEarlyExit: async () => true,
+      waitForReplay: () => new Promise((resolve) => { finish = resolve; }),
+    });
+    timers.shift()();
+    await turn();
+    const relaunch = timers.shift()();
+    await turn();
+    assert.deepEqual(pane.written, ['agent\r']);
+    finish(replayed);
+    await relaunch;
+    assert.deepEqual(pane.written, expected);
+    assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /waitForReplay: \(\) => \(ptyProcess\.replay \? waitForPaneReplay\(/);
+  });
+}
+
+test('起動回の終わりは、起動コマンドを書いた・取りやめた・次の起動回に替わった時点で分かる（#843）', async () => {
+  const runs = require('../utils/paneLaunchRun').createPaneLaunchRuns();
+  const pty = {};
+  assert.equal(runs.whenDone(pty), null);
+  for (const end of [(run) => run.launched(), (run) => run.fail(), (run) => run.release(), () => runs.begin(pty)]) {
+    const run = runs.begin(pty, undefined, { reserve: false });
+    const done = track(runs.whenDone(pty).then(() => true));
+    await turn();
+    assert.equal(done.value, null);
+    end(run);
+    await turn();
+    assert.equal(done.value, true);
+  }
+});

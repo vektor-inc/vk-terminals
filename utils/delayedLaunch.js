@@ -36,12 +36,13 @@ function createUnreservedRun() {
  * @param {number} [params.relaunchDelayMs] 終了を検知してから起動し直すまでの待ち時間
  * @param {() => number} [params.getUserInputRevision] 利用者入力の番号（入力があるたびに進む）
  * @param {() => object} [params.beginLaunchRun] 起動回の開始（utils/paneLaunchRun.js。issue #843）
+ * @param {() => Promise<boolean>|null} [params.waitForReplay] 起動し直す前に、画面の復元が終わるのを待つ。false なら起動し直さない
  * @param {() => Promise<void>|null} [params.waitForSends] 起動し直す前に、本文を書いた送信が Enter まで終わるのを待つ
  * @param {(message: string) => void} [params.log] 失敗の記録先
  * @param {Function} [params.setTimer] テスト用の setTimeout 差し替え
  * @returns {unknown} タイマーのハンドル
  */
-function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, beginLaunchRun = createUnreservedRun, waitForSends = () => null, log = () => {}, setTimer = setTimeout }) {
+function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, beginLaunchRun = createUnreservedRun, waitForReplay = () => null, waitForSends = () => null, log = () => {}, setTimer = setTimeout }) {
   const discardSafely = () => {
     try {
       discard();
@@ -84,6 +85,9 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       // 終了直後の入力とシェルの再描画が落ち着いてから書き込む。
       setTimer(async () => {
         if (!isStillCurrent()) return;
+        // 復元中は書き込みが保留されるため、終わるのを待つ。
+        const replaying = waitForReplay();
+        if (replaying && (!(await replaying) || !isStillCurrent())) return;
         const sending = waitForSends();
         if (sending) {
           await sending;

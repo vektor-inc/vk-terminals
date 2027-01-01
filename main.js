@@ -20,7 +20,7 @@ const { createChromeImport, buildConfirmDetail } = require('./utils/internalBrow
 const { resolveChromeImportSources } = require('./utils/chromeImportSources');
 const { drainForExit } = require('./utils/exitDrain');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
-const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
+const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, cancelDeferredReplay, startPaneReplay, waitForPaneReplay, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
 const addonWidgets = require('./utils/addonWidgets');
 let internalBrowser = null;
@@ -611,6 +611,8 @@ const RESIDENT_LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に�
 const RESTART_AGENT_DEADLINE_MS = 25000;
 // 動いている AI を止めてよい残り時間の下限（停止・準備の確認・起動コマンドの書き込みに使う分）。
 const RESTART_AGENT_MIN_BEFORE_STOP_MS = 10000;
+// 再起動・起動し直しの前に、画面の復元が終わるのを待つ上限。
+const PANE_REPLAY_WAIT_MS = 15000;
 const silentWriteRefresher = createSilentWriteRefresher({
   guard: conditionalTerminalInput,
   getGeneration: (termId) => agentGenerations.get(termId),
@@ -3277,7 +3279,8 @@ function notifyLaunchCancelled(id, ptyProcess, { resident = false } = {}) {
   if (ptys.get(id) !== ptyProcess) return;
   const text = `\r\n${resident ? RESIDENT_LAUNCH_CANCELLED_NOTICE : LAUNCH_CANCELLED_NOTICE}\r\n`;
   if (!ptyProcess.isTmuxPane) outputReplay.append(id, text);
-  if (outputReplay.isHeld(id)) return;
+  // 保持役のペインの履歴にはこの案内が残らないため、復元の開始を遅らせている間も表示する。
+  if (!ptyProcess.isTmuxPane && outputReplay.isHeld(id)) return;
   if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, text, null);
 }
 
@@ -3399,16 +3402,23 @@ function reattachLiveTerminalPanes() {
     // 常駐が動いていれば、画面がカードから開けるかを確かめてから置き場を決める。作成の途中のペインは、常駐のままにする。
     if (marks.resident && residentRuntime && !provisionalResidentPanes.has(pane.id)) pane.residentCheckCard = true;
     if (ptyProcess.isTmuxPane) {
-      ptyProcess.beginReplay();
-      // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
-      // 今回の復元の目印（replay そのもの）を持たせる。
-      ptyProcess.pendingReplay = ptyProcess.replay;
+      startPaneReplay(pane.id, ptyProcess, { panes: ptys, outputReplay, whenLaunchDone: () => whenPaneLaunchDone(pane.id, ptyProcess) });
     } else {
       outputReplay.hold(pane.id);
     }
   }
   restoredPaneCount = plan.panes.length;
   return { ...plan, missing: 0 };
+}
+
+/**
+ * ペインが起動の処理中（再起動の枠がある、または起動コマンドを書き終えていない）なら、終わると解決する Promise。
+ *
+ * @param {string} id ペイン番号
+ * @param {object} ptyProcess ペインの端末
+ */
+function whenPaneLaunchDone(id, ptyProcess) {
+  return restartAgentOperations.get(id) || paneLaunchRuns.whenDone(ptyProcess);
 }
 
 /**
@@ -3453,31 +3463,39 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
       continue;
     }
     if (!pane?.pendingReplay) continue;
-    // 取得を待つ間に別の復元へ切り替わったら（ウィンドウの作り直し）、この取得の結果は捨てる。
-    const replayToken = pane.pendingReplay;
-    const isCurrentReplay = () => ownsScreen() && pane.pendingReplay === replayToken;
-    try {
-      // 他のペインの取得を待つ間に画面の大きさが変わっていたら、準備完了の古い大きさではなく最新の大きさに合わせる（issue #691）。
-      const size = resolveReplaySize(ready, reportedPaneSizes.get(String(id)));
-      if (size) {
-        // 履歴とカーソルは画面側と同じ行列数になってから採取する。
-        tmuxHolder.command(['resize-window', '-t', pane.windowId, '-x', String(size.cols), '-y', String(size.rows)]);
-      }
-      const { history, screen, modeOutput } = await tmuxHolder.capturePaneWithMode(pane.paneId, MODE_FORMAT);
-      if (!isCurrentReplay()) continue;
-      let modes = '';
-      try { modes = buildInputModeSequence(modeOutput); }
-      catch (error) { console.warn(`${LOG_PREFIX} holder mode restore failed:`, error); }
-      win.webContents.send('terminal:replay-start', String(id));
-      pane.finishReplay(history, modes, screen);
-    } catch (error) {
-      console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
-      if (isCurrentReplay()) {
-        // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
+    const replayPane = async () => {
+      // 取得を待つ間に別の復元へ切り替わったら（ウィンドウの作り直し）、この取得の結果は捨てる。
+      const replayToken = pane.pendingReplay;
+      const isCurrentReplay = () => ownsScreen() && pane.pendingReplay === replayToken;
+      try {
+        // 他のペインの取得を待つ間に画面の大きさが変わっていたら、準備完了の古い大きさではなく最新の大きさに合わせる（issue #691）。
+        const size = resolveReplaySize(ready, reportedPaneSizes.get(String(id)));
+        if (size) {
+          // 履歴とカーソルは画面側と同じ行列数になってから採取する。
+          tmuxHolder.command(['resize-window', '-t', pane.windowId, '-x', String(size.cols), '-y', String(size.rows)]);
+        }
+        const { history, screen, modeOutput } = await tmuxHolder.capturePaneWithMode(pane.paneId, MODE_FORMAT);
+        if (!isCurrentReplay()) return;
+        let modes = '';
+        try { modes = buildInputModeSequence(modeOutput); }
+        catch (error) { console.warn(`${LOG_PREFIX} holder mode restore failed:`, error); }
         win.webContents.send('terminal:replay-start', String(id));
-        pane.finishReplay('', '');
-      }
-    } finally { if (isCurrentReplay()) pane.pendingReplay = null; }
+        pane.finishReplay(history, modes, screen);
+      } catch (error) {
+        console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
+        if (isCurrentReplay()) {
+          // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
+          win.webContents.send('terminal:replay-start', String(id));
+          pane.finishReplay('', '');
+        }
+      } finally { if (isCurrentReplay()) pane.pendingReplay = null; }
+    };
+    // 起動の処理が終わるまで開始を遅らせている復元は、ほかのペインを待たせず、始まったときに取得する。
+    if (pane.deferredReplay) {
+      pane.deferredReplay.resume = () => { if (ownsScreen()) replayPane(); };
+      continue;
+    }
+    await replayPane();
   }
   try { if (lastPaneLayout) saveHolderLayout(lastPaneLayout); }
   catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
@@ -3617,6 +3635,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
   }
   for (const [id, pane] of ptys) {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
+    if (pane.deferredReplay) cancelDeferredReplay(id, pane, outputReplay);
     pane.replay = null;
     pane.pendingReplay = null;
     ptys.delete(id);
@@ -4254,6 +4273,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         return { ...run, launched: () => run.launched(resolvedEngine, isLaunchCurrent) };
       },
       getUserInputRevision: () => userInputRevisions.get(id),
+      waitForReplay: () => (ptyProcess.replay ? waitForPaneReplay(ptyProcess, { timeoutMs: PANE_REPLAY_WAIT_MS, isAlive: () => ptys.get(id) === ptyProcess }) : null),
       waitForSends: () => externalSends.whenDone(id),
       log: (message) => console.error(`${LOG_PREFIX} ${message}`),
       // 起動試行のときだけ上書きする（ガイド用ペインとは同時に使わない）。
@@ -4559,7 +4579,7 @@ ipcMain.handle('resident-agents:demoted-pane', (event, termId) => {
 ipcMain.on('terminal:adopt-ready', (event, ready) => {
   const pane = ptys.get(String(ready?.id));
   if (!isInternalBrowserSender(event) || !pane) return;
-  if (pane.isTmuxPane) { pane.beginReplay(); pane.pendingReplay = pane.replay; }
+  if (pane.isTmuxPane) startPaneReplay(String(ready.id), pane, { panes: ptys, outputReplay, whenLaunchDone: () => whenPaneLaunchDone(String(ready.id), pane) });
   else outputReplay.hold(String(ready.id));
   ipcMain.emit('terminal:restore-ready', event, [ready]);
 });
@@ -4805,6 +4825,8 @@ function startResidents() {
             onLaunchAttempt: () => { launchAttempted = true; },
           }));
         if (result === RESTART_GUARDED) return guarded;
+        // 画面の復元が終わらず何も止めなかった。失敗に数えず、次の周期でやり直す。
+        if (result === RESTART_OUT_OF_TIME) return 'deferred';
         // false（取り消し）にすると起動の失敗に数えず繰り返すため、失敗として投げる。
         if (result === RESTART_SHELL_NOT_READY) throw new Error('Resident shell was not ready; the agent was not launched');
         if (result === RESTART_MOVE_FAILED || result === RESTART_MOVE_UNCONFIRMED) throw new Error('Resident working directory change was not confirmed');
@@ -5263,6 +5285,15 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     ? probedShell.name : null;
   // 残り時間が足りなければ、何にも触れずに返す。
   if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
+  // 画面の復元中は書き込みが保留され、準備の合図も届かない。何も止める前に、終わるのを待つ（issue #843）。
+  if (ptyProcess.replay) {
+    const generation = agentGenerations.get(request.termId);
+    const isAlive = () => ptys.get(request.termId) === ptyProcess && agentGenerations.get(request.termId) === generation;
+    const timeoutMs = Math.min(PANE_REPLAY_WAIT_MS, deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS);
+    const replayed = await waitForPaneReplay(ptyProcess, { timeoutMs, isAlive });
+    if (!isAlive()) return false;
+    if (!replayed || deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
+  }
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
   // 停止成功まで進めず、内部 token だけを最初の await より前に同期更新して旧 write を止める。
   // 終了の直前の確認（beforeStop）を渡された呼び出しは、確認が通るまで動いている AI の生死の管理（agentLifecycles）に触れない

@@ -25,13 +25,20 @@ function createPaneLaunchRuns() {
       let interrupt;
       let userInput = false;
       let notified = false;
-      const run = { interrupt: () => { userInput = true; interrupt(); } };
+      let finish;
+      const done = new Promise((resolve) => { finish = resolve; });
+      const run = { interrupt: () => { userInput = true; interrupt(); }, done, finished: false };
+      run.finish = () => { run.finished = true; finish(); };
       const interrupted = new Promise((resolve) => { interrupt = resolve; });
+      latest.get(ptyProcess)?.finish();
       latest.set(ptyProcess, run);
       if (reserve) reserved.set(ptyProcess, run);
       else reserved.delete(ptyProcess);
       watch?.suspend();
-      const release = () => { if (reserved.get(ptyProcess) === run) reserved.delete(ptyProcess); };
+      const release = () => {
+        if (reserved.get(ptyProcess) === run) reserved.delete(ptyProcess);
+        run.finish();
+      };
       const end = () => {
         release();
         if (latest.get(ptyProcess) !== run) return false;
@@ -58,6 +65,11 @@ function createPaneLaunchRuns() {
     noteInput(ptyProcess, data) {
       const run = reserved.get(ptyProcess);
       if (run && typeof data === 'string' && data.length > 0 && containsUserTerminalInput(data)) run.interrupt();
+    },
+    // 起動コマンドを書き終えていない起動回があれば、書き終える・取りやめると解決する Promise。無ければ null。
+    whenDone(ptyProcess) {
+      const run = latest.get(ptyProcess);
+      return run && !run.finished ? run.done : null;
     },
     isReserved: (ptyProcess) => Boolean(ptyProcess) && reserved.has(ptyProcess),
   };

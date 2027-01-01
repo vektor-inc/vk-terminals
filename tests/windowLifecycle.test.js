@@ -670,3 +670,142 @@ test('履歴の取得中にウィンドウを閉じたら、取得の結果は�
   assert.deepEqual(panes['2'].finished, ['', 'new 2']);
   assert.deepEqual(finishedOutput, ['3 100x30']);
 });
+
+// 起動の処理中のペイン 1 の復元を始める。finishLaunch で処理を終える。
+function beginDeferredRestore() {
+  const { startPaneReplay } = require('../utils/windowLifecycle');
+  const loaded = loadRestoreReadyHandler();
+  const { context, panes } = loaded;
+  const window = { webContents: { id: 'first', send() {} } };
+  context.win = window;
+  let finishLaunch;
+  let launching = new Promise((resolve) => { finishLaunch = () => { launching = null; resolve(); }; });
+  const held = new Set();
+  const outputReplay = { hold: id => held.add(id), release: id => held.delete(id) };
+  const start = (id) => startPaneReplay(id, panes[id], { panes: context.ptys, outputReplay, whenLaunchDone: () => (id === '1' ? launching : null) });
+  start('1');
+  start('2');
+  const ready = () => loaded.handler({ sender: window.webContents }, readyAt(80, 24));
+  return { ...loaded, held, outputReplay, ready, finishLaunch: async () => { finishLaunch(); await flush(); } };
+}
+
+test('起動の処理中のペインは復元の開始を遅らせ、ほかのペインの復元は進め、終わってから履歴を流す（#843）', async () => {
+  const { panes, captures, held, ready, finishLaunch } = beginDeferredRestore();
+  // 書き込みを保留する復元はまだ無く、画面への出力だけを止める。
+  assert.equal(panes['1'].replay, null);
+  assert.deepEqual([...held], ['1']);
+  const running = ready();
+  await flush();
+  assert.deepEqual(captures.map(capture => capture.paneId), ['%2']);
+  captures[0].done('second');
+  await running;
+  assert.deepEqual(panes['2'].finished, ['second']);
+  await finishLaunch();
+  assert.deepEqual([...held], []);
+  assert.deepEqual(captures.map(capture => capture.paneId), ['%2', '%1']);
+  captures[1].done('first');
+  await flush();
+  assert.deepEqual(panes['1'].finished, ['first']);
+  assert.equal(panes['1'].pendingReplay, null);
+});
+
+test('画面の準備完了より先に起動の処理が終われば、通常の復元として進める（#843）', async () => {
+  const { panes, captures, held, ready, finishLaunch } = beginDeferredRestore();
+  await finishLaunch();
+  assert.deepEqual([...held], []);
+  assert.equal(panes['1'].pendingReplay, panes['1'].replay);
+  assert.equal(captures.length, 0);
+  ready();
+  await flush();
+  assert.deepEqual(captures.map(capture => capture.paneId), ['%1']);
+});
+
+for (const [label, cancel] of [
+  ['ウィンドウを閉じた', ({ context, outputReplay }) => { context.win = null; releasePendingPaneRestores(context.ptys, { release: outputReplay.release }); }],
+  ['ペインが終了した', ({ context }) => { context.ptys.delete('1'); }],
+]) {
+  test(`遅らせた復元は、${label}ら始めない（#843）`, async () => {
+    const restore = beginDeferredRestore();
+    const running = restore.ready();
+    await flush();
+    restore.captures[0].done('second');
+    await running;
+    cancel(restore);
+    await restore.finishLaunch();
+    assert.equal(restore.panes['1'].replay, null);
+    assert.deepEqual(restore.captures.map(capture => capture.paneId), ['%2']);
+    assert.deepEqual(restore.panes['1'].finished, []);
+  });
+}
+
+test('遅らせた復元を作り直すと、古い分は何もせず、新しい分だけが始まる（#843）', async () => {
+  const { startPaneReplay } = require('../utils/windowLifecycle');
+  const finishes = [];
+  let begun = 0;
+  const pane = { replay: null, pendingReplay: null, beginReplay() { begun += 1; this.replay = {}; } };
+  const context = { panes: new Map([['1', pane]]), outputReplay: { hold() {}, release() {} }, whenLaunchDone: () => (finishes.length < 2 ? new Promise(resolve => finishes.push(resolve)) : null) };
+  startPaneReplay('1', pane, context);
+  startPaneReplay('1', pane, context);
+  for (const finish of finishes) finish();
+  await flush();
+  assert.equal(begun, 1);
+});
+
+test('描画を放棄したペインの遅らせた復元は、出力の保留を解いて取り消す（#843）', () => {
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.on('terminal:restore-abandon',");
+  const end = source.indexOf('\n});\n', start) + 4;
+  const { cancelDeferredReplay } = require('../utils/windowLifecycle');
+  const released = [];
+  const deferred = {};
+  const pane = { isTmuxPane: true, paneId: '%1', deferredReplay: deferred, pendingReplay: deferred };
+  let handler;
+  const sender = {};
+  const noop = { delete() {}, release() {}, observe() {}, reconcile() {} };
+  vm.runInNewContext(source.slice(start, end), {
+    ipcMain: { on: (_name, callback) => { handler = callback; } }, win: { webContents: sender }, ptys: new Map([['1', pane]]),
+    outputReplay: { release: id => released.push(id) }, cancelDeferredReplay,
+    residentPaneWatch: noop, residentWorkPanes: noop, ptyShellExecutables: noop, agentGenerations: noop, provisionalResidentPanes: noop,
+    forgetPaneComposition() {}, agentLifecycles: noop, clearPaneBackgroundWork() {}, conditionalTerminalInput: noop, silentWriteRefresher: noop,
+    reportedScreenSnapshots: noop, restartAgentOperations: noop, launchInputQuiet: noop, userInputRevisions: noop, acceptedWaitingByTermId: noop,
+    tmuxHolder: null, restoredPaneCount: 1, firstTerminalCreated: true,
+  });
+  handler({ sender }, ['1']);
+  assert.deepEqual(released, ['1']);
+  assert.equal(pane.deferredReplay, null);
+});
+
+test('ウィンドウの作り直しでは、再起動の枠があるペインの復元を、枠が解放されるまで始めない（#843）', async () => {
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const cut = (name) => {
+    const from = source.indexOf(name);
+    assert.ok(from >= 0, name);
+    return source.slice(from, source.indexOf('\n}\n', from) + 2);
+  };
+  const { startPaneReplay } = require('../utils/windowLifecycle');
+  const pane = { isTmuxPane: true, replay: null, pendingReplay: null, beginReplay() { this.replay = {}; } };
+  const restartAgentOperations = new Map();
+  let release;
+  restartAgentOperations.set('1', new Promise(resolve => { release = resolve; }));
+  const held = new Set();
+  const context = vm.createContext({
+    ptys: new Map([['1', pane]]), restartAgentOperations, startPaneReplay,
+    paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(),
+    outputReplay: { hold: id => held.add(id), release: id => held.delete(id) },
+    planLivePaneReattach: () => ({ panes: [{ id: '1' }] }), lastPaneLayout: null, os: require('node:os'),
+    backgroundWork: { isRunning: () => false }, residentMarks: () => ({}), workPaneMark: () => null,
+    acceptedWaitingByTermId: new Map(), residentRuntime: null, provisionalResidentPanes: new Set(), restoredPaneCount: 0,
+  });
+  vm.runInContext(cut('function whenPaneLaunchDone') + cut('function reattachLiveTerminalPanes'), context);
+  context.reattachLiveTerminalPanes();
+  assert.equal(pane.replay, null);
+  assert.deepEqual([...held], ['1']);
+  restartAgentOperations.delete('1');
+  release();
+  await flush();
+  assert.notEqual(pane.replay, null);
+  assert.equal(pane.pendingReplay, pane.replay);
+  assert.deepEqual([...held], []);
+});

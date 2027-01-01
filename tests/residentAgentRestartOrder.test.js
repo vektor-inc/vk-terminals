@@ -3046,6 +3046,7 @@ function wireMainRestart(w) {
   };
   const context = {
     setTimeout, RESIDENT_CLEAR_INPUT_DELAY_MS: 1,
+    PANE_REPLAY_WAIT_MS: 30, waitForPaneReplay: require('../utils/windowLifecycle').waitForPaneReplay,
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
     supportsPromptHook: () => false, externalSends: { whenDone: () => null, block: () => () => {} }, notifyLaunchCancelled() {},
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
@@ -3091,6 +3092,21 @@ async function ordinaryHandoff(t, deps = handoffDeps(), prepare = async () => nu
   assert.equal(stored(w).handoff?.phase, 'summarizing');
   return { w, original, held };
 }
+test('#843: 画面の復元が終わらない回は、常駐の旧 AI を終了せず失敗に数えず、終わった後の周期で切り替える', async t => {
+  const { w, original } = await waitingSwitch(t);
+  wireMainRestart(w);
+  const launched = [...w.state.written];
+  const pane = w.panes.get('5');
+  pane.replay = { phase: 'capturing' };
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assertNotSent(w, { signals: [], kills: [] }, original, launched);
+  assert.equal(w.state.clears || 0, 0);
+  assert.notEqual(w.view().status, 'error');
+  pane.replay = null;
+  await assertSwitched(w, original);
+});
+
 const handoffState = w => [stored(w).handoffNotice, stored(w).handoffFailures];
 const unhandled = [undefined, undefined];
 

@@ -4080,6 +4080,8 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         clearInitialCommandTimer();
         buffer = '';
         recentChunks = [];
+        // 時間切れで監視を外した後の再起動でも、新しい ready を受けられるようにする。
+        if (isFirstTerminal && config.initialCommand && canStartInitialCommand() && !initialCommandAborted) promptWatcher = watchPromptOutput;
       },
       observe() {
         observingLaunch = true;
@@ -4130,6 +4132,8 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       if (!work && trustGate.canAutoRespondToPrompt(buffer, now, recentOutput)) {
         trustGate.markTrustHandled();
         buffer = '';
+        // 起動が進んでいるので、時間切れで諦めた後でも ready を待ち直す。
+        initialCommandGaveUp = false;
         // 画面の復元中は Enter を送らず、時間切れで初期指示を送るタイマーも解除する。
         if (skipsAutoInput(ptyProcess, 'trust prompt Enter', (message) => console.log(`${LOG_PREFIX} ${message}`))) {
           clearInitialCommandTimer();
@@ -4181,6 +4185,8 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
 
       // initialCommand 送信（最初のターミナルのみ）
       if (ready && isFirstTerminal && canStartInitialCommand()) {
+        // 時間切れの後に届いた ready では、送り終えるか見送るまで監視を保つ。
+        initialCommandGaveUp = false;
         clearTimeout(promptWatcherTimeoutId);
         promptWatcherTimeoutId = null;
         sendInitialCommand('ready detected');
@@ -4188,6 +4194,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
 
       stopWatchingIfDone(now);
     };
+    const watchPromptOutput = promptWatcher;
 
     // restartAgentInTerminal が同じ pty へ来た場合、この監視をまだ武装したまま放置すると、
     // 作成時の watcher と再起動側の responder（utils/trustPromptWatcher.js）が同じ信頼確認

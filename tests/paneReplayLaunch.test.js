@@ -367,3 +367,61 @@ for (const [label, finish] of [
     assert.equal(terminal.sent(), '');
   });
 }
+
+// 再起動した起動の警告タイマーが切れた状態の監視を作る。時刻は手で進める。
+function createTimedOutRestartPane() {
+  const clock = { time: 0, now: () => clock.time };
+  const { answers, options } = restartLaunch();
+  const terminal = createCreationWatchedPane(options, clock);
+  return { ...terminal, clock, answers, options };
+}
+
+async function confirmReady(terminal) {
+  terminal.output(READY_SCREEN);
+  terminal.answers.shift()?.resolve(true);
+  await turn();
+}
+
+test('警告の後に届いた ready の確認中に復元が始まり、時間窓が閉じても、復元の後の新しい ready で 1 回だけ送る（#843）', async () => {
+  const terminal = createTimedOutRestartPane();
+  terminal.fireTimers();
+  terminal.output(READY_SCREEN);
+  terminal.pane.beginReplay();
+  terminal.clock.time = 31000;
+  terminal.answers.shift().resolve(true);
+  await turn();
+  assert.equal(terminal.sent(), '');
+  terminal.pane.finishReplay('', '');
+  await confirmReady(terminal);
+  await confirmReady(terminal);
+  assert.equal(terminal.sent(), 'hello\r');
+});
+
+for (const restoring of [false, true]) {
+  test(`警告の後に信頼確認の画面が出た場合は、時間窓が閉じた後の ready で 1 回だけ送る${restoring ? '（画面の復元中）' : ''}（#843）`, async () => {
+    const terminal = createTimedOutRestartPane();
+    terminal.fireTimers();
+    if (restoring) terminal.pane.beginReplay();
+    terminal.output(TRUST_SCREEN);
+    if (restoring) terminal.pane.finishReplay('', '');
+    terminal.clock.time = 31000;
+    terminal.output(' ');
+    await confirmReady(terminal);
+    await confirmReady(terminal);
+    assert.equal(terminal.sent().split('hello\r').length - 1, 1);
+  });
+}
+
+test('警告で監視を外した後にもう一度再起動した場合は、その起動の ready で 1 回だけ送る（#843）', async () => {
+  const terminal = createTimedOutRestartPane();
+  terminal.clock.time = 31000;
+  terminal.fireTimers();
+  terminal.gate.suspend();
+  terminal.gate.observe();
+  terminal.output(READY_SCREEN);
+  terminal.gate.launchWritten('claude', () => true, terminal.options);
+  terminal.answers.shift().resolve(true);
+  await turn();
+  await confirmReady(terminal);
+  assert.equal(terminal.sent(), 'hello\r');
+});

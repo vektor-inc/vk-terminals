@@ -124,10 +124,10 @@ async function restartWithReadiness(readiness) {
 }
 
 for (const [readiness, expectedResult, expectedWrites] of [
-  [SHELL_READY.OK, true, ['setup-hook\r', 'agent\r']],
-  [SHELL_READY.FAILED, true, ['setup-hook\r', 'cleanup-hook\r', 'agent\r']],
-  [SHELL_READY.TIMEOUT, 'shell-not-ready', ['setup-hook\r']],
-  [SHELL_READY.CANCELLED, false, ['setup-hook\r']],
+  [SHELL_READY.OK, true, ['\x05\x15', 'setup-hook\r', 'agent\r']],
+  [SHELL_READY.FAILED, true, ['\x05\x15', 'setup-hook\r', 'cleanup-hook\r', 'agent\r']],
+  [SHELL_READY.TIMEOUT, 'shell-not-ready', ['\x05\x15', 'setup-hook\r']],
+  [SHELL_READY.CANCELLED, false, ['\x05\x15', 'setup-hook\r']],
 ]) {
   test(`再起動は、準備の合図の結果が ${readiness} のとき決まった書き込みと戻り値になる（#843）`, async () => {
     const { result, written, activated } = await restartWithReadiness(readiness);
@@ -169,8 +169,8 @@ function createFakePane({ status = 'ready' } = {}) {
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
 for (const [name, input, expected] of [
-  ['利用者のキー入力', 'l', { result: 'input-cancelled', written: ['setup-hook\r'] }],
-  ['端末が返す応答と通知', '\x1b[I\x1b[24;80R\x1b[?1;2c', { result: true, written: ['setup-hook\r', 'agent\r'] }],
+  ['利用者のキー入力', 'l', { result: 'input-cancelled', written: ['\x05\x15', 'setup-hook\r'] }],
+  ['端末が返す応答と通知', '\x1b[I\x1b[24;80R\x1b[?1;2c', { result: true, written: ['\x05\x15', 'setup-hook\r', 'agent\r'] }],
 ]) {
   test(`再起動の準備中の入力: ${name}（#843）`, async () => {
     const pane = createFakePane();
@@ -312,7 +312,7 @@ test('期限までに準備を確かめられなければ結果を返し、後�
   assert.equal(await restart(), 'shell-not-ready');
   pane.resolveReady(SHELL_READY.OK);
   await sleep(20);
-  assert.deepEqual(pane.written, ['setup-hook\r']);
+  assert.deepEqual(pane.written, ['\x05\x15', 'setup-hook\r']);
 });
 
 test('POST /api/restart-agent は要求の開始からの期限を 30 秒より短くし、再起動の各段階へ渡す（#843）', () => {
@@ -360,7 +360,7 @@ for (const [readiness, attached] of [[SHELL_READY.OK, 1], [SHELL_READY.TIMEOUT, 
     await running;
     assert.equal(writtenAtAttach.length, attached);
     assert.equal(responders.size, attached);
-    if (attached) assert.deepEqual(writtenAtAttach[0], ['setup-hook\r', 'agent\r']);
+    if (attached) assert.deepEqual(writtenAtAttach[0], ['\x05\x15', 'setup-hook\r', 'agent\r']);
   });
 }
 
@@ -781,7 +781,7 @@ for (const [shellName, cwd, move] of [
         },
       };
       assert.equal(await loadRestart(fake, { cwd })(), move === null ? 'move-failed' : true);
-      const setup = status === 'ready' ? ['setup-hook\r'] : [];
+      const setup = status === 'ready' ? ['\x05\x15', 'setup-hook\r'] : [];
       assert.deepEqual(written, move === null ? setup : [...setup, `${move}\r`, 'agent\r']);
     });
   }
@@ -932,10 +932,10 @@ function createPreparedRestart(result, { cwd, shellPath, probedName, during = ()
 }
 
 for (const [label, readiness, probedName, expected, writes] of [
-  ['準備の合図が OK', SHELL_READY.OK, 'zsh', true, ['setup-hook\r', "cd -- '/work dir'\r", 'agent\r']],
-  ['準備の合図が OK でない', SHELL_READY.FAILED, 'zsh', 'move-failed', ['setup-hook\r']],
-  ['停止前の名前が準備の対象と違う', SHELL_READY.OK, 'fish', 'move-failed', ['setup-hook\r']],
-  ['停止前の名前も分からない', SHELL_READY.OK, null, 'move-failed', ['setup-hook\r']],
+  ['準備の合図が OK', SHELL_READY.OK, 'zsh', true, ['\x05\x15', 'setup-hook\r', "cd -- '/work dir'\r", 'agent\r']],
+  ['準備の合図が OK でない', SHELL_READY.FAILED, 'zsh', 'move-failed', ['\x05\x15', 'setup-hook\r']],
+  ['停止前の名前が準備の対象と違う', SHELL_READY.OK, 'fish', 'move-failed', ['\x05\x15', 'setup-hook\r']],
+  ['停止前の名前も分からない', SHELL_READY.OK, null, 'move-failed', ['\x05\x15', 'setup-hook\r']],
 ]) {
   test(`停止後にシェル名を調べられない再起動: ${label}（#843）`, async () => {
     const { restart, written } = createPreparedRestart({ status: 'ready', readiness }, { cwd: '/work dir', probedName });
@@ -1170,4 +1170,42 @@ test('起動し直しの前の待ちは、全体の上限を過ぎたら起動�
   await turn();
   await timers.shift()();
   assert.deepEqual(pane.written, ['agent\r']);
+});
+
+// 入力行に文字が残ったペインの再起動。カーソルを行の途中へ戻した場合も含む。
+for (const shellPath of ['/bin/zsh', '/bin/bash']) {
+  for (const [label, typed] of [['行末', ['leftover']], ['行の途中', ['leftover', '\x1b[D', '\x1b[D']]]) {
+    test(`${path.basename(shellPath)} の入力行に文字が残っていても（カーソルは${label}）、再起動の起動コマンドは 1 回だけ実行される（#843）`, { skip, timeout: 20000 }, async (t) => {
+      const zsh = createSlowZsh(t, { startupSeconds: 0, shellPath });
+      await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+      for (const data of typed) {
+        zsh.shell.write(data);
+        await sleep(100);
+      }
+      assert.equal(await loadRestart(zsh, { shellPath })(), true);
+      await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+      await sleep(500);
+      assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+    });
+  }
+}
+
+test('再起動で行を消す書き込みは起動の書き込みとして送り、取りやめの案内を出さない（#843）', async () => {
+  const pane = createFakePane();
+  const writes = [];
+  pane.shell.write = (data, options) => writes.push([data, options?.launch === true]);
+  const notices = [];
+  const restart = loadRestart(pane, { overrides: { notifyLaunchCancelled: () => notices.push('notice') } });
+  const running = restart();
+  await turn();
+  pane.resolveReady(SHELL_READY.OK);
+  assert.equal(await running, true);
+  assert.deepEqual(writes, [['\x05\x15', true], ['setup-hook\r', true], ['agent\r', true]]);
+  assert.deepEqual(notices, []);
+});
+
+test('前の準備コマンドが未読の再起動は、行を消す操作も含めて何も書かない（#843）', async () => {
+  const { restart, written } = createPreparedRestart({ status: 'not-ready', reason: 'unread' });
+  assert.equal(await restart(), 'shell-unread');
+  assert.deepEqual(written, []);
 });

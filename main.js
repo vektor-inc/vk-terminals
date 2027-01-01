@@ -5473,6 +5473,9 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       };
       if (interruptedByUser()) return cancelByUser();
       if (deadline.expired()) return RESTART_SHELL_NOT_READY;
+      // 入力行に残った文字が準備コマンドにつながると合図が届かないため、先に行を消す。
+      // Ctrl+U だけでは bash がカーソルより後を残すので、Ctrl+E で行末へ移してから消す（この順を保つ）。
+      ptyProcess.write('\x05\x15', { launch: true });
       ptyProcess.write(`${prepared.setupCommand}\r`, { launch: true });
       prepared.markSetupWritten?.();
       // 利用者の入力があれば、合図を待たずに取りやめる。

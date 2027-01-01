@@ -29,12 +29,12 @@ test('再起動は、移動の行の成功を確かめるまで起動コマン�
   await run.start();
   await run.stop();
   await run.ready();
-  assert.equal(run.written.length, 2);
-  assert.ok(run.written[1].startsWith("cd -- '/work' && "));
-  assert.ok(!run.written[1].includes('agent\r'));
+  assert.equal(run.written.length, 3);
+  assert.ok(run.written[2].startsWith("cd -- '/work' && "));
+  assert.ok(!run.written[2].includes('agent\r'));
   await run.move();
   await run.activate();
-  assert.equal(run.written[2], 'agent\r');
+  assert.equal(run.written[3], 'agent\r');
 });
 
 test('移動の合図だけで、掛け直した hook の合図が無ければ起動コマンドを書かない', async () => {
@@ -44,10 +44,10 @@ test('移動の合図だけで、掛け直した hook の合図が無ければ�
   await run.ready();
   run.emit(run.moveSignal('ok').replace(run.readySignal(), ''));
   await settle();
-  assert.equal(run.written.length, 2);
+  assert.equal(run.written.length, 3);
   run.emit(run.readySignal());
   await run.activate();
-  assert.equal(run.written[2], 'agent\r');
+  assert.equal(run.written[3], 'agent\r');
 });
 
 test('移動の時間切れのあとに成功の合図が届いても起動せず、読まれるまで次の行を書かない', async () => {
@@ -95,11 +95,11 @@ test('起動コマンドを書いた直後の最初の出力に信頼確認が�
   const running = restart();
   await turn();
   await turn();
-  assert.deepEqual(written, ['setup\r', 'move\r']);
+  assert.deepEqual(written, ['\x05\x15', 'setup\r', 'move\r']);
   resolveMove('ok');
   assert.equal(await running, true);
   await settle();
-  assert.deepEqual(written, ['setup\r', 'move\r', 'agent\r', '\r']);
+  assert.deepEqual(written, ['\x05\x15', 'setup\r', 'move\r', 'agent\r', '\r']);
 });
 
 // ─── Ctrl+C のあとの入力 ───
@@ -449,7 +449,7 @@ test('移動の合図のあとにプロンプトが表示されれば起動す�
   await wait(80);
   run.emit(run.readySignal());
   await run.activate();
-  assert.equal(run.written[2], 'agent\r');
+  assert.equal(run.written[3], 'agent\r');
 });
 
 // 移動の結果は、シェルの準備の上限と要求の残り時間の、短いほうまで待つ。
@@ -472,7 +472,7 @@ for (const [name, limit, deadline] of [['準備の上限', 30, undefined], ['要
       overrides: { DEFAULT_SHELL_READY_TIMEOUT_MS: limit, RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
     });
     assert.equal(await restart(), 'move-unconfirmed');
-    assert.deepEqual(written, ['setup\r', 'move\r']);
+    assert.deepEqual(written, ['\x05\x15', 'setup\r', 'move\r']);
   });
 }
 
@@ -503,7 +503,7 @@ for (const [name, restartOptions] of [['期限のある再起動', undefined], [
     resolveResult('ok');
     await running;
     assert.equal(result, 'shell-not-ready');
-    assert.deepEqual(written, ['setup\r', 'move\r']);
+    assert.deepEqual(written, ['\x05\x15', 'setup\r', 'move\r']);
   });
 }
 

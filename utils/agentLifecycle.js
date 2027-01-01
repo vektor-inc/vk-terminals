@@ -493,7 +493,7 @@ function createAgentLifecycleStore(options = {}) {
       entry.watchRevision = revision;
       // 起動直後に終了した AI を同じ世代で起動し直す場合（issue #621）も、追跡を最初からやり直す。
       stop(entry);
-      Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
+      Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       // プロンプトフックに未対応のシェルでは、そのまま起動コマンドを送る。
       if (!supportsPromptHook(shellPath, platform)) return { status: 'passthrough', command };
       // 前の準備コマンドが未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待ち、待った分は準備待ちの上限から引く。
@@ -673,7 +673,7 @@ function createAgentLifecycleStore(options = {}) {
         baselineIdentities.set(process.pid, process.lstart);
       }
       stop(entry);
-      Object.assign(entry, { cancelled: false, watchRevision: Symbol('watch'), fastUntil: 0, psFailures: 0, shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, markerBuffer: '', completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
+      Object.assign(entry, { cancelled: false, watchRevision: Symbol('watch'), fastUntil: 0, psFailures: 0, shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
       schedule();
       return true;
     },

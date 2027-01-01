@@ -217,9 +217,31 @@ function releasePendingPaneRestores(panes, outputReplay) {
   }
 }
 
+/**
+ * 保持役のペインの復元が終わるのを待つ。
+ *
+ * @param {object} pane 保持役のペイン
+ * @param {object} options
+ * @param {number} options.timeoutMs 待つ上限
+ * @param {() => boolean} options.isAlive ペインがまだ使えるか
+ * @param {number} [options.pollMs] 確かめる間隔
+ * @returns {Promise<boolean>} 復元が終われば true。上限を過ぎた・ペインが使えなくなった場合は false
+ */
+async function waitForPaneReplay(pane, { timeoutMs, isAlive, pollMs = 100, now = () => performance.now(), setTimer = setTimeout }) {
+  const endsAt = now() + timeoutMs;
+  while (isAlive() && pane.replay) {
+    const remaining = endsAt - now();
+    if (remaining <= 0) return false;
+    await new Promise((resolve) => { setTimer(resolve, Math.min(pollMs, remaining)); });
+  }
+  // 最後の待ちの間に期限を過ぎて終わった復元は、成功にしない。
+  return isAlive() && now() < endsAt;
+}
+
 module.exports = {
   destroyInternalBrowserOnWindowClosed,
   releasePendingPaneRestores,
+  waitForPaneReplay,
   isCloseShortcut,
   planLivePaneReattach,
   applyTitleUpdateToLayout,

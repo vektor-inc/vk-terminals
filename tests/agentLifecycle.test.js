@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { PS_FAILURE_LIMIT, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, parseProcessTable, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates } = require('../utils/agentLifecycle');
+const { PS_FAILURE_LIMIT, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, DEFAULT_SHELL_READY_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, parseProcessTable, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates } = require('../utils/agentLifecycle');
 const { createBackgroundWorkStore } = require('../utils/backgroundWork');
 
 const START = 'Fri Oct 16 10:00:00 2026';
@@ -172,9 +172,17 @@ test('取得待ちが時間切れで止まったときはペインIDと理由を
 });
 
 test('psはshellを介さない固定引数で必要な列を取得する', () => {
-  assert.deepEqual(PS_ARGS, ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=']);
+  assert.deepEqual(PS_ARGS, ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=,ucomm=']);
   const parsed = parseProcessTable(` 10 1 10 20 Ss ${START}\n 20 10 20 20 T ${START}\n`);
   assert.deepEqual(parsed.get(20), row(20, 10, 20, 20, 'T'));
+});
+
+test('プロセス一覧の最後の ucomm は、空白を含んでも起動時刻と分けて読み、無ければ持たない（#843）', () => {
+  const parsed = parseProcessTable(` 10 1 10 20 Ss ${START}     Web Content\n 20 10 20 20 S+ ${START}\n`);
+  assert.equal(parsed.get(10).lstart, START);
+  assert.equal(parsed.get(10).ucomm, 'Web Content');
+  assert.equal(parsed.get(20).lstart, START);
+  assert.equal('ucomm' in parsed.get(20), false);
 });
 
 test('シェルと異なる前景groupにシェル子孫がいる場合だけrunning', () => {
@@ -453,10 +461,11 @@ test('readyと前景group切替後に両世代の裏作業を検知し終了時�
     const token = store.initialize('pane', generation);
     const prepared = await store.prepare('pane', generation, token, 10, 'claude', '/bin/zsh');
     assert.equal(prepared.status, 'ready');
-    assert.equal(timers[0].delay, 750);
+    // 準備の期限までの残り時間。
+    assert.ok(timers[0].delay <= DEFAULT_SHELL_READY_TIMEOUT_MS && timers[0].delay > DEFAULT_SHELL_READY_TIMEOUT_MS - 1000);
     const marker = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
     store.filterOutput('pane', `${READY_MARKER_PREFIX}${marker}:ok\x07`);
-    assert.equal(await prepared.ready, true);
+    assert.equal(await prepared.ready, 'ok');
     assert.equal(await store.activate('pane', generation, token), true);
     assert.equal(timers[1].delay, 750);
     processes = table(row(10, 1, 10, 20), row(20, 10, 20, 20), row(30, 20, 30, 0));
@@ -500,11 +509,31 @@ test('baseline取得失敗と世代変更によるcancelを区別し、旧prepar
   assert.equal(store.get('1', 1), null);
   await store.close();
 
-  const failed = createAgentLifecycleStore({ listProcesses: () => Promise.reject(new Error('ps failed')) });
-  const failedToken = failed.initialize('1', 1);
-  assert.deepEqual(await failed.prepare('1', 1, failedToken, 10, 'claude', '/bin/zsh'), { status: 'passthrough', command: 'claude' });
-  assert.equal(failed.get('1', 1), null);
 });
+
+// 合図に対応するシェルでは、PID やプロセス一覧で追跡できなくても合図を待つ。
+for (const [name, shellPid, listProcesses] of [
+  ['プロセス一覧を取得できない', 10, () => Promise.reject(new Error('ps failed'))],
+  ['一覧に PID が無い', 99, async () => table(row(10, 1, 10, 10))],
+  ['PID が無効', 0, () => { throw new Error('should not run'); }],
+]) {
+  test(`${name}ときも準備の合図を待ち、来なければ起動コマンドを送らせない（#843）`, async () => {
+    const timers = [];
+    const store = createAgentLifecycleStore({
+      listProcesses,
+      setTimer: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+      clearTimer: () => {},
+    });
+    const token = store.initialize('1', 1);
+    const prepared = await store.prepare('1', 1, token, shellPid, 'claude', '/bin/zsh');
+    assert.equal(prepared.status, 'ready');
+    timers[0].callback();
+    assert.equal(await prepared.ready, 'timeout');
+    // 追跡できないときの状態は「不明」。
+    assert.equal(store.get('1', 1), null);
+    await store.close();
+  });
+}
 
 test('Windowsでは監視せずnullを維持する', async () => {
   const store = createAgentLifecycleStore({ platform: 'win32', listProcesses: () => { throw new Error('should not run'); } });
@@ -541,7 +570,7 @@ test('ready markerは画面から除去してhook待機を解決する', async (
   const markerToken = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
   const ready = `${READY_MARKER_PREFIX}${markerToken}:ok${String.fromCharCode(7)}`;
   assert.equal(store.filterOutput('1', `before${ready}after`), 'beforeafter');
-  assert.equal(await prepared.ready, true);
+  assert.equal(await prepared.ready, 'ok');
   assert.equal(await store.activate('1', 1, token), true);
   await store.close();
 });
@@ -645,13 +674,44 @@ test('世代更新とdeleteはpoll・取得期限timerを回収する', async ()
 
 test('新規起動とrestartの双方が書き込み前baseline取得を通る', () => {
   const source = fs.readFileSync(require.resolve('../main'), 'utf8');
-  assert.match(source, /prepareCommand: \(command\) => agentLifecycles\.prepare\(id, 1, initialLaunchToken, ptyProcess\.pid, command, shell\)/);
-  assert.match(source, /prepareWrite: \(launch, command\) => agentLifecycles\.prepare\(termId, launch\.generation, launch\.launchToken/);
+  assert.match(source, /prepareCommand: \(command, \{ relaunch, canWrite \}\) => agentLifecycles\.prepare\(id, 1, initialLaunchToken, ptyProcess\.pid, command, shell, \{ write:/);
+  assert.match(source, /prepareWrite: \(launch, command, canWrite\) => agentLifecycles\.prepare\(termId, launch\.generation, launch\.launchToken/);
   assert.match(source, /ptyShellExecutables\.set\(id, shell\)[\s\S]*?ptyShellExecutables\.get\(request\.termId\)/);
   assert.match(source, /ptyProcess\.onExit[\s\S]*?ptyShellExecutables\.delete\(id\)/);
   assert.match(source, /async function restartAgentInTerminal[\s\S]*?lifecycleLaunch\.cancelPending\(\);[\s\S]*?await stopAgentChildren/);
-  assert.match(source, /const hookReady = await prepared\.ready;[\s\S]*?await lifecycleLaunch\.activate\(launch\);[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
-  assert.match(source, /const prepared = await lifecycleLaunch\.prepareWrite\(launch, command\);[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`\)/);
+  assert.match(source, /const readiness = await deadline\.race\(Promise\.race\(\[prepared\.ready,[\s\S]*?await deadline\.race\(lifecycleLaunch\.activate\(launch\),[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\)/);
+  assert.match(source, /const prepared = await deadline\.race\(lifecycleLaunch\.prepareWrite\(launch, command, canWrite\),[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\)/);
+});
+
+for (const [name, settle, expected] of [
+  ['上限まで合図が無い', ({ timers }) => timers.find((timer) => timer.delay === DEFAULT_SHELL_READY_TIMEOUT_MS).callback(), 'timeout'],
+  ['待ちの間の取り消し', ({ store }) => store.cancelPending('1', 1), 'cancelled'],
+  ['ペインの削除', ({ store }) => store.delete('1'), 'cancelled'],
+  ['準備に失敗した合図', ({ store, marker }) => store.filterOutput('1', `${READY_MARKER_PREFIX}${marker}:fail\x07`), 'failed'],
+]) {
+  test(`準備の合図の待ちの結果を区別する: ${name}（#843）`, async () => {
+    const timers = [];
+    const store = createAgentLifecycleStore({
+      listProcesses: async () => table(row(10, 1, 10, 10)),
+      setTimer: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+      clearTimer: () => {},
+      now: () => 0,
+    });
+    const token = store.initialize('1', 1);
+    const prepared = await store.prepare('1', 1, token, 10, 'claude', '/bin/zsh');
+    const marker = store.getEntry('1', 1).marker;
+    settle({ store, timers, marker });
+    assert.equal(await prepared.ready, expected);
+    // 後から合図が届いても結果は変わらず、画面には出さない。
+    assert.equal(store.filterOutput('1', `${READY_MARKER_PREFIX}${marker}:ok\x07`), expected === 'cancelled' ? store.filterOutput('1', `${READY_MARKER_PREFIX}${marker}:ok\x07`) : '');
+    assert.equal(await prepared.ready, expected);
+    await store.close();
+  });
+}
+
+test('準備の合図の上限は、AIプロセスの検出待ちより長く、VK Orchestratorの受領確認より十分短い（#843）', () => {
+  assert.equal(DEFAULT_ACQUISITION_TIMEOUT_MS, 750);
+  assert.equal(DEFAULT_SHELL_READY_TIMEOUT_MS, 15_000);
 });
 
 test('状態マージはagentCommandState APIの後方互換を維持する', () => {
@@ -835,7 +895,7 @@ test('実PTY: bashの既存PROMPT_COMMAND完了後だけreadyとなり、AI grou
     await waitFor(() => output.includes(externalOutput), 15000, `世代${generation}の既存PROMPT_COMMAND実行開始`);
     assert.equal(store.get('bash', generation), null);
     fs.writeFileSync(gate, '');
-    assert.equal(await prepared.ready, true);
+    assert.equal(await prepared.ready, 'ok');
     assert.ok(output.includes(externalOutput));
     assert.equal(await store.activate('bash', generation, token), true);
     shell.write(`${prepared.command}\r`);
@@ -876,7 +936,7 @@ test('実PTY: bash文字列の末尾構文を壊さず、完了後にPROMPT_COMM
     const token = store.initialize('bash-edge', generation);
     const prepared = await store.prepare('bash-edge', generation, token, shell.pid, `${process.execPath} -e 'setTimeout(()=>{},120)'`, '/bin/bash');
     shell.write(`${prepared.setupCommand}\r`);
-    assert.equal(await prepared.ready, true);
+    assert.equal(await prepared.ready, 'ok');
     if (expectedOutput) assert.ok(output.includes(expectedOutput), `${label}: 既存prompt処理が実行されていない`);
     await store.activate('bash-edge', generation, token);
     shell.write(`${prepared.command}\r`);
@@ -906,7 +966,7 @@ test('実PTY: bash hookのsetup待機中cancelは既存値を復元して一時�
   const prepared = await store.prepare('bash-cancel', 1, token, shell.pid, 'never-written', '/bin/bash');
   shell.write(`${prepared.setupCommand}\r`);
   store.initialize('bash-cancel', 2);
-  assert.equal(await prepared.ready, false);
+  assert.equal(await prepared.ready, 'cancelled');
   shell.write(`${prepared.cleanupCommand}\r`);
   shell.write(`case "$(declare -p PROMPT_COMMAND)" in *'trailing comment'*) printf 'RESTORED:yes\\n';; *) printf 'RESTORED:no\\n';; esac; if compgen -A variable vk_agent_ | grep -q . || compgen -A function vk_agent_ | grep -q .; then printf 'TEMP:leaked\\n'; else printf 'TEMP:clean\\n'; fi\r`);
   await waitFor(() => output.includes('RESTORED:yes') && output.includes('TEMP:clean'));

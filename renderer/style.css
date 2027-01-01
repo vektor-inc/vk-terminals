@@ -1681,8 +1681,9 @@ body:has(.settings-overlay, .confirm-overlay) .vk-download-notice .vk-download-n
   outline-offset: -2px;
 }
 .vk-toast-phrase { white-space: nowrap; }
+.vk-toast:has(> .vk-toast-button:not([hidden])) { padding-bottom: 12px; }
 .vk-toast-button {
-  margin-top: 8px;
+  margin-top: 6px;
   padding: 4px 10px;
   border-radius: 5px;
   border: 1px solid var(--vktm--color--border-interactive);

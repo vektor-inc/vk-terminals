@@ -38,12 +38,13 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 作成時と再起動
     getReadyPatternForEngine: require('../utils/trustPromptWatcher').getReadyPatternForEngine,
     createTrustPromptGate: require('../utils/trustPromptGate').createTrustPromptGate,
     RESOLVED_TRUST_WINDOW_MS: 10000, RESOLVED_READY_GRACE_MS: 1000, isFirstTerminal: false, taskPolicyLaunch: false,
-    ptyProcess: { write: value => written.push(value) }, ptys: new Map([['7', {}]]), paneCreationTrustWatchers: new Map(),
+    ptyProcess: { write: value => written.push(value) }, ptys: new Map([['7', {}]]), paneCreationTrustWatchers: new Map(), paneLaunchGates: new Map(),
     stripAnsiForPattern: text => text, shellReady: null, clearTimeout() {}, console: { log() {}, warn() {} }, LOG_PREFIX: 'test',
   });
   const start = source.indexOf('  let promptWatcher = null;', source.indexOf('function createTerminalPane'));
   const end = source.indexOf('  let setupInput = null;', start);
   vm.runInContext(source.slice(start, end), context);
+  vm.runInContext("paneLaunchGates.get('7').launchWritten()", context);
   vm.runInContext('promptWatcher("Do you trust the files in this folder?\\nYes, I trust this folder")', context);
   assert.deepEqual(written, []);
   // 起動し直し・会話の引き継ぎも同じ main の分岐を通り、自動承認の監視を付けない。

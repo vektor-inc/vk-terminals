@@ -77,20 +77,11 @@ function getReadyPatternForEngine(engine) {
  * @returns {{ dispose: () => void }} 監視を止めるための disposable（dispose は冪等・
  *   複数回呼んでも安全）。
  *
- * 既知の未対応事項（issue #392・安藤の指摘・LOW-G）: attach は呼び出し側が pty へ
- * 書き込む行（restart-agent の場合は `cd` コマンド）より前に行われるため、シェルが
- * エコーバックする cd 行（cwd のディレクトリ名を含む）がバッファに入りうる。cwd の
- * ディレクトリ名がたまたま信頼確認の文言を含んでいた場合、本物のプロンプトが出る前に
- * 誤って Enter を送り、一発限りの trustHandled を使い切ってしまう可能性がある。
- * かつてこのモジュールは対策として resetBuffer() を提供していたが、呼び出し側
- * （main.js の restartAgentInTerminal）の attach からその呼び出しまでは await を挟まない
- * 完全な同期処理であり、エコーが届くのはさらに後（node-pty の書き込みは setImmediate
- * 経由）だったため、resetBuffer() を呼ぶ時点ではバッファは常に空で、実効性が無かった
- * （安藤の実機確認）。効いていない防御をコード上に残すと「対応済み」に見えてしまうため
- * 撤去した。実害は「自動 Enter が空振りし、手動で1回 Enter を押す必要が出る」という
- * 安全側の失敗であり、確実に塞ごうとするとエコー文字列の分断・エコーしないシェル設定
- * 等の新しい失敗経路を増やすため、この PR の主題（信頼確認プロンプトを経由していなかった
- * HIGH の修正）に対して釣り合わないと判断し、未対応のまま残している。
+ * 既知の未対応事項（issue #392・安藤の指摘・LOW-G）: restart-agent は起動コマンドを書いた直後に
+ * 取り付けるため、シェルがエコーバックする行（移動先のディレクトリ名を含む）がバッファに入りうる。
+ * ディレクトリ名がたまたま信頼確認の文言を含んでいた場合、本物のプロンプトが出る前に誤って Enter を
+ * 送り、一発限りの trustHandled を使い切ってしまう可能性がある。実害は「自動 Enter が空振りし、
+ * 手動で1回 Enter を押す必要が出る」という安全側の失敗のため、未対応のまま残している。
  */
 function attachTrustAutoResponder(ptyProcess, options = {}) {
   const {
@@ -149,9 +140,11 @@ function attachTrustAutoResponder(ptyProcess, options = {}) {
     if (trustGate.canAutoRespondToPrompt(buffer, nowValue, recentOutput)) {
       trustGate.markTrustHandled();
       buffer = '';
-      log('trust prompt detected after restart, sending Enter');
-      if (isAlive()) {
-        ptyProcess.write('\r');
+      if (!skipsAutoInput(ptyProcess, 'trust prompt Enter', log)) {
+        log('trust prompt detected after restart, sending Enter');
+        if (isAlive()) {
+          ptyProcess.write('\r');
+        }
       }
       stopIfDone(nowValue);
       return;
@@ -170,7 +163,22 @@ function attachTrustAutoResponder(ptyProcess, options = {}) {
   };
 }
 
+/**
+ * 画面の復元中は、画面を見て自動で送る入力を送らない。送らないと決めた場合はログを残す。
+ *
+ * @param {{ replay?: object|null }} ptyProcess - 送り先。保持役のペインは復元中だけ replay を持つ。
+ * @param {string} label - ログに出す入力の名前。
+ * @param {(message: string) => void} log - ログの出力先。
+ * @returns {boolean} 送らない場合は true。
+ */
+function skipsAutoInput(ptyProcess, label, log) {
+  if (!ptyProcess.replay) return false;
+  log(`screen is being restored, ${label} was not sent`);
+  return true;
+}
+
 module.exports = {
+  skipsAutoInput,
   getReadyPatternForEngine,
   attachTrustAutoResponder,
 };

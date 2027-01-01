@@ -1651,18 +1651,18 @@ test('restart-agent: 到達確認前と待機後に存在・世代を確認し�
   };
   const earlyNotFoundAt = at('if (!ptys.has(request.termId))');
   const earlyMismatchAt = at('generationBeforeReachabilityCheck');
-  const dryRunAt = at('{ dryRun: true, cwd: request.cwd }');
+  const dryRunAt = at('{ dryRun: true, cwd: request.cwd, spawnSync: git.spawnSync }');
   const waitAt = at('restartAgentOperations.get(request.termId)))');
   const notFoundAt = handler.indexOf('if (!ptyProcess)', waitAt);
   const mismatchAt = handler.indexOf('generation mismatch', waitAt);
-  const prepareAt = at('resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1 })');
+  const prepareAt = at('resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1, spawnSync: git.spawnSync })');
   const operationAt = at('restartAgentInTerminal(ptyProcess');
   assert.ok(earlyNotFoundAt < earlyMismatchAt && earlyMismatchAt < dryRunAt);
   assert.ok(dryRunAt < waitAt && waitAt < notFoundAt && notFoundAt < mismatchAt && mismatchAt < prepareAt && prepareAt < operationAt);
   // 本番の準備から operation の登録までに await を挟まない（直列化の隙間を作らない）。
   assert.equal(/await/.test(handler.slice(prepareAt, at('claimPaneRestartSlot(request.termId)'))), false);
   // 停止失敗・PTY 消滅・例外のどれでも、起動に使われなかった専用フォルダを回収する。
-  assert.ok(/finally \{\s*if \(!launchHomeInUse\) \{?\s*launchResolution\.discard\(\);/.test(handler));
+  assert.ok(/finally \{\s*if \(!launchHomeInUse && !launchAttempted\) \{\s*if \(pendingCopy\) pendingCopy\.finally\(\(\) => launchResolution\.discard\(\)\);\s*else launchResolution\.discard\(\);/.test(handler));
   assert.ok(handler.indexOf('launchHomeInUse = true;') > handler.indexOf("error: 'failed to stop agent'"));
 });
 
@@ -2393,9 +2393,12 @@ test('main.js: new-pane と restart-agent は同じ GitHub 到達確認ゲート
   const contextStart = mainSource.indexOf("url.pathname === '/api/codex-policy-context'");
   const restartStart = mainSource.indexOf("url.pathname === '/api/restart-agent'");
   const closePaneStart = mainSource.indexOf("url.pathname === '/api/close-pane'");
-  const gateCall = 'runGitHubReachabilityGate(policyCheck, { check: githubReachabilityCheck, proceed:';
-  assert.equal(mainSource.slice(newPaneStart, contextStart).split(gateCall).length - 1, 1);
-  assert.equal(mainSource.slice(restartStart, closePaneStart).split(gateCall).length - 1, 1);
+  const gateCall = (check) => `runGitHubReachabilityGate(policyCheck, { check: ${check}, proceed:`;
+  assert.equal(mainSource.slice(newPaneStart, contextStart).split(gateCall('githubReachabilityCheck')).length - 1, 1);
+  // 再起動は、同じ確認を要求の残り時間で打ち切る（issue #843）。
+  const restart = mainSource.slice(restartStart, closePaneStart);
+  assert.equal(restart.split(gateCall('boundedReachabilityCheck')).length - 1, 1);
+  assert.match(restart, /const boundedReachabilityCheck = async \(options\) => \{[\s\S]{0,400}?await githubReachabilityCheck\(\{ \.\.\.options, timeoutMs: /);
 });
 
 // issue #578: 引数にシェル特殊文字を含むと Codex は許可ルールに一致しないと扱い、ランチャーが sandbox 内で呼ばれて 78 で止まる。再開後に同じ 78 を繰り返さないよう案内する。

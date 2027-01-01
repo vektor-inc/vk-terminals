@@ -185,7 +185,7 @@ function markSignaled(termination) {
   if (termination.stage === 'before-signal') termination.stage = 'unconfirmed';
 }
 
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, waitForReplay = () => null, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -592,9 +592,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 画面の条件はもう確かめない。終了を確かめた印（cliStopped）は、今の AI の側の確認まで済んでから立てる（afterStop）。
         let recordedStop;
         if (reused) {
+          // 画面の復元中は書き込みが保留される。控えた配下も含めて何も止める前に、終わるのを待つ。終わらなければ次の周期でやり直す。
+          const replaying = waitForReplay(termId);
+          if (replaying && !(await replaying)) return { cancelled: true };
           try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop, onSignal }); }
           catch (error) { termination.reason = 'stop-failed'; throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         }
+        const stoppedRecorded = gatePassed; // 控えた配下へ終了の指示を送った。
         // 控えた配下への指示を見送った回は、今の AI の終了へ進まない。結果は、今の AI の終了の直前に見送った場合と同じ形にする。
         const restartOld = () => restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
           contextFile = safeContextFile(dataDirectory, options.residentContextFile);
@@ -620,6 +624,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           try { restarted = await restartOld(); }
           catch (error) { if (prepared && termination.stage === 'before-signal') termination.reason = 'stop-failed'; throw error; }
         }
+        // 指示を送ったあとは見送りにせず、下の起動できなかった失敗として扱う。
+        if (restarted === 'deferred' && stoppedRecorded) restarted = false;
         if (restarted === 'deferred') return { cancelled: true };
         // 旧起動の失敗で上限に達した。起動コマンドは書いていない。
         if (restarted === 'exhausted') return { exhausted: true };

@@ -127,6 +127,7 @@ const ON_CHANNELS = new Set([
   'addon-widgets:update',
   'terminal:data',
   'terminal:replay-start',
+  'terminal:launch-cancelled',
   'terminal:screen-refresh',
   'terminal:agent-lifecycles',
   'terminal:pane-screen-request',

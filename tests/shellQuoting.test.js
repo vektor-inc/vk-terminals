@@ -214,11 +214,17 @@ test('restart-agent は移動のコマンドを共通の処理で作り、AI を
   const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.doesNotMatch(mainSource, /cd -- /);
   const handler = mainSource.slice(mainSource.indexOf("url.pathname === '/api/restart-agent'"));
-  const commandAt = handler.indexOf('buildChangeDirectoryCommand(request.cwd, ptyShellExecutables.get(request.termId))');
-  const rejectedAt = handler.indexOf('changeDirectoryCommand === null');
+  const commandAt = handler.indexOf('agentLifecycles.readShellName(');
+  const rejectedAt = handler.indexOf("buildChangeDirectoryCommand(request.cwd, runningShell || 'sh') === null");
   const launchAt = handler.indexOf('launchResolution = resolveCodexLaunchOptions(');
-  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand)');
+  const restartAt = handler.indexOf('restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, {');
   assert.ok(commandAt >= 0 && rejectedAt > commandAt && launchAt > rejectedAt && restartAt > launchAt);
   const restartFunction = mainSource.slice(mainSource.indexOf('async function restartAgentInTerminal'));
-  assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\}\\r`\)/);
+  // 移動の行は、実際に動いているシェルに合わせて作る。
+  assert.match(restartFunction, /buildRestartMoveCommand\(request\.cwd, prepared\.shellName \|\| confirmed, /);
+  // AI を止める前に確かめた名前も、再起動の処理へ渡す。
+  assert.match(handler, /probedShell: \{ ptyProcess: probedPty, generation: request\.expectedGeneration, name: runningShell \}/);
+  assert.match(restartFunction, /ptyProcess\.write\(`\$\{moveCommand\}\\r`, \{ launch: true \}\)/);
+  // 準備を確かめたシェルには、移動の行を先に送り、成功してから起動する（issue #843）。
+  assert.match(restartFunction, /prepared\.prepareMove\(moveCommand, \{ hooked: [^}]+\}\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`, \{ launch: true \}\)/);
 });

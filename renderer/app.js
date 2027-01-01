@@ -2721,6 +2721,17 @@ VKIpc.on('terminal:agent-lifecycles', states => {
   }
 });
 
+// AI の自動起動の取りやめは、ペインの中の表示が消えても読めるよう、閉じるまで画面の隅に出す。
+VKIpc.on('terminal:launch-cancelled', (id, { resident, message }) => {
+  // 通常のペインは見出しの番号、常駐エージェントは名前で、どれの案内かを示す。
+  let prefix = `${getPaneIdBadgeLabel(id)}：`;
+  if (resident) {
+    const name = residentSidebar?.definitionForTermId(id)?.name;
+    prefix = name ? `常駐エージェント「${name}」：` : '常駐エージェント：';
+  }
+  showGenericToast(prefix + message, 'default', { persistent: true, key: 'launch-cancelled' });
+});
+
 VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === id);
   if (!paneId || !terminals[paneId]) return;
@@ -3046,6 +3057,8 @@ function ensureExternalUrlToast() {
   closeButton.className = 'vk-toast-button vk-toast-close';
   closeButton.textContent = '閉じる';
   closeButton.hidden = true;
+  // マウスで閉じても端末のフォーカスを残し、続けて打った文字が消えないようにする。
+  closeButton.addEventListener('mousedown', (event) => event.preventDefault());
   closeButton.addEventListener('click', hideExternalUrlToast);
   toast.appendChild(closeButton);
 

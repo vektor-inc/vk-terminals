@@ -364,6 +364,7 @@ function restartEndpoint({ protectedNow, onGate = () => {} }) {
     validateCodexLaunchOptions: () => true, validateClaudeSettingsPresetForEngine: () => true, isValidConversationId: () => true,
     isExistingDirectory: async () => true, ptys: new Map([['7', {}]]), agentGenerations: new Map([['7', 1]]),
     isProtectedResidentPane: () => protectedNow.value,
+    createBoundedSpawnSync: require('../utils/paneLaunchRun').createBoundedSpawnSync, RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000,
     resolveCodexLaunchOptions: () => { calls.policy++; return { ok: true }; },
     locateResumeConversation: async () => ({ ok: true }),
     githubReachabilityCheck: () => {},
@@ -371,6 +372,8 @@ function restartEndpoint({ protectedNow, onGate = () => {} }) {
     ptyShutdownGate: { isPaneCreationBlocked: () => false }, win: { isDestroyed: () => false },
     restartAgentOperations: new Map(), RESTART_AGENT_QUEUE_TIMEOUT_MS: 1000,
     claimPaneRestartSlot: () => { calls.slot++; return { slot: {}, release() {} }; },
+    createDeadline: require('../utils/paneLaunchRun').createDeadline, RESTART_AGENT_DEADLINE_MS: 25000,
+    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, GITHUB_REACHABILITY_TIMEOUT_MS: 10000,
     Date, Promise, setTimeout, clearTimeout, console: { error() {}, warn() {} }, LOG_PREFIX: 'test',
   };
   const run = vm.runInNewContext(`(function (req, res, url) { ${block} })`, context);
@@ -427,7 +430,7 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   const requests = new Map([['req', { sender: 'main-sender', frame, generation: 0, finish: state => finished.push(state) }], ['old', { sender: 'main-sender', frame, generation: -1, finish: state => finished.push(state) }]]);
   const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, isInternalBrowserSender: event => event.trusted === true,
     ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, getRenderGeneration: () => 0, sameFrame: (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId, residentRuntime: null,
-    disarmTrustAutomationForUserInput() {}, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
+    disarmTrustAutomationForUserInput() {}, paneLaunchRuns: { noteInput() {} }, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
     silentWriteRefresher: { noteWrite() {} }, isTerminalQueryReplyOnly: () => false, isTerminalFocusNotificationOnly: () => false };
   const response = source.indexOf("ipcMain.on('terminal:pane-screen-response'");
   vm.runInNewContext(source.slice(response, source.indexOf('function requestPaneScreen', response)), context);

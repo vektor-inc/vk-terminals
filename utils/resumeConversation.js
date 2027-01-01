@@ -85,7 +85,7 @@ async function isRegularFile(filePath, onUnreadable) {
  * @param {{ conversationId: string, cwd?: string, claudeConfigDir: string }} params
  * @returns {Promise<{ ok: true } | { ok: false, status: number, error: string }>}
  */
-async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable }) {
+async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable, isExpired = () => false }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   const projectsDir = path.join(claudeConfigDir, 'projects');
   let entries;
@@ -110,11 +110,13 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
   });
   // リンクの作業フォルダは会話の置き場にしない。この会話のファイルが先にあるものだけを知らせる。
   for (const entry of entries.filter((item) => item.isSymbolicLink())) {
+    if (isExpired()) break;
     await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), reporterFor(entry.name));
   }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
+    if (isExpired()) break;
     if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), reporterFor(name))) holders.push(name);
   }
   if (holders.length === 0) return { ok: false, status: 404, error: 'conversation not found' };
@@ -134,7 +136,7 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
  * @param {string} conversationId
  * @returns {Promise<{ sessionsDir: string, relativeDir: string[], fileName: string, filePath: string } | null>}
  */
-async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
+async function findCodexRollout(sessionsDirs, conversationId, onUnreadable, { isExpired = () => false } = {}) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
   const fileNamePattern = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${conversationId}\\.jsonl$`);
   // リンクのフォルダは探さない。先にこの会話のファイル名があるかだけを確かめて知らせる。levels は下に残る月・日の階層の数。
@@ -149,7 +151,9 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
     }
   };
   // levels が null ならファイルを、数ならフォルダを列挙する。
+  // 呼び出し側の期限を過ぎたら、残りのフォルダは読まない。
   const listNames = async (dir, test, levels = null) => {
+    if (isExpired()) return [];
     const wantDirectory = levels !== null;
     try {
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -188,7 +192,7 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
  *   taskPolicy が true のときはタスク専用 CODEX_HOME の sessions（member 用を除く）だけ、false のときは個人の CODEX_HOME の sessions だけを探す。
  * @returns {Promise<{ ok: true, rollout: object } | { ok: false, status: number, error: string }>}
  */
-async function locateCodexConversation({ conversationId, taskPolicy, personalCodexHome, listTaskSessionDirs }) {
+async function locateCodexConversation({ conversationId, taskPolicy, personalCodexHome, listTaskSessionDirs, isExpired = () => false }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   let dirs;
   if (taskPolicy) {
@@ -200,61 +204,66 @@ async function locateCodexConversation({ conversationId, taskPolicy, personalCod
   } else {
     dirs = [path.join(personalCodexHome, SESSIONS_DIR_NAME)];
   }
-  const rollout = await findCodexRollout(dirs, conversationId);
+  const rollout = await findCodexRollout(dirs, conversationId, undefined, { isExpired });
   if (!rollout) return { ok: false, status: 404, error: 'conversation not found' };
   return { ok: true, rollout };
 }
 
 /**
- * 見つけた rollout を、新しい専用 CODEX_HOME の sessions へ複製する（同期処理）。
+ * 見つけた rollout を、新しい専用 CODEX_HOME の sessions へ複製する。
  * 呼ぶのは旧世代の AI を止めた後（書き込みが終わってから）にする。
  * 移動・リンクにはしない: 元の世代の会話を残し、専用 CODEX_HOME 同士の分離を保つため。
  * 元ファイルは開く時点でリンクを辿らず、開いた記述子が実体のファイルであることを確かめて、その記述子から読む。
  * 複製先は検証済みの年月日・ファイル名だけで組み立て、新規作成（既にあるファイルは上書きしない）・モード 0o600 で開く。
+ * 読み書きは非同期で行い、要求の期限のタイマーを止めない（issue #843）。
  * @param {{ sessionsDir: string, filePath: string, relativeDir: string[], fileName: string }} rollout findCodexRollout の結果
  * @param {string} policyHome 新しい専用 CODEX_HOME（main.js が今作ったフォルダ）
  * @param {object} [fsImpl] テスト用
- * @returns {{ ok: true } | { ok: false, error: string }}
+ * @param {{ isExpired?: () => boolean }} [options] true を返したら中断し、途中の複製を消す
+ * @returns {Promise<{ ok: true } | { ok: false, error: string }>}
  */
-function copyRolloutIntoPolicyHome(rollout, policyHome, fsImpl = fs) {
+async function copyRolloutIntoPolicyHome(rollout, policyHome, fsImpl = fs, { isExpired = () => false } = {}) {
   const failure = { ok: false, error: 'conversation could not be handed over' };
-  let sourceFd = null;
-  let targetFd = null;
+  let source = null;
+  let targetHandle = null;
   let target = null;
   try {
     // 元ファイルの置き場が、探索で見つけた sessions/YYYY/MM/DD の実パスと一致することを確かめる。
     const expectedDir = path.join(rollout.sessionsDir, ...rollout.relativeDir);
-    if (fsImpl.realpathSync(path.dirname(rollout.filePath)) !== expectedDir) return failure;
-    const homeStat = fsImpl.lstatSync(policyHome);
+    if (await fsImpl.promises.realpath(path.dirname(rollout.filePath)) !== expectedDir) return failure;
+    const homeStat = await fsImpl.promises.lstat(policyHome);
     if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) return failure;
 
-    sourceFd = fsImpl.openSync(rollout.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    if (!fsImpl.fstatSync(sourceFd).isFile()) return failure;
+    source = await fsImpl.promises.open(rollout.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    if (!(await source.stat()).isFile()) return failure;
 
     const targetDir = path.join(policyHome, SESSIONS_DIR_NAME, ...rollout.relativeDir);
-    fsImpl.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-    target = path.join(targetDir, rollout.fileName);
-    targetFd = fsImpl.openSync(
-      target,
+    await fsImpl.promises.mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const targetPath = path.join(targetDir, rollout.fileName);
+    targetHandle = await fsImpl.promises.open(
+      targetPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
       0o600,
     );
+    target = targetPath;
     const buffer = Buffer.alloc(64 * 1024);
-    let bytesRead;
-    while ((bytesRead = fsImpl.readSync(sourceFd, buffer, 0, buffer.length, null)) > 0) {
+    for (;;) {
+      if (isExpired()) throw new Error('expired');
+      const { bytesRead } = await source.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
       let written = 0;
-      while (written < bytesRead) written += fsImpl.writeSync(targetFd, buffer, written, bytesRead - written);
+      while (written < bytesRead) written += (await targetHandle.write(buffer, written, bytesRead - written)).bytesWritten;
     }
     return { ok: true };
   } catch (_error) {
     // 途中まで書いた複製は残さない（複製先は今回新規に作ったファイルだけ）。
-    if (targetFd !== null && target !== null) {
-      try { fsImpl.unlinkSync(target); } catch (_unlinkError) { /* 専用フォルダごと回収される */ }
+    if (target !== null) {
+      try { await fsImpl.promises.unlink(target); } catch (_unlinkError) { /* 専用フォルダごと回収される */ }
     }
     return failure;
   } finally {
-    if (sourceFd !== null) { try { fsImpl.closeSync(sourceFd); } catch (_error) { /* 閉じられなくても結果は変わらない */ } }
-    if (targetFd !== null) { try { fsImpl.closeSync(targetFd); } catch (_error) { /* 同上 */ } }
+    if (source !== null) { try { await source.close(); } catch (_error) { /* 閉じられなくても結果は変わらない */ } }
+    if (targetHandle !== null) { try { await targetHandle.close(); } catch (_error) { /* 同上 */ } }
   }
 }
 

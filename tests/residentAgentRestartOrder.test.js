@@ -87,7 +87,7 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, pendingStop: token => state.ledger.pending().find(([, owner]) => owner === token)?.[0] || null, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal, ownerToken } = {}) => {
+    getStartupDir: () => state.startupDir || directory, waitForReplay: id => state.waitForReplay?.(id), restart, pendingStop: token => state.ledger.pending().find(([, owner]) => owner === token)?.[0] || null, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal, ownerToken } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
       if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal, onSignal, ownerToken });
       await state.onStopPane?.();
@@ -3046,12 +3046,19 @@ function wireMainRestart(w) {
   };
   const context = {
     setTimeout, RESIDENT_CLEAR_INPUT_DELAY_MS: 1,
+    PANE_REPLAY_WAIT_MS: 30, waitForPaneReplay: require('../utils/windowLifecycle').waitForPaneReplay,
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
+    supportsPromptHook: () => false, externalSends: { whenDone: () => null, block: () => () => {} }, notifyLaunchCancelled() {},
+    RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
+    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 5,
+    RESTART_SHELL_NOT_READY: 'shell-not-ready', SHELL_READY: require('../utils/agentLifecycle').SHELL_READY, paneLaunchGates: new Map(),
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
+    paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
+    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
     claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
     bindHolderBackgroundWork() {}, win: null, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),
     agentGenerations: { get: () => 1, increment: () => 2 },
-    agentLifecycles: { cancelPending() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
+    agentLifecycles: { cancelPending() {}, noteInput() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
     RESOLVED_TRUST_WINDOW_MS: 0, RESOLVED_READY_GRACE_MS: 0, workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {} }), isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
     process: { platform: 'darwin', kill: (target, signal) => {
       w.state.signals.push([target, signal]); if (!w.state.unkillable) w.state.cli = false;
@@ -3085,6 +3092,56 @@ async function ordinaryHandoff(t, deps = handoffDeps(), prepare = async () => nu
   assert.equal(stored(w).handoff?.phase, 'summarizing');
   return { w, original, held };
 }
+test('#843: 画面の復元が終わらない回は、常駐の旧 AI を終了せず失敗に数えず、終わった後の周期で切り替える', async t => {
+  const { w, original } = await waitingSwitch(t);
+  wireMainRestart(w);
+  const launched = [...w.state.written];
+  const pane = w.panes.get('5');
+  pane.replay = { phase: 'capturing' };
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assertNotSent(w, { signals: [], kills: [] }, original, launched);
+  assert.equal(w.state.clears || 0, 0);
+  assert.notEqual(w.view().status, 'error');
+  pane.replay = null;
+  await assertSwitched(w, original);
+});
+
+// 本体が常駐アダプターへ渡す復元の待ちを、そのまま動かす。
+function wireMainReplayWait(w, waitMs = 30) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const from = source.indexOf('function whenPaneReplayed');
+  const context = vm.createContext({ ptys: w.panes, PANE_REPLAY_WAIT_MS: waitMs, waitForPaneReplay: require('../utils/windowLifecycle').waitForPaneReplay });
+  vm.runInContext(source.slice(from, source.indexOf('\n}\n', from) + 2), context);
+  w.state.waitForReplay = vm.runInContext(`(${source.match(/^ *waitForReplay: (id => .*),$/m)[1]})`, context);
+}
+
+test('#843: 画面の復元が終わらない回は、控えた配下への指示も送らず、失敗に数えない', async t => {
+  const w = world(t);
+  await boot(w);
+  wireMainReplayWait(w);
+  const stops = [];
+  w.state.mainConfirmStopped = async id => { stops.push(id); };
+  const pane = w.panes.get('5');
+  pane.replay = { phase: 'capturing' };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual([stops, w.state.written.length, w.view().failures], [[], 1, 0]);
+  pane.replay = null;
+  await w.runtime.tick();
+  assert.deepEqual([stops, w.state.written.length], [['5'], 2]);
+});
+
+for (const [signaled, code] of [[true, 'pre-stop-failed'], [false, 'guard-deferred']]) {
+  test(`#843: 起動し直しが見送りになっても、控えた配下へ指示を${signaled ? '送った回は見送りにせず起動できなかった扱いにする' : '送っていない回は見送る'}`, async t => {
+    const w = world(t);
+    await boot(w);
+    w.state.mainConfirmStopped = async (id, { beforeSignal }) => { if (signaled) beforeSignal(); };
+    w.state.mainRestart = async () => 'deferred';
+    await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+    assert.deepEqual(w.state.deferred.map(args => args[4]), [code]);
+  });
+}
+
 const handoffState = w => [stored(w).handoffNotice, stored(w).handoffFailures];
 const unhandled = [undefined, undefined];
 
@@ -5285,6 +5342,7 @@ function terminalInput(w, termId = '5') {
     get residentRuntime() { return w.runtime; }, notifyResidentHeldInput: id => log.held.push(id),
     launchInputQuiet: createLaunchInputQuietWindow(), silentWriteRefresher: { noteWrite() {} }, userInputRevisions: { note() {} },
     disarmTrustAutomationForUserInput: (id, data) => log.disarmed.push(data),
+    paneLaunchRuns: { noteInput() {} },
     containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, isUnsolicitedTerminalNotification, splitTerminalReports,
   });
   return { log, type: (data, kind) => handler({}, termId, data, kind) };
@@ -5446,7 +5504,7 @@ test('#840: 起動コマンドの前の Ctrl+C は、使い回すペインの起
   const launch = extra => ({ cancelPending() {}, beforeWrite: () => ({}), prepareWrite: async () => ({ status: 'skipped', command: 'claude --x' }),
     afterStop: () => true, activate: async () => {}, isCurrent: () => true, ...extra });
   w.state.cli = false;
-  const run = extra => w.state.mainContext.restartAgentInTerminal(pane, { termId: '5', engine: 'claude' }, { residentCommand: 'claude --x' }, launch(extra), null);
+  const run = extra => w.state.mainContext.restartAgentInTerminal(pane, { termId: '5', engine: 'claude' }, { residentCommand: 'claude --x' }, launch(extra));
   await run({});
   const plain = writes.splice(0);
   await run({ clearInput: true });

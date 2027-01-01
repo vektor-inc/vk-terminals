@@ -670,3 +670,24 @@ test('履歴の取得中にウィンドウを閉じたら、取得の結果は�
   assert.deepEqual(panes['2'].finished, ['', 'new 2']);
   assert.deepEqual(finishedOutput, ['3 100x30']);
 });
+
+for (const [label, finishedAt, expected] of [['期限の前に終われば成功', 150, true], ['最後の待ちの間に期限を過ぎて終われば失敗', 200, false]]) {
+  test(`画面の復元の待ちは、${label}にする（#843）`, async () => {
+    const { waitForPaneReplay } = require('../utils/windowLifecycle');
+    const pane = { replay: {} };
+    let clock = 0;
+    const waits = [];
+    const result = await waitForPaneReplay(pane, {
+      timeoutMs: 150 + 30, isAlive: () => true, now: () => clock,
+      setTimer: (callback, delay) => {
+        waits.push(delay);
+        // 2 回目の待ちは、指定より遅れて戻る。
+        clock = waits.length === 1 ? 100 : finishedAt;
+        if (waits.length === 2) pane.replay = null;
+        callback();
+      },
+    });
+    assert.equal(result, expected);
+    assert.deepEqual(waits, [100, 80]);
+  });
+}

@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
+const { createPaneLaunchRuns } = require('../utils/paneLaunchRun');
 const { createAgentLifecycleStore, READY_MARKER_PREFIX, MARKER_PREFIX } = require('../utils/agentLifecycle');
 const {
   LAUNCH_INPUT_QUIET_MS,
@@ -170,7 +171,7 @@ test('lifecycle: 起動直後の終了を待つと exited で true、時間内�
     assert.equal(prepared.status, 'ready');
     const marker = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
     store.filterOutput('pane', `${READY_MARKER_PREFIX}${marker}:ok\x07`);
-    assert.equal(await prepared.ready, true);
+    assert.equal(await prepared.ready, 'ok');
     assert.equal(await store.activate('pane', 1, token), true);
     return marker;
   };
@@ -214,7 +215,7 @@ test('main.js: 通常の Codex 起動は再試行し、作業依頼は直後の�
   assert.match(source, /onEarlyExit: work \? \(\) => \{ residentPaneWatch\.failWork/);
   assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data(?:, kind)?\) => \{[\s\S]*?launchInputQuiet\.shouldDrop\(id, data\)[\s\S]*?p\.write\(data\);/);
   // 再起動 API で Codex を起動するときも、書き込み直後から抑制する。
-  assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);
+  assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);
 });
 
 // 起動し直しを待っている間に利用者が入力したら、行を消したり別のプログラムへ書き込んだりしない。
@@ -262,8 +263,8 @@ test('起動し直しの準備（prepare）を待っている間に利用者が�
   const pane = scheduleWithUserInput({
     prepareCommand: (command) => {
       calls += 1;
-      if (calls === 1) return { status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve(true) };
-      return new Promise((resolve) => { resolveSecond = () => resolve({ status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve(true) }); });
+      if (calls === 1) return { status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve('ok') };
+      return new Promise((resolve) => { resolveSecond = () => resolve({ status: 'ready', setupCommand: 'setup-hook', command, ready: Promise.resolve('ok') }); });
     },
   });
   await pane.timers.fireNext();
@@ -277,6 +278,126 @@ test('起動し直しの準備（prepare）を待っている間に利用者が�
   resolveSecond();
   await flush();
   assert.deepEqual(pane.written, ['setup-hook\r', 'codex\r']);
+});
+
+// 起動回の管理を本体と同じものにして、取りやめの案内の回数を数える。
+function scheduleWithNotices({ reserve = true, waitAt, result = 'ready' }) {
+  const timers = createTimers();
+  const written = [];
+  const ptyProcess = { write: (data) => written.push(data) };
+  const runs = createPaneLaunchRuns();
+  let revision = 0;
+  let notices = 0;
+  let calls = 0;
+  let current = true;
+  let resolveExit;
+  let release;
+  let target = 2;
+  const held = (value) => new Promise((resolve) => { release = () => resolve(value); });
+  const prepared = (command) => ({
+    status: result === 'not-ready' && calls === target ? 'not-ready' : reserve ? 'ready' : 'passthrough',
+    command, setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook',
+    ready: calls === target && waitAt === 'ready' ? held('ok') : Promise.resolve('ok'),
+  });
+  scheduleLaunchCommand({
+    ptys: new Map([['1', ptyProcess]]), id: '1', ptyProcess, command: 'codex', delayMs: 200, discard: () => {},
+    setTimer: timers.setTimer,
+    beginLaunchRun: () => runs.begin(ptyProcess, undefined, { reserve, onCancelled: () => { notices += 1; } }),
+    isLaunchCurrent: () => current,
+    prepareCommand: (command) => { calls += 1; return calls === target && waitAt === 'prepare' ? held(prepared(command)) : prepared(command); },
+    activateCommand: () => (calls === target && waitAt === 'activate' ? held(true) : true),
+    getUserInputRevision: () => revision,
+    waitForEarlyExit: () => new Promise((resolve) => { resolveExit = resolve; }),
+  });
+  return {
+    timers, written,
+    setTarget: (value) => { target = value; },
+    input: () => { runs.noteInput(ptyProcess, 'x'); revision += 1; },
+    replace: () => { current = false; },
+    exit: () => resolveExit(true),
+    release: () => release(),
+    notices: () => notices,
+  };
+}
+
+// 起動し直しの準備に入るところまで進める。
+async function advanceToRelaunch(pane) {
+  await pane.timers.fireNext();
+  await flush();
+  pane.exit();
+  await flush();
+}
+
+for (const reserve of [true, false]) {
+  const shell = reserve ? '合図に対応するシェル' : '合図に未対応のシェル';
+  for (const waitAt of reserve ? ['prepare', 'ready', 'activate'] : ['prepare']) {
+    test(`起動し直しの ${waitAt} を待つ間の入力は、案内を 1 回出して何も書かない（${shell}、#843）`, async () => {
+      const pane = scheduleWithNotices({ reserve, waitAt });
+      await advanceToRelaunch(pane);
+      await pane.timers.fireNext();
+      await flush();
+      const before = pane.written.length;
+      pane.input();
+      pane.release();
+      await flush();
+      assert.equal(pane.notices(), 1);
+      assert.deepEqual(pane.written.slice(before), []);
+    });
+  }
+  test(`起動し直すまで待つ間の入力は、案内を 1 回出して何も書かない（${shell}、#843）`, async () => {
+    const pane = scheduleWithNotices({ reserve });
+    await advanceToRelaunch(pane);
+    const before = pane.written.length;
+    pane.input();
+    await pane.timers.fireNext();
+    await flush();
+    assert.equal(pane.notices(), 1);
+    assert.deepEqual(pane.written.slice(before), []);
+  });
+}
+
+for (const waitAt of ['prepare', 'ready', 'activate']) {
+  test(`初回起動の ${waitAt} を待つ間の入力は、案内を 1 回だけ出す（#843）`, async () => {
+    const pane = scheduleWithNotices({ waitAt });
+    pane.setTarget(1);
+    await pane.timers.fireNext();
+    await flush();
+    pane.input();
+    pane.release();
+    await flush();
+    assert.equal(pane.notices(), 1);
+    assert.ok(!pane.written.includes('codex\r'));
+  });
+}
+
+test('準備の時間切れと入力が重なっても、案内を 1 回出す（#843）', async () => {
+  const pane = scheduleWithNotices({ waitAt: 'prepare', result: 'not-ready' });
+  await advanceToRelaunch(pane);
+  await pane.timers.fireNext();
+  await flush();
+  pane.input();
+  pane.release();
+  await flush();
+  assert.equal(pane.notices(), 1);
+});
+
+test('起動中の AI への入力と、起動世代の交代では、案内を出さない（#843）', async () => {
+  // 終了を検知する前の入力は、起動している AI への入力。
+  const typed = scheduleWithNotices({});
+  await typed.timers.fireNext();
+  await flush();
+  typed.input();
+  typed.exit();
+  await flush();
+  assert.equal(typed.notices(), 0);
+  // 再起動などで起動世代が替わった後は、古い起動回から案内しない。
+  const replaced = scheduleWithNotices({});
+  await advanceToRelaunch(replaced);
+  replaced.replace();
+  replaced.input();
+  await replaced.timers.fireNext();
+  await flush();
+  assert.equal(replaced.notices(), 0);
 });
 
 test('利用者入力の番号は、利用者の入力だけで進み、端末の応答・通知では進まない', () => {
@@ -304,9 +425,9 @@ test('main.js: terminal:input と API の入力で利用者入力の番号を進
 // 起動し直しの hook 準備（ready）・取得開始（activateCommand）を待っている間に利用者が入力したら、
 // 中止しても cleanup を書き込まない。入力中の行や別のプログラムへ混ざるため。
 for (const { label, hookReady, waitIn } of [
-  { label: 'ready を待っている間（hook 準備成功）', hookReady: true, waitIn: 'ready' },
-  { label: 'ready を待っている間（hook 準備失敗）', hookReady: false, waitIn: 'ready' },
-  { label: 'activateCommand を待っている間', hookReady: true, waitIn: 'activate' },
+  { label: 'ready を待っている間（hook 準備成功）', hookReady: 'ok', waitIn: 'ready' },
+  { label: 'ready を待っている間（hook 準備失敗）', hookReady: 'failed', waitIn: 'ready' },
+  { label: 'activateCommand を待っている間', hookReady: 'ok', waitIn: 'activate' },
 ]) {
   test(`起動し直しで ${label} に利用者が入力したら、cleanup も起動コマンドも送らない`, async () => {
     let calls = 0;
@@ -342,7 +463,7 @@ for (const { label, hookReady, waitIn } of [
 
 test('初回起動では、hook 準備に失敗したら従来どおり cleanup を書き込んでから起動コマンドを送る', async () => {
   const pane = scheduleWithUserInput({
-    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve(false) }),
+    prepareCommand: (command) => ({ status: 'ready', setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', command, ready: Promise.resolve('failed') }),
   });
   await pane.timers.fireNext();
   await flush();

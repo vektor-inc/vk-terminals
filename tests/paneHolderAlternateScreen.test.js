@@ -24,7 +24,7 @@ function replayIntoXterm({ cols, rows, history, screen, modeOutput }) {
   const PaneAdapter = loadPaneAdapter();
   const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
   let sent = '';
-  pane.onData(data => { sent += data; });
+  onScreenOutput(pane, data => { sent += data; });
   pane.beginReplay();
   pane.endCapture();
   pane.finishReplay(history, buildInputModeSequence(modeOutput), screen);
@@ -35,6 +35,12 @@ function replayIntoXterm({ cols, rows, history, screen, modeOutput }) {
     for (let index = 0; index < buffer.length; index++) lines.push(buffer.getLine(index).translateToString(true));
     resolve({ type: buffer.type, lines, sent });
   }));
+}
+
+// 画面へ送る内容を受け取る（本体と同じく、復元中は画面へ送る分を保留する）。
+function onScreenOutput(pane, callback) {
+  pane.onData((data) => { if (!pane.holdScreen(data)) callback(data); });
+  pane.onScreen(callback);
 }
 
 test('代替画面の復元で、裏の通常画面の履歴が代替画面へ混ざらない', async () => {
@@ -213,6 +219,7 @@ const block = (id, lines, end = 'end') => `%begin 1 ${id} 1\n${lines.join('\n')}
 
 test('代替画面の復元は、見えている行の取得ではなく履歴の取得の完了で取得中を終える（二重反映しない）', async () => {
   const { holder, pane } = loadHolderWithFakeControl();
+  onScreenOutput(pane, () => {});
   pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
   // 見えている行の取得が終わっても、まだ取得中（この間の出力は次の履歴の取得結果に含まれる）
@@ -248,7 +255,7 @@ test('見えている行の取得に失敗しても、履歴は失わず、取�
 test('履歴の取得が失敗したときは、取得済みの画面で復元し、履歴に含まれない出力も流し直す', async () => {
   const { holder, pane } = loadHolderWithFakeControl();
   const sent = [];
-  pane.onData(data => sent.push(data));
+  onScreenOutput(pane, data => sent.push(data));
   pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
   holder.accept('%output %1 before\n');
@@ -271,7 +278,7 @@ test('履歴の取得がタイムアウトしたときも、取得済みの画�
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { holder, pane } = loadHolderWithFakeControl();
   const sent = [];
-  pane.onData(data => sent.push(data));
+  onScreenOutput(pane, data => sent.push(data));
   pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
   holder.accept(block(1, ['S1', 'S2']));
@@ -287,7 +294,7 @@ test('履歴の取得がタイムアウトしたときも、取得済みの画�
 test('画面と履歴の両方が取れなかったときも、取得中の出力は捨てず流し直す', async () => {
   const { holder, pane } = loadHolderWithFakeControl();
   const sent = [];
-  pane.onData(data => sent.push(data));
+  onScreenOutput(pane, data => sent.push(data));
   pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
   holder.accept('%output %1 lost\n');
@@ -342,6 +349,7 @@ test('取得が失敗しても、保留したリサイズは1回だけ反映す�
 test('取得待ちの途中で復元が作り直されても、古い取得の完了・失敗は新しい復元の状態と出力に触れない', async () => {
   for (const outcome of ['end', 'error']) {
     const { holder, pane } = loadHolderWithFakeControl();
+    onScreenOutput(pane, () => {});
     pane.beginReplay();
     const stale = holder.capturePaneWithMode('%1', '#{alternate_on}');
     stale.catch(() => {});

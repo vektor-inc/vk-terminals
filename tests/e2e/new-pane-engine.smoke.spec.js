@@ -120,6 +120,11 @@ test('起動の準備中に入力すると、取りやめの案内を閉じる�
     await expect(message).toBeVisible();
     await win.locator('.vk-toast-close').click();
     await expect(message).toBeHidden();
+    // 閉じた後に続けて打った文字は、端末に入る。実物の Codex を避けるため、偽 codex は絶対パスで呼ぶ。
+    await win.keyboard.press('Control+U');
+    await win.keyboard.type(`'${path.join(fakeCodex.binDir, 'codex')}' after-close`);
+    await win.keyboard.press('Enter');
+    expect(await waitForCalls(fakeCodex.capturePath, 1)).toEqual([['after-close']]);
   } finally {
     if (launched) await closeApp(launched);
     fs.rmSync(fixtureRoot, { recursive: true, force: true });

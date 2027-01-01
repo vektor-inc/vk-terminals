@@ -3057,6 +3057,8 @@ function ensureExternalUrlToast() {
   closeButton.className = 'vk-toast-button vk-toast-close';
   closeButton.textContent = '閉じる';
   closeButton.hidden = true;
+  // マウスで閉じても端末のフォーカスを残し、続けて打った文字が消えないようにする。
+  closeButton.addEventListener('mousedown', (event) => event.preventDefault());
   closeButton.addEventListener('click', hideExternalUrlToast);
   toast.appendChild(closeButton);
 

@@ -3049,7 +3049,7 @@ function wireMainRestart(w) {
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
     supportsPromptHook: () => false, externalSends: { whenDone: () => null, block: () => () => {} }, notifyLaunchCancelled() {},
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
-    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', MOVE_CONFIRM_TIMEOUT_MS: 5, AGENT_START_CONFIRM_TIMEOUT_MS: 5,
+    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 5,
     RESTART_SHELL_NOT_READY: 'shell-not-ready', SHELL_READY: require('../utils/agentLifecycle').SHELL_READY, paneLaunchGates: new Map(),
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
     paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,

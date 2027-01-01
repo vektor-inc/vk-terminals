@@ -251,3 +251,39 @@ test('監視を始めた起動回が古くなっていたら、初期指示を�
   [...watcher.timers.values()][0].callback();
   assert.deepEqual(watcher.writes, []);
 });
+
+// 最初のペインの起動回が監視へ渡す確認を、main.js の配線から取り出す。
+function initialLaunchCheck(agentLifecycles) {
+  const source = require('node:fs').readFileSync(require.resolve('../main.js'), 'utf8');
+  const launch = source.indexOf('    scheduleLaunchCommand({', source.indexOf('  const shellStartup = observePowerShellReady('));
+  const launchEnd = source.indexOf('\n    });', launch) + '\n    });'.length;
+  let isLaunchCurrent;
+  let options;
+  require('node:vm').runInNewContext(source.slice(launch, launchEnd), {
+    ptys: new Map(), id: '1', ptyProcess: {}, shell: '/bin/zsh', shellReady: null, launchCommand: 'claude', resolvedEngine: 'claude',
+    initialLaunchToken: 'token', agentLifecycles, work: null, discardFailedLaunch() {}, guideLaunchSucceeded() {}, launchAttemptHooks: {},
+    supportsPromptHook: () => true, externalSends: { whenDone: () => null }, paneLaunchGates: new Map(),
+    paneLaunchRuns: { begin: () => ({ launched: (_engine, check) => { isLaunchCurrent = check; } }) },
+    scheduleLaunchCommand: (value) => { options = value; },
+  });
+  options.beginLaunchRun().launched();
+  return isLaunchCurrent;
+}
+
+for (const [name, drive] of [
+  ['起動完了の検知', (watcher) => watcher.output('READY')],
+  ['時間切れ', (watcher) => [...watcher.timers.values()][0].callback()],
+  ['信頼確認への Enter', (watcher) => watcher.output('TRUST')],
+  ['信頼確認後の時間切れ', (watcher, complete) => { watcher.output('TRUST'); watcher.writes.length = 0; complete(); [...watcher.timers.values()][0].callback(); }],
+]) {
+  test(`最初のペインは、起動した AI の終了の合図を受け取ったら書かない: ${name}`, () => {
+    let completed = false;
+    const watcher = createInitialCommandWatcher();
+    watcher.register();
+    watcher.gate.launchWritten('claude', initialLaunchCheck({ isCurrent: () => true, hasCompleted: () => completed }));
+    const complete = () => { completed = true; };
+    if (name !== '信頼確認後の時間切れ') complete();
+    drive(watcher, complete);
+    assert.deepEqual(watcher.writes, []);
+  });
+}

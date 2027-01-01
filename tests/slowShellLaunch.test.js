@@ -10,7 +10,7 @@ const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
-const { createAgentLifecycleStore, SHELL_READY } = require('../utils/agentLifecycle');
+const { createAgentLifecycleStore, buildPromptHookCommand, SHELL_READY } = require('../utils/agentLifecycle');
 const { TmuxHolder, stopHolder, supportsHolderCommands } = require('../utils/paneHolder');
 const { loadRestart } = require('./helpers/loadRestart');
 
@@ -29,7 +29,7 @@ async function waitFor(predicate, timeoutMs, name) {
   }
 }
 
-function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin/zsh', agentSeconds = 0, zshrc = '' }) {
+function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin/zsh', agentSeconds = 0, zshrc = '', argument = LONG_ARGUMENT }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-slow-zsh-')));
   for (const name of ['.zshrc', '.bashrc', '.bash_profile']) {
     fs.writeFileSync(path.join(root, name), `sleep ${startupSeconds}\nPS1='VK_PROMPT> '\n${zshrc}`);
@@ -52,7 +52,7 @@ function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin
   return {
     shell,
     store,
-    command: `${agent} ${LONG_ARGUMENT} --end`,
+    command: `${agent} ${argument} --end`,
     calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []),
     output: () => output,
   };
@@ -487,4 +487,61 @@ test('zsh: 移動先のプロンプトの処理が約 6 秒かかっても起動
   await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
   await sleep(500);
   assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+});
+
+// ここからは、行の編集が始まる前に準備完了と扱わないこと。端末は行の編集が始まるまで、1 行を約 1,024 バイトまでしか受け取れない。
+const OVER_ONE_LINE = 'y'.repeat(1300);
+const SLOW_PROMPT = "setopt promptsubst\nPS1='$(sleep 3)VK_PROMPT> '\n";
+
+test('zsh の PS1 の展開が遅くても、1,300 バイトを超える起動コマンドが 1 回だけ最後まで実行される（#843）', { skip, timeout: 30000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: SLOW_PROMPT, argument: OVER_ONE_LINE });
+  launch(zsh);
+  await waitFor(() => zsh.calls().length > 0, 20000, 'agent call');
+  await sleep(500);
+  assert.deepEqual(zsh.calls(), [`${OVER_ONE_LINE} --end`]);
+});
+
+test('zsh の PS1 の展開が遅くても、移動をともなう再起動の長い起動コマンドが 1 回だけ最後まで実行される（#843）', { skip, timeout: 45000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: SLOW_PROMPT, argument: OVER_ONE_LINE });
+  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 10000, 'prompt');
+  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${os.tmpdir()}'` })(), true);
+  await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+  await sleep(500);
+  assert.deepEqual(zsh.calls(), [`${OVER_ONE_LINE} --end`]);
+});
+
+test('zsh の chpwd が 6 秒かかっても、移動して起動する（#843）', { skip, timeout: 30000 }, async (t) => {
+  const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: 'chpwd() { sleep 6 }\n' });
+  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${os.tmpdir()}'` })(), true);
+  await waitFor(() => zsh.calls().length > 0, 5000, 'agent call');
+  assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+});
+
+// 利用者の設定がある zsh で起動し、AI の終了後に、利用者の hook が残り、準備の関数・変数・fd の監視が残らないことを確かめる。
+for (const [name, zshrc] of [
+  ['利用者の zle-line-init がある', "user_init() { USER_HOOK=kept }\nzle -N zle-line-init user_init\n"],
+  // add-zle-hook-widget は、前の hook が失敗を返すと後の hook を呼ばない。
+  ['利用者の line-init の hook が失敗を返す', "autoload -Uz add-zle-hook-widget\nuser_init() { USER_HOOK=kept; return 1 }\nadd-zle-hook-widget line-init user_init\n"],
+  ['行の編集が無効', 'unsetopt zle\nUSER_HOOK=kept\n'],
+  ['ignorebraces が有効', 'setopt ignorebraces\nUSER_HOOK=kept\n'],
+]) {
+  test(`zsh: ${name}場合も起動し、準備の hook は残らない（#843）`, { skip, timeout: 20000 }, async (t) => {
+    const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc, argument: 'short' });
+    await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+    launch(zsh);
+    await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
+    await sleep(500);
+    // 利用者の hook が今も呼ばれることを見るため、いったん値を空にして、次の行の編集で入り直すかを確かめる。
+    if (zshrc.includes('user_init')) zsh.shell.write('USER_HOOK=\r');
+    zsh.shell.write('print "LEFT=${(kM)functions:#vk_*}${(kM)parameters:#vk_*}$(zle -F -L) HOOK=$USER_HOOK="\r');
+    await waitFor(() => /LEFT=[^$\r\n]* HOOK=\w*=/.test(zsh.output()), 5000, 'leftover report');
+    assert.match(zsh.output(), /LEFT= HOOK=kept=/);
+    assert.deepEqual(zsh.calls(), ['short --end']);
+  });
+}
+
+test('zsh の準備コマンドの行は、行の編集が始まる前に受け取れる 1,024 バイト以内（#843）', () => {
+  const command = buildPromptHookCommand('f'.repeat(48), '/bin/zsh');
+  assert.ok(Buffer.byteLength(`${command}\r`) <= 1024, `${Buffer.byteLength(command)} bytes`);
 });

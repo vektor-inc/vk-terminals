@@ -15,7 +15,7 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
     supportsPromptHook: require('../../utils/agentLifecycle').supportsPromptHook,
     externalSends: require('../../utils/externalSendTracker').createExternalSendTracker(),
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
-    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', MOVE_CONFIRM_TIMEOUT_MS: 5000, AGENT_START_CONFIRM_TIMEOUT_MS: 300,
+    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 300,
     notifyLaunchCancelled() {},
     agentGenerations: { get: () => generation, increment: () => ++generation },
     restartAgentOperations: new Map(), shellStartupReadiness: new WeakMap(),

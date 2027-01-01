@@ -63,7 +63,7 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overr
     restartOptions: { deadline },
     overrides: {
       RESTART_AGENT_MIN_BEFORE_STOP_MS: 1,
-      MOVE_CONFIRM_TIMEOUT_MS: 30,
+      DEFAULT_SHELL_READY_TIMEOUT_MS: 30,
       stopAgentChildren: () => stopped.promise,
       notifyLaunchCancelled: () => { notices += 1; },
       paneLaunchGates: new Map([['1', {

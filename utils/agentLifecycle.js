@@ -240,11 +240,17 @@ function supportsPromptHook(shellPath, platform = process.platform) {
 // `printf %b` で制御文字列を出す、シェルの引数。
 const markerArgument = (body) => quoteForSingleShellArgument(`\\033]1337;${body}\\007`);
 
+// zsh の準備コマンドで使う名前。行の編集が始まる前に書く行を、端末の 1 行の上限（約 1,024 バイト）に収めるため短くする。
+function zshHookNames(marker) {
+  const id = marker.slice(0, 12);
+  return { prompt: `vk_p_${id}`, watch: `vk_w_${id}`, fd: `vk_f_${id}`, armed: `vk_a_${id}` };
+}
+
 // 準備の hook を掛け直すシェルの文。次のプロンプトは準備完了の合図になり、終了の合図はその次のプロンプトで出る。
 function buildPromptHookRearm(marker, shellPath) {
   const armed = `vk_agent_armed_${marker}`;
   const shell = pathBasename(shellPath);
-  if (shell === PROMPT_HOOK_SHELLS.zsh) return `unset ${armed}`;
+  if (shell === PROMPT_HOOK_SHELLS.zsh) return `unset ${zshHookNames(marker).armed}`;
   if (shell === PROMPT_HOOK_SHELLS.bash) return `${armed}=0`;
   return `set -g ${armed} 0`;
 }
@@ -257,7 +263,16 @@ function buildPromptHookCommand(marker, shellPath) {
   const failed = quoteForSingleShellArgument(`\\033]1337;VKAgentLifecycleReady=${marker}:fail\\007`);
   const shell = pathBasename(shellPath);
   if (shell === PROMPT_HOOK_SHELLS.zsh) {
-    return `function ${name} { if (( \${+${armed}} == 0 )); then typeset -g ${armed}=1; printf %b ${ready}; return; fi; precmd_functions=(\${precmd_functions:#${name}}); unfunction ${name}; unset ${armed}; printf %b ${completion}; }; precmd_functions+=( ${name} )`;
+    // 準備完了の合図は、行の編集が始まってから出す（プロンプトの展開中は、端末が長い行を受け取れない）。
+    // すぐ読める fd を zle -F で監視して行の編集の開始を知るため、利用者の zle の widget には触れない。
+    // 行の編集が使えないシェルは、precmd の中で合図を出す。終了の合図は、その次の precmd で出す。
+    const names = zshHookNames(marker);
+    const close = `zle -F $${names.fd}; exec {${names.fd}}<&-; unset ${names.fd}`;
+    const closeIfOpen = `(( \${+${names.fd}} )) && { ${close}; }`;
+    const watch = `function ${names.watch} { ${closeIfOpen}; printf %b ${ready}; }`;
+    const install = `[[ -o zle && ! -o ignorebraces ]] && exec {${names.fd}}</dev/null && zle -F $${names.fd} ${names.watch} && return`;
+    const finish = `${closeIfOpen}; precmd_functions=(\${precmd_functions:#${names.prompt}}); unfunction ${names.prompt} ${names.watch}; unset ${names.armed}; printf %b ${completion}`;
+    return `${watch}; function ${names.prompt} { if (( \${+${names.armed}} == 0 )); then typeset -g ${names.armed}=1; ${install}; ${names.watch}; return; fi; ${finish}; }; precmd_functions+=( ${names.prompt} )`;
   }
   if (shell === PROMPT_HOOK_SHELLS.bash) {
     const mode = `vk_agent_mode_${marker}`;

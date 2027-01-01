@@ -601,8 +601,7 @@ const RESTART_MOVE_FAILED = 'move-failed';
 const RESTART_MOVE_UNCONFIRMED = 'move-unconfirmed';
 // restartAgentInTerminal の戻り値の 1 つ。AI を停止したあと、起動の準備の前に期限が来た。
 const RESTART_EXPIRED_AFTER_STOP = 'expired-after-stop';
-// 作業フォルダの移動の合図と、AI のプロセスの確認を待つ上限。
-const MOVE_CONFIRM_TIMEOUT_MS = 5000;
+// AI のプロセスの確認を待つ上限。
 const AGENT_START_CONFIRM_TIMEOUT_MS = 10000;
 // 準備中の入力で AI の自動起動を取りやめたときに、ペインの表示へ出す案内。
 const LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に入力があったため、AI の自動起動を取りやめました。AI を使うには、このペインを閉じて開き直してください。';
@@ -4082,7 +4081,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         trustGate.markTrustHandled();
         buffer = '';
         console.log(`${LOG_PREFIX} trust prompt detected, sending Enter (terminal ${id})`);
-        if (ptys.has(id)) {
+        if (ptys.has(id) && isWatchedLaunchCurrent()) {
           ptyProcess.write('\r');
         }
         // 信頼承認後はタイムアウトをリセット（initialCommand 待ち継続）。
@@ -4250,7 +4249,8 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
           reserve: supportsPromptHook(shell),
           onCancelled: () => notifyLaunchCancelled(id, ptyProcess),
         });
-        const isLaunchCurrent = () => agentLifecycles.isCurrent(id, 1, initialLaunchToken);
+        // 初期指示と信頼確認への Enter は、この起動が終了していない間だけ書く。
+        const isLaunchCurrent = () => agentLifecycles.isCurrent(id, 1, initialLaunchToken) && !agentLifecycles.hasCompleted(id, 1, initialLaunchToken);
         return { ...run, launched: () => run.launched(resolvedEngine, isLaunchCurrent) };
       },
       getUserInputRevision: () => userInputRevisions.get(id),
@@ -5397,14 +5397,14 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
         const move = prepared.prepareMove(changeDirectoryCommand, { hooked: readiness === SHELL_READY.OK });
         ptyProcess.write(`${move.line}\r`);
         move.markWritten();
-        // 移動の結果と、移動後のプロンプト表示は、別々の上限で待つ。どちらも要求の期限を超えない。
-        const waitForMove = (signal, limit) => deadline.race(
-          createDeadline(limit).race(Promise.race([signal, run.interrupted.then(() => 'user-input')]), 'timeout'), 'timeout');
-        const moved = await waitForMove(move.result, MOVE_CONFIRM_TIMEOUT_MS);
+        // 移動の結果と、移動後のプロンプト表示は、それぞれシェルの準備の上限まで待つ。どちらも要求の期限を超えない。
+        const waitForMove = (signal) => deadline.race(
+          createDeadline(DEFAULT_SHELL_READY_TIMEOUT_MS).race(Promise.race([signal, run.interrupted.then(() => 'user-input')]), 'timeout'), 'timeout');
+        const moved = await waitForMove(move.result);
         if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
         if (!isLaunchStillCurrent()) return false;
         if (moved !== 'ok') return moved === 'failed' ? RESTART_MOVE_FAILED : RESTART_MOVE_UNCONFIRMED;
-        const prompted = await waitForMove(move.promptReady, DEFAULT_SHELL_READY_TIMEOUT_MS);
+        const prompted = await waitForMove(move.promptReady);
         if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
         if (!isLaunchStillCurrent()) return false;
         if (prompted !== 'ok') return RESTART_SHELL_NOT_READY;
@@ -5459,7 +5459,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
         trustWindowMs: RESOLVED_TRUST_WINDOW_MS,
         readyGraceMs: RESOLVED_READY_GRACE_MS,
         taskPolicyLaunch: isTaskPolicyCodexLaunch(request.engine, launchOptions),
-        isAlive: () => ptys.get(request.termId) === ptyProcess && lifecycleLaunch.isCurrent(launch),
+        isAlive: () => ptys.get(request.termId) === ptyProcess && isLaunchedCurrent(),
         log: (message) => console.log(`${LOG_PREFIX} ${message} (terminal ${request.termId})`),
       }));
     }

@@ -460,13 +460,37 @@ async function movedWithoutPrompt(overrides) {
 }
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('移動の確認の上限を過ぎてからプロンプトが表示されても起動する', async () => {
-  const run = await movedWithoutPrompt({ MOVE_CONFIRM_TIMEOUT_MS: 20 });
+test('移動の合図のあとにプロンプトが表示されれば起動する', async () => {
+  const run = await movedWithoutPrompt({ DEFAULT_SHELL_READY_TIMEOUT_MS: 2000 });
   await wait(80);
   run.emit(run.readySignal());
   await run.activate();
   assert.equal(run.written[2], 'agent\r');
 });
+
+// 移動の結果は、シェルの準備の上限と要求の残り時間の、短いほうまで待つ。
+for (const [name, limit, deadline] of [['準備の上限', 30, undefined], ['要求の残り時間', 60000, 300]]) {
+  test(`移動の結果が${name}まで届かなければ起動しない`, { timeout: 2000 }, async () => {
+    const written = [];
+    const restart = loadRestart({
+      shell: { pid: 10, write: (data) => written.push(data) },
+      command: 'agent',
+      store: {
+        cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true, hasCompleted: () => false,
+        prepare: async (id, generation, token, pid, command) => ({
+          status: 'ready', command, setupCommand: 'setup', ready: Promise.resolve('ok'),
+          prepareMove: () => ({ line: 'move', result: new Promise(() => {}), promptReady: new Promise(() => {}), markWritten() {} }),
+        }),
+      },
+    }, {
+      changeDirectory: "cd -- '/work'",
+      restartOptions: deadline ? { deadline: createDeadline(deadline) } : {},
+      overrides: { DEFAULT_SHELL_READY_TIMEOUT_MS: limit, RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
+    });
+    assert.equal(await restart(), 'move-unconfirmed');
+    assert.deepEqual(written, ['setup\r', 'move\r']);
+  });
+}
 
 // 要求の期限が無い呼び出し（常駐エージェント）でも、プロンプトの上限が効く。
 for (const [name, restartOptions] of [['期限のある再起動', undefined], ['期限の無い再起動', {}]]) {
@@ -498,3 +522,19 @@ for (const [name, restartOptions] of [['期限のある再起動', undefined], [
     assert.deepEqual(written, ['setup\r', 'move\r']);
   });
 }
+
+test('再起動した AI の終了の合図を受け取ったら、信頼確認への Enter を書かない', async () => {
+  let responder;
+  const run = createMatrixRun(loadRestart, {
+    overrides: { attachTrustAutoResponder: (_pty, options) => { responder = options; return { dispose() {}, markInputSent() {} }; } },
+  });
+  await run.start();
+  await run.stop();
+  await run.ready();
+  await run.move();
+  await run.activate();
+  await run.confirm();
+  assert.equal(responder.isAlive(), true);
+  run.emit(run.completionSignal());
+  assert.equal(responder.isAlive(), false);
+});

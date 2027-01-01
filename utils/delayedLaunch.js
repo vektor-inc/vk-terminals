@@ -66,6 +66,19 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
   const hasNoUserInputSinceLaunch = () => !relaunching || getUserInputRevision() === launchedUserInputRevision;
   const isLaunchValid = () => isLaunchCurrent() && hasNoUserInputSinceLaunch();
   const isStillCurrent = () => ptys.get(id) === ptyProcess && isLaunchValid();
+  // 起動の対象（PTY と起動世代）が替わっていないか。替わった場合の取りやめは、入力の案内を出さない。
+  const isSameLaunch = () => ptys.get(id) === ptyProcess && isLaunchCurrent();
+  // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
+  // 初回起動で入力を押さえない起動回（合図に未対応のシェル）は、入力を数えない。
+  // 起動し直しは、起動後の入力があれば、どのシェルでも書かない。案内は起動回につき 1 回だけ出る。
+  const interruptedByUser = () => {
+    if (!run.hasUserInput() && !(isSameLaunch() && !hasNoUserInputSinceLaunch())) return false;
+    log(`launch cancelled for terminal ${id}: user input while preparing`);
+    run.cancelledByUser();
+    return true;
+  };
+  // 待ちの後の判定。起動し直しの入力は isStillCurrent() も偽にするため、その前に呼んで案内する。
+  const cancelledByInput = () => isSameLaunch() && run.isCurrent() && interruptedByUser();
   return setTimer(() => {
     // 待っている間にペインが閉じた・同じ ID が別の PTY になった場合は、書き込まず回収する。
     if (ptys.get(id) !== ptyProcess) {
@@ -92,13 +105,16 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         // 復元中は書き込みが保留され、送信中は入力欄が使われている。片方を待つ間にもう片方が始まりうるため、
         // 両方とも無いと確かめられるまで繰り返す。最後の確認から beginLaunchRun() までは await を挟まない。
         const deadline = createDeadline(relaunchWaitLimitMs);
+        // この待ちの間は起動回を持たないため、直前の起動回から案内する。
+        const noticeInput = () => { if (isSameLaunch()) interruptedByUser(); };
         for (;;) {
+          noticeInput();
           if (!isStillCurrent() || deadline.expired()) return;
           const replaying = waitForReplay();
           const pending = replaying || waitForSends();
           if (!pending) break;
           const result = await deadline.race(pending, RELAUNCH_WAIT_EXPIRED);
-          if (result === RELAUNCH_WAIT_EXPIRED || (replaying && !result)) return;
+          if (result === RELAUNCH_WAIT_EXPIRED || (replaying && !result)) { noticeInput(); return; }
         }
         run = beginLaunchRun();
         runPrepare();
@@ -127,14 +143,6 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (run.hasUserInput() || !run.isCurrent()) return;
         try { ptyProcess.write(`${result.cleanupCommand}\r`, { launch: true }); } catch (_error) {}
       };
-      // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
-      // 入力を押さえない起動回（合図に未対応のシェル）は、入力を数えない。
-      const interruptedByUser = () => {
-        if (!run.hasUserInput()) return false;
-        log(`launch cancelled for terminal ${id}: user input while preparing`);
-        run.cancelledByUser();
-        return true;
-      };
       if (result?.status === 'cancelled') {
         interruptedByUser();
         abandon();
@@ -149,6 +157,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       };
       // 前に書いた行が読まれず、新しい準備コマンドを書けなかった。
       if (result?.status === 'not-ready') {
+        cancelledByInput();
         reportShellNotReady();
         abandon();
         return;
@@ -158,7 +167,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         abandon();
         return;
       }
-      if (!isStillCurrent() || interruptedByUser()) {
+      if (cancelledByInput() || !isStillCurrent()) {
         abandon();
         return;
       }
@@ -193,6 +202,11 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
             log(`prompt hook setup failed for terminal ${id}; lifecycle state is unknown`);
           }
           if (readiness === SHELL_READY.OK) await activateCommand();
+          // プロセス一覧の取得中の入力は、後始末も起動コマンドも書かずに案内する。
+          if (cancelledByInput()) {
+            abandon();
+            return;
+          }
           if (!isStillCurrent()) {
             cleanupPromptHook();
             abandon();

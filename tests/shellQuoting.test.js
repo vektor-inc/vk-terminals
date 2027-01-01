@@ -222,5 +222,5 @@ test('restart-agent は移動のコマンドを共通の処理で作り、AI を
   const restartFunction = mainSource.slice(mainSource.indexOf('async function restartAgentInTerminal'));
   assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\}\\r`\)/);
   // 準備を確かめたシェルには、移動に成功したときだけ起動する 1 行で送る（issue #843）。
-  assert.match(restartFunction, /ptyProcess\.write\(`\$\{changeDirectoryCommand\} && \$\{prepared\.command\}\\r`\)/);
+  assert.match(restartFunction, /prepared\.chainMove\(changeDirectoryCommand, prepared\.command\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`\)/);
 });

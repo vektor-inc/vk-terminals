@@ -8,6 +8,11 @@ const { SHELL_READY } = require('./agentLifecycle');
 // 起動直後の終了を検知してから起動し直すまでの待ち時間（issue #621）。
 const DEFAULT_RELAUNCH_DELAY_MS = 500;
 
+// 入力を押さえない起動回（起動回の管理を渡さない呼び出し）。
+function createUnreservedRun() {
+  return { interrupted: new Promise(() => {}), hasUserInput: () => false, isCurrent: () => true, launched() {}, fail() {}, cancelledByUser() {} };
+}
+
 /**
  * 起動コマンドの書き込みを予約する。
  * @param {object} params
@@ -30,12 +35,13 @@ const DEFAULT_RELAUNCH_DELAY_MS = 500;
  * @param {() => void} [params.onLaunchWriteFailed] 起動コマンドの書き込みが例外になったときの通知先（issue #657）
  * @param {number} [params.relaunchDelayMs] 終了を検知してから起動し直すまでの待ち時間
  * @param {() => number} [params.getUserInputRevision] 利用者入力の番号（入力があるたびに進む）
- * @param {() => {hasUserInput: Function, launched: Function, fail: Function}} [params.beginLaunchRun] 起動回の開始（utils/paneLaunchRun.js。issue #843）
+ * @param {() => object} [params.beginLaunchRun] 起動回の開始（utils/paneLaunchRun.js。issue #843）
+ * @param {() => Promise<void>|null} [params.waitForSends] 起動し直す前に、本文を書いた送信が Enter まで終わるのを待つ
  * @param {(message: string) => void} [params.log] 失敗の記録先
  * @param {Function} [params.setTimer] テスト用の setTimeout 差し替え
  * @returns {unknown} タイマーのハンドル
  */
-function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, beginLaunchRun = () => ({ hasUserInput: () => false, launched() {}, fail() {} }), log = () => {}, setTimer = setTimeout }) {
+function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand = (value) => ({ status: 'passthrough', command: value }), activateCommand = () => true, isLaunchCurrent = () => true, discard, delayMs, shellReady = null, onWriteSuccess = () => {}, onLaunchWritten = () => {}, waitForEarlyExit = null, onEarlyExit = null, beforeLaunchWrite = () => true, onLaunchWriteFailed = () => {}, onShellNotReady = () => {}, relaunchDelayMs = DEFAULT_RELAUNCH_DELAY_MS, getUserInputRevision = () => 0, beginLaunchRun = createUnreservedRun, waitForSends = () => null, log = () => {}, setTimer = setTimeout }) {
   const discardSafely = () => {
     try {
       discard();
@@ -76,8 +82,13 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       log(`agent exited right after launch in terminal ${id}; relaunching once`);
       relaunching = true;
       // 終了直後の入力とシェルの再描画が落ち着いてから書き込む。
-      setTimer(() => {
+      setTimer(async () => {
         if (!isStillCurrent()) return;
+        const sending = waitForSends();
+        if (sending) {
+          await sending;
+          if (!isStillCurrent()) return;
+        }
         run = beginLaunchRun();
         runPrepare();
       }, relaunchDelayMs);
@@ -101,6 +112,8 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       // 混ざるため。残った bash の prompt hook は次のプロンプト表示で自分を外す（issue #621）。
       const cleanupPromptHook = () => {
         if (!cleanupAllowed || !result?.cleanupCommand || ptys.get(id) !== ptyProcess || !hasNoUserInputSinceLaunch()) return;
+        // 利用者が入力した行や、後の起動回が使うシェルへは書かない。
+        if (run.hasUserInput() || !run.isCurrent()) return;
         try { ptyProcess.write(`${result.cleanupCommand}\r`); } catch (_error) {}
       };
       if (result?.status === 'cancelled') {
@@ -125,6 +138,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       const interruptedByUser = () => {
         if (result.status !== 'ready' || !run.hasUserInput()) return false;
         log(`launch cancelled for terminal ${id}: user input while preparing`);
+        run.cancelledByUser();
         return true;
       };
       if (!result || (result.status !== 'ready' && result.status !== 'passthrough')) {
@@ -142,7 +156,12 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (result.status === 'ready') {
           ptyProcess.write(`${result.setupCommand}\r`);
           result.markSetupWritten?.();
-          const readiness = await result.ready;
+          // 利用者の入力があれば、合図を待たずに取りやめる。
+          const readiness = await Promise.race([result.ready, run.interrupted.then(() => 'user-input')]);
+          if (interruptedByUser()) {
+            abandon();
+            return;
+          }
           // 後始末は、シェルが準備コマンドを読んだと確かめられた場合だけ書く。
           cleanupAllowed = readiness === SHELL_READY.OK || readiness === SHELL_READY.FAILED;
           // hook の出力待ちの間にも PTY identity・世代を再確認する。失敗時も元行は無加工で送る。

@@ -160,7 +160,7 @@ test('会話ファイルの複製は AI の停止の後・世代を進める前�
   const beforeWriteAt = body.indexOf('lifecycleLaunch.beforeWrite()');
   assert.ok(stopAt !== -1 && stopAt < afterStopAt && afterStopAt < beforeWriteAt);
   // 失敗時は起動コマンドを書く前に戻る。
-  assert.match(body, /if \(!lifecycleLaunch\.afterStop\(\)\) return RESTART_HANDOVER_FAILED;/);
+  assert.match(body, /let handedOver = lifecycleLaunch\.afterStop\(\);[\s\S]*?if \(!handedOver\) return RESTART_HANDOVER_FAILED;/);
   // 複製は停止前の同期区間では行わない（複製の呼び出しは afterStop の中だけ）。
   assert.equal(source.split('copyRolloutIntoPolicyHome(').length - 1, 1);
   assert.ok(source.indexOf('copyRolloutIntoPolicyHome(') > source.indexOf('afterStop() {'));

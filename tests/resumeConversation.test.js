@@ -135,13 +135,13 @@ test('前の世代の会話を新しい専用 CODEX_HOME の sessions へ複製�
   const newHome = path.join(tmp, 'new');
   fs.mkdirSync(newHome, { mode: 0o700 });
   const found = await findCodexRollout([oldSessions], CODEX_ID);
-  assert.deepEqual(copyRolloutIntoPolicyHome(found, newHome), { ok: true });
+  assert.deepEqual(await copyRolloutIntoPolicyHome(found, newHome), { ok: true });
   const copied = path.join(newHome, 'sessions', '2026', '11', '30', path.basename(source));
   assert.equal(fs.readFileSync(copied, 'utf8'), fs.readFileSync(source, 'utf8'));
   assert.equal(fs.existsSync(source), true);
   assert.equal(fs.statSync(copied).mode & 0o777, 0o600);
   // 複製先を上書きしない。
-  assert.equal(copyRolloutIntoPolicyHome(found, newHome).ok, false);
+  assert.equal((await copyRolloutIntoPolicyHome(found, newHome)).ok, false);
 });
 
 test('複製元がシンボリックリンク・複製先がリンクのときは引き継がない', async (t) => {
@@ -153,7 +153,7 @@ test('複製元がシンボリックリンク・複製先がリンクのとき�
   fs.mkdirSync(realHome);
   const linkHome = path.join(tmp, 'link-home');
   fs.symlinkSync(realHome, linkHome);
-  assert.equal(copyRolloutIntoPolicyHome(found, linkHome).ok, false);
+  assert.equal((await copyRolloutIntoPolicyHome(found, linkHome)).ok, false);
   assert.equal(fs.existsSync(path.join(realHome, 'sessions')), false);
 
   fs.rmSync(source);
@@ -161,7 +161,7 @@ test('複製元がシンボリックリンク・複製先がリンクのとき�
   fs.symlinkSync(path.join(tmp, 'elsewhere'), source);
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
-  assert.deepEqual(copyRolloutIntoPolicyHome(found, home), { ok: false, error: 'conversation could not be handed over' });
+  assert.deepEqual(await copyRolloutIntoPolicyHome(found, home), { ok: false, error: 'conversation could not be handed over' });
   assert.equal(fs.existsSync(path.join(home, 'sessions', '2026', '11', '30', found.fileName)), false);
 });
 
@@ -180,7 +180,7 @@ test('途中のフォルダがリンクのときは引き継がない', async (t
   };
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
-  assert.deepEqual(copyRolloutIntoPolicyHome(rollout, home), { ok: false, error: 'conversation could not be handed over' });
+  assert.deepEqual(await copyRolloutIntoPolicyHome(rollout, home), { ok: false, error: 'conversation could not be handed over' });
   assert.equal(fs.existsSync(path.join(home, 'sessions', '2026', '11', '30', rollout.fileName)), false);
 });
 
@@ -193,7 +193,7 @@ test('複製先に同名のファイルがあるときは上書きせず、そ�
   const targetDir = path.join(home, 'sessions', '2026', '11', '30');
   fs.mkdirSync(targetDir, { recursive: true });
   fs.writeFileSync(path.join(targetDir, found.fileName), 'existing');
-  assert.equal(copyRolloutIntoPolicyHome(found, home).ok, false);
+  assert.equal((await copyRolloutIntoPolicyHome(found, home)).ok, false);
   assert.equal(fs.readFileSync(path.join(targetDir, found.fileName), 'utf8'), 'existing');
 });
 
@@ -212,7 +212,7 @@ test('元のパスが通常のファイルでないときは、止まらずす�
   fs.mkdirSync(home);
   const rollout = { sessionsDir: sessions, relativeDir: ['2026', '11', '30'], fileName, filePath };
   // 止まる実装でもテストが固まらないよう、別プロセスで時間制限つきに実行する。
-  const script = `const r = require(${JSON.stringify(path.join(__dirname, '../utils/resumeConversation'))}).copyRolloutIntoPolicyHome(${JSON.stringify(rollout)}, ${JSON.stringify(home)}); process.stdout.write(JSON.stringify(r));`;
+  const script = `require(${JSON.stringify(path.join(__dirname, '../utils/resumeConversation'))}).copyRolloutIntoPolicyHome(${JSON.stringify(rollout)}, ${JSON.stringify(home)}).then((r) => process.stdout.write(JSON.stringify(r)));`;
   const result = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
   assert.equal(result.error, undefined, '時間内に終わる');
   assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: 'conversation could not be handed over' });

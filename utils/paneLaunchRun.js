@@ -7,37 +7,58 @@
 const { containsUserTerminalInput } = require('./terminalUserInput');
 
 function createPaneLaunchRuns() {
-  // PTY ごとの、いま起動コマンドを書こうとしている起動回。
-  const current = new WeakMap();
+  // PTY ごとの、いちばん新しい起動回（初期指示の監視を動かせるのはこの起動回だけ）。
+  const latest = new WeakMap();
+  // PTY ごとの、自動入力を断っている起動回。
+  const reserved = new WeakMap();
   return {
     /**
      * 起動回を始める。同じ PTY の前の起動回は引き継がれ、以後の launched / fail は何もしない。
      * @param {object} ptyProcess 書き込み先の PTY
-     * @param {{suspend: Function, launchWritten: Function, abort: Function}} [watch] 初期指示の監視
+     * @param {{suspend: Function, observe?: Function, launchWritten: Function, abort: Function}} [watch] 初期指示の監視
+     * @param {object} [options]
+     * @param {boolean} [options.reserve] 入力を起動用に押さえるか（合図に対応するシェルだけ true）
+     * @param {() => void} [options.onCancelled] 利用者の入力で取りやめたときの通知先
      */
-    begin(ptyProcess, watch) {
-      const run = { userInput: false };
-      current.set(ptyProcess, run);
+    begin(ptyProcess, watch, { reserve = true, onCancelled = () => {} } = {}) {
+      let interrupt;
+      let userInput = false;
+      let notified = false;
+      const run = { interrupt: () => { userInput = true; interrupt(); } };
+      const interrupted = new Promise((resolve) => { interrupt = resolve; });
+      latest.set(ptyProcess, run);
+      if (reserve) reserved.set(ptyProcess, run);
+      else reserved.delete(ptyProcess);
       watch?.suspend();
+      const release = () => { if (reserved.get(ptyProcess) === run) reserved.delete(ptyProcess); };
       const end = () => {
-        if (current.get(ptyProcess) !== run) return false;
-        current.delete(ptyProcess);
+        release();
+        if (latest.get(ptyProcess) !== run) return false;
+        latest.delete(ptyProcess);
         return true;
       };
       return {
-        // ここまでの入力を数えない（再起動で、停止させる AI へ打った入力を除く）。
-        resetUserInput() { run.userInput = false; },
-        hasUserInput: () => run.userInput,
+        interrupted,
+        hasUserInput: () => userInput,
+        isCurrent: () => latest.get(ptyProcess) === run,
+        // 起動コマンドの行を書く直前。起動を確かめるまでの出力を、監視が取りこぼさないようにする。
+        observe() { if (latest.get(ptyProcess) === run) watch?.observe?.(); },
+        release,
         launched(engine, isLaunchCurrent) { if (end()) watch?.launchWritten(engine, isLaunchCurrent); },
         fail() { if (end()) watch?.abort(); },
+        cancelledByUser() {
+          if (notified) return;
+          notified = true;
+          onCancelled();
+        },
       };
     },
     // PTY へ実際に通した入力を知らせる。端末が自動で返す応答・通知は、利用者の入力と数えない。
     noteInput(ptyProcess, data) {
-      const run = current.get(ptyProcess);
-      if (run && typeof data === 'string' && data.length > 0 && containsUserTerminalInput(data)) run.userInput = true;
+      const run = reserved.get(ptyProcess);
+      if (run && typeof data === 'string' && data.length > 0 && containsUserTerminalInput(data)) run.interrupt();
     },
-    isReserved: (ptyProcess) => Boolean(ptyProcess) && current.has(ptyProcess),
+    isReserved: (ptyProcess) => Boolean(ptyProcess) && reserved.has(ptyProcess),
   };
 }
 

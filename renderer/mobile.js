@@ -416,6 +416,7 @@ var TASK_COMMAND_SEND_ERROR_MESSAGE = "送信に失敗しました（再試行�
 var RESIDENT_HANDOFF_SEND_ERROR_MESSAGE = "送信できませんでした。会話を新しい会話へ引き継いでいる最中です。しばらくしてからもう一度送ってください";
 var RESIDENT_RESTART_SEND_ERROR_MESSAGE = "送信できませんでした。常駐エージェントを起動し直しています。数秒待ってから、もう一度送ってください";
 // 本文は届いたが Enter を送れなかったとき（/api/send は本文と Enter を 1 つの送信として扱い、成功にしない）。入力欄の文は残る。
+var AGENT_LAUNCH_SEND_ERROR_MESSAGE = "送信できませんでした。このペインでは AI を起動しているところです。少し待ってから、もう一度送ってください";
 var ENTER_NOT_SENT_ERROR_MESSAGE = "本文は送りましたが、Enter を送れませんでした。会話を確かめてください。入力した文は残しています";
 // dual-write 期間: 新 tasks-widget.json が無く旧 tasks-view.json だけがある場合の後方互換注記。
 var WIDGET_LEGACY_NOTICE_TEXT = "orchestrator の更新が必要な可能性があります";
@@ -690,6 +691,7 @@ async function send(termId, input) {
       var body = await res.json().catch(function(){ return {}; });
       showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress" ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE
         : res.status === 409 && body && body.error === "resident-restart-in-progress" ? RESIDENT_RESTART_SEND_ERROR_MESSAGE
+        : res.status === 409 && body && body.error === "agent-launch-in-progress" ? AGENT_LAUNCH_SEND_ERROR_MESSAGE
         : res.status === 409 && body && body.error === "enter-not-sent" ? ENTER_NOT_SENT_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
       return false;
     }

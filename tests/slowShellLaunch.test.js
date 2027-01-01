@@ -41,7 +41,7 @@ function createSlowZsh(t, { startupSeconds, storeOptions = {} }) {
     try { stopHolder(holder.socket, 'tmux', env); } catch (_error) {}
   });
   const shell = holder.createPane({ shell: '/bin/zsh', cwd: root, env, termId: '1' });
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const store = createAgentLifecycleStore({ pollIntervalMs: 20, ...storeOptions });
   t.after(() => store.close());
   let output = '';
@@ -79,6 +79,11 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
   let generation = 1;
   const context = vm.createContext({
     agentLifecycles: zsh.store, SHELL_READY,
+    supportsPromptHook: require('../utils/agentLifecycle').supportsPromptHook,
+    externalSends: require('../utils/externalSendTracker').createExternalSendTracker(),
+    RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
+    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', MOVE_CONFIRM_TIMEOUT_MS: 5000, AGENT_START_CONFIRM_TIMEOUT_MS: 300,
+    notifyLaunchCancelled() {},
     agentGenerations: { get: () => generation, increment: () => ++generation },
     restartAgentOperations: new Map(), shellStartupReadiness: new WeakMap(),
     ptys: new Map([['1', zsh.shell]]), ptyShellExecutables: new Map([['1', '/bin/zsh']]),
@@ -186,7 +191,7 @@ function createFakePane({ status = 'ready' } = {}) {
     shell: { pid: 10, write: (data) => written.push(data), onData: () => ({ dispose() {} }) },
     command: 'agent',
     store: {
-      cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true,
+      cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true, waitForStart: async () => true,
       prepare: async (id, generation, token, pid, command) => (status === 'ready'
         ? { status, command, setupCommand: 'setup-hook', cleanupCommand: 'cleanup-hook', ready }
         : { status, command }),
@@ -249,7 +254,7 @@ function sendWhile({ input, reserveAt }) {
   const context = vm.createContext({
     console, isForbiddenOrigin: () => false, readJsonBody: (req, res, max, done) => done(JSON.stringify({ termId: '1', input })),
     residentRuntime: null, paneLaunchRuns: runs, ptys: new Map([['1', pane]]), agentGenerations: { get: () => 1 },
-    externalSends: { begin: () => () => {} }, validateConditionalEnterRequest: () => ({ conditional: false }),
+    externalSends: { begin: () => () => {}, isBlocked: () => false }, validateConditionalEnterRequest: () => ({ conditional: false }),
     userInputRevisions: { note() {} }, win: null, SEND_ENTER_SPLIT_DELAY_MS: 1,
     setTimeout: (callback) => { releaseEnter = callback; },
   });
@@ -290,7 +295,7 @@ test('長い移動先への再起動は、移動と起動を 1 行で送り、�
 test('移動に失敗したら AI を起動しない（#843）', { skip, timeout: 20000 }, async (t) => {
   const zsh = createSlowZsh(t, { startupSeconds: 0 });
   await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
-  assert.equal(await loadRestart(zsh, { changeDirectory: "cd -- '/nonexistent-vk-843'" })(), true);
+  assert.equal(await loadRestart(zsh, { changeDirectory: "cd -- '/nonexistent-vk-843'" })(), 'move-failed');
   await waitFor(() => zsh.output().includes('nonexistent-vk-843'), 5000, 'cd error');
   await sleep(1000);
   assert.deepEqual(zsh.calls(), []);
@@ -319,7 +324,7 @@ test('前の準備コマンドが読まれないままなら、次の準備コ�
   first.markSetupWritten();
   // 取り消し直後（合図はまだ）の次の起動。
   const second = await store.prepare('1', 2, store.initialize('1', 2), 10, 'agent', '/bin/bash');
-  assert.deepEqual(second, { status: 'not-ready' });
+  assert.deepEqual(second, { status: 'not-ready', reason: 'unread' });
   // 読まれた合図が届けば、画面に出さずに受け取り、次を書ける。
   const marker = first.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
   assert.equal(store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`), '');
@@ -354,7 +359,7 @@ test('期限までに準備を確かめられなければ結果を返し、後�
 test('POST /api/restart-agent は要求の開始からの期限を 30 秒より短くし、再起動の各段階へ渡す（#843）', () => {
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
   assert.ok(Number(source.match(/const RESTART_AGENT_DEADLINE_MS = (\d+);/)[1]) < 30000);
-  assert.match(source, /const deadline = createDeadline\(RESTART_AGENT_DEADLINE_MS\);\s*readJsonBody/);
+  assert.match(source, /const deadline = createDeadline\(RESTART_AGENT_DEADLINE_MS\);[\s\S]{0,600}?readJsonBody/);
   assert.match(source, /changeDirectoryCommand, \{ deadline \}\);/);
   assert.match(source, /Math\.min\(RESUME_EARLY_EXIT_WINDOW_MS, deadline\.remaining\(\)\)/);
 });
@@ -372,6 +377,7 @@ test('再起動は、準備の前に初期指示の監視を止め、起動コ�
   assert.deepEqual(events, ['suspend']);
   pane.resolveReady(SHELL_READY.OK);
   await running;
+  await turn();
   assert.deepEqual(events, ['suspend', 'written:claude:true']);
 });
 
@@ -396,5 +402,72 @@ for (const [readiness, attached] of [[SHELL_READY.OK, 1], [SHELL_READY.TIMEOUT, 
     assert.equal(writtenAtAttach.length, attached);
     assert.equal(responders.size, attached);
     if (attached) assert.deepEqual(writtenAtAttach[0], ['setup-hook\r', 'agent\r']);
+  });
+}
+
+// ─── 起動回の状態 × 出来事の表 ───
+const { createMatrixRun, settle } = require('./helpers/launchRunMatrix');
+
+// 状態まで進める手順。
+const STATES = {
+  予約前: async () => {},
+  旧AIの停止中: async (run) => { await run.start(); },
+  準備コマンド未読: async (run) => { await run.start(); await run.stop(); },
+  準備完了: async (run) => { await run.start(); await run.stop(); await run.ready(); },
+  移動中: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); },
+  起動コマンド書き込み後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); await run.move(); },
+  起動確認後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); await run.move(); await run.confirm(); },
+  中止: async (run) => { await run.start(); await run.stop(); run.runs.noteInput(run.shell, 'a'); await settle(); },
+};
+const EVENTS = {
+  キー入力: async (run) => { run.runs.noteInput(run.shell, 'a'); },
+  'Ctrl+C': async (run) => { run.runs.noteInput(run.shell, '\x03'); run.store.noteInput('1', '\x03'); },
+  送信: async () => {},
+  合図の前半: async (run) => { assert.equal(run.sendFirstHalf(), ''); },
+  合図の後半: async (run) => { run.sendSecondHalf(); },
+  時間切れ: async (run) => { run.clock.advance(15000); await sleep(60); },
+  取り消し: async (run) => { run.closePane(); },
+  世代交代: async (run) => { run.runs.begin(run.shell); run.store.initialize('1', 3); },
+  期限切れ: async (run) => { run.clock.advance(25000); },
+  移動失敗: async (run) => { const signal = run.moveSignal('fail'); if (signal) run.emit(signal); },
+};
+const OK = { result: true, launched: true, watch: 'written', notices: 0 };
+const BY_INPUT = { result: 'input-cancelled', launched: false, watch: 'abort', notices: 1 };
+const STALE = { result: false, launched: false, watch: 'abort', notices: 0 };
+const SUPERSEDED = { result: false, launched: false, watch: 'none', notices: 0 };
+const NOT_READY = { result: 'shell-not-ready', launched: false, watch: 'abort', notices: 0 };
+const EXPIRED = { result: 'expired-after-stop', launched: false, watch: 'abort', notices: 0 };
+const OUT_OF_TIME = { result: 'out-of-time', launched: false, watch: 'none', notices: 0 };
+const MOVE_FAILED = { result: 'move-failed', launched: true, watch: 'abort', notices: 0 };
+const UNCONFIRMED = { result: 'move-unconfirmed', launched: true, watch: 'abort', notices: 0 };
+// 起動コマンドの行を書いたあとの取り消し・世代交代は、書いた行は戻せず、監視を作らない。
+const WRITTEN_STALE = { ...STALE, launched: true };
+const WRITTEN_SUPERSEDED = { ...SUPERSEDED, launched: true };
+
+// 列は EVENTS の順。「予約前」の出来事は、あとから始まる起動回へ持ち越さない。
+const TABLE = {
+  予約前: [OK, OK, OK, OK, OK, OK, STALE, OK, OUT_OF_TIME, OK],
+  旧AIの停止中: [BY_INPUT, BY_INPUT, OK, OK, OK, OK, STALE, SUPERSEDED, EXPIRED, OK],
+  準備コマンド未読: [BY_INPUT, BY_INPUT, OK, OK, OK, NOT_READY, STALE, SUPERSEDED, NOT_READY, OK],
+  準備完了: [BY_INPUT, BY_INPUT, OK, OK, OK, OK, STALE, SUPERSEDED, NOT_READY, OK],
+  移動中: [OK, OK, OK, OK, OK, UNCONFIRMED, WRITTEN_STALE, WRITTEN_SUPERSEDED, UNCONFIRMED, MOVE_FAILED],
+  起動コマンド書き込み後: [OK, OK, OK, OK, OK, OK, { ...OK, watch: 'abort' }, { ...OK, watch: 'none' }, OK, OK],
+  起動確認後: [OK, OK, OK, OK, OK, OK, OK, OK, OK, OK],
+  中止: [BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT],
+};
+// 入力を起動用に押さえている（/api/send を 409 で断る）状態。
+const RESERVED = ['旧AIの停止中', '準備コマンド未読', '準備完了', '移動中'];
+
+for (const [state, reach] of Object.entries(STATES)) {
+  Object.entries(EVENTS).forEach(([event, apply], column) => {
+    test(`起動回の表: ${state} × ${event}（#843）`, { timeout: 5000 }, async () => {
+      const run = createMatrixRun(loadRestart);
+      await reach(run);
+      if (event === '送信') assert.equal(run.runs.isReserved(run.shell), RESERVED.includes(state));
+      await apply(run);
+      await settle();
+      if (state === '予約前') await run.start();
+      assert.deepEqual(await run.finish(), TABLE[state][column]);
+    });
   });
 }

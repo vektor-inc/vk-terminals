@@ -71,6 +71,7 @@ for (const closed of [false, true]) {
       paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
       RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
       stopAgentChildren: async () => { events.push('stop'); return false; }, STOP_GUARDED: 'guarded',
+      supportsPromptHook: () => false, ptyShellExecutables: new Map(),
       process: { platform: 'darwin' }, listProcessesForRestart() {},
     });
     const result = restart(ptyProcess, { termId: '1' }, {}, { cancelPending: () => events.push('cancel') });
@@ -130,7 +131,7 @@ test('main の監視生成と WeakMap 登録、遅延起動への引き渡し', 
     },
     paneLaunchGates: new Map(), paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(),
     ptys: new Map(), id: '1', launchCommand: 'claude', resolvedEngine: 'claude', initialLaunchToken: {},
-    agentLifecycles: {}, discardFailedLaunch() {}, guideLaunchSucceeded() {}, launchAttemptHooks: {},
+    agentLifecycles: {}, discardFailedLaunch() {}, supportsPromptHook: () => false, externalSends: { whenDone: () => null }, guideLaunchSucceeded() {}, launchAttemptHooks: {},
     scheduleLaunchCommand: (options) => {
       assert.ok(options.shellReady instanceof Promise);
       assert.equal(options.shellReady, context.shellStartupReadiness.get(context.ptyProcess));

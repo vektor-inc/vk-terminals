@@ -240,6 +240,7 @@ function terminalInputHarness() {
       startupInputs.push(data);
     } },
     id: '1',
+    agentLifecycles: { noteInput() {} },
     conditionalTerminalInput: context.guard,
     silentWriteRefresher: context.refresher,
     isTerminalQueryReplyOnly,
@@ -406,7 +407,7 @@ test('issue #517: ペイン削除後・世代不明のときは何も送らな�
 test('issue #517: main は書き込み・リサイズで採り直しを予約し、出力で取り消し、renderer へ送る', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const rendererSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  assert.match(source, /ptyProcess\.write = \(data\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\);[\s\S]*?silentWriteRefresher\.noteInput\(id,[^\n]+\);\s*const result = writeToPty\(data\);\s*shellStartup\?\.onInput\(data\);\s*return result;/);
+  assert.match(source, /ptyProcess\.write = \(data\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\);[\s\S]*?silentWriteRefresher\.noteInput\(id,[^\n]+\);\s*const result = writeToPty\(data\);[\s\S]*?agentLifecycles\.noteInput\(id, data\);\s*shellStartup\?\.onInput\(data\);\s*return result;/);
   assert.match(source, /conditionalTerminalInput\.markChanged\(id\);\s*silentWriteRefresher\.noteWrite\(id\);\s*try \{ p\.resize/);
   assert.match(source, /silentWriteRefresher\.noteOutput\(id\)/);
   assert.match(source, /'terminal:screen-refresh'/);
@@ -459,7 +460,7 @@ test('pane send: 実際の PTY 書き込みラッパーは自動応答とフォ�
   const guard = createConditionalTerminalInputGuard(); guard.initialize('1');
   const { isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly } = require('../utils/terminalUserInput');
   const ptyProcess = { write() {} };
-  vm.runInNewContext(source.slice(start, end), { ptyProcess, conditionalTerminalInput: guard, id: '1',
+  vm.runInNewContext(source.slice(start, end), { ptyProcess, conditionalTerminalInput: guard, id: '1', agentLifecycles: { noteInput() {} },
     isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, silentWriteRefresher: { noteInput() {} }, shellStartup: null });
   for (const data of ['\x1b[1;1R', '\x1b[I', '\x1b[O']) ptyProcess.write(data);
   assert.equal(guard.getWriteVersion('1'), 0);

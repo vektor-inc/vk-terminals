@@ -806,7 +806,7 @@ curl -s -X POST http://127.0.0.1:13847/api/send \
 
 送信成功時、対象ペインに「🤖 自動入力」バッジが3秒間表示されます。
 
-対象ペインで AI を起動している間（起動コマンドを書くまで。ペイン作成時の起動、起動し直し、`POST /api/restart-agent`）は、入力が起動コマンドとつながらないように何も書かず、`409 {"error":"agent-launch-in-progress","message":"<日本語の案内>"}` を返します。起動してから送り直してください。本文を書いたあとに起動が始まった場合は、末尾の Enter を送らずに `409 {"error":"enter-not-sent", ...}` を返します。
+対象ペインで AI を起動している間（合図に対応する zsh・bash・fish で、起動コマンドを書き終えるまで。ペイン作成時の起動、起動し直し、`POST /api/restart-agent`）は、入力が起動コマンドとつながらないように何も書かず、`409 {"error":"agent-launch-in-progress","message":"<日本語の案内>"}` を返します。少し待ってから送り直してください。合図に対応していないシェル（PowerShell を含む）と AI を起動しないペインは、断りません。本文を書いて Enter を待っている送信があるときの再起動は、その送信が終わってから始めます。本文を書いたあとに起動が始まった場合は、末尾の Enter を送らずに `409 {"error":"enter-not-sent", ...}` を返します。
 
 画面を確認してから Enter だけを安全に送る場合は、同じ `GET /api/states` のペインに含まれる
 `screenIdentifier` と `agentGeneration` を `expected` に指定します。
@@ -1211,15 +1211,21 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - `codexPolicy` を固定できない: `503 {"error":"codex task policy unavailable: <理由>"}`（実行中の AI は止めません。承認方針だけを付けた Codex も起動しません）
 - `claudeSettingsPreset` の設定を用意できない: `503 {"error":"Claude settings preset hook is unavailable"}`（実行中の AI は止めません）
 - GitHub への到達確認に失敗: `503 {"error":"github unreachable","githubReachability":{"ok":false,"reason":"unreachable|auth_invalid|transient","message":"<利用者向けの日本語文>"}}`（実行中の AI は止めません）
-- シェルの準備を 15 秒以内（要求全体の期限が先に来る場合はその期限まで）に確かめられない（zsh・bash・fish）: `500 {"error":"shell was not ready; agent was not launched","stopped":true,"generation":<次の世代>}`（実行中だった AI は停止していて、新しい AI は起動していません。起動コマンドは書いていないので、返った `generation` を指定して再起動し直せます。前の準備コマンドがまだ読まれていないペインでは、読まれるまで次の起動も同じ応答になります）
+- シェルの準備を 15 秒以内（要求全体の期限が先に来る場合はその期限まで）に確かめられない（zsh・bash・fish）: `500 {"error":"shell was not ready; agent was not launched","stopped":true,"generation":<次の世代>}`（実行中だった AI は停止していて、新しい AI は起動していません。起動コマンドは書いていないので、返った `generation` を指定して再起動し直せます）
+- 前の準備コマンドをシェルが読んだと確かめられない: `500 {"error":"shell did not read the previous command; agent was not launched. reopen the pane if this keeps failing","stopped":true,"generation":<次の世代>,"reopenRequired":true}`（新しい AI は起動していません。繰り返す場合はペインを開き直してください）
+- `cwd` への移動に失敗した: `500 {"error":"failed to change directory; agent was not launched","stopped":true,"generation":<次の世代>}`（旧 AI は停止し、新しい AI は起動していません）
+- 移動の結果を 5 秒以内に確かめられない: `500 {"error":"could not confirm the directory change; check the pane","stopped":true,"generation":<次の世代>}`
+- AI を停止したあと、起動の準備の前に期限が来た: `504 {"error":"deadline exceeded; agent was not launched","stopped":true,"generation":<現在の世代>}`
 - 準備中に利用者がそのペインへキー入力した（zsh・bash・fish）: `500 {"error":"launch cancelled by user input; agent was not launched","stopped":true,"generation":<次の世代>}`（起動コマンドは書いていません。端末が自動で返す応答や通知は入力と数えません）
-- 要求の開始から 25 秒の期限までに、AI を止めて起動し直す時間（10 秒）が残っていない: `504 {"error":"not enough time left to restart; agent was not stopped","stopped":false,"generation":<現在の世代>}`（実行中の AI は止めていません。GitHub の到達確認や先行リクエストの待ちが長かった場合です）
+- 要求の開始から 25 秒の期限までに、AI を止めて起動し直す時間（10 秒）が残っていない: `504 {"error":"not enough time left to restart; agent was not stopped","stopped":false,"generation":<現在の世代>}`（実行中の AI は止めていません。本文の受信、`cwd` の確認、会話の探索、GitHub の到達確認、先行リクエストや送信の待ちが長かった場合です。本文の受信と `cwd` の確認の途中で期限が来た場合は `generation` を含みません）
 - 子プロセスの停止を確認できない: `500 {"error":"failed to stop agent"}`（`SIGKILL` まで送った後でも消滅を確認できなかった場合を含みます。この場合「何も起きなかった」わけではなく、対象ペインの AI が停止した状態のまま残っている可能性があるため、呼び出し元は再試行や状態確認を行ってください）
 - 同一ペインへの先行リクエストの完了待ちが 15 秒を超えた: `504 {"error":"timeout waiting for previous restart-agent operation"}`（同じ `termId` への要求は完全に一列に直列化されるため、先行する要求が積み重なっていると待ち時間が伸びます。このリクエスト自身は何も停止・起動しておらず、世代も進んでいません）
 
 停止時はまず `SIGTERM` を送り、猶予後も残る子孫プロセスには `SIGKILL` を送ります。ログインシェル配下のすべての子孫プロセスが対象になるため、そのペインで手動起動した `npm run dev` 等の常駐プロセスも停止します。PTY のログインシェル自身は停止せず、対象 PID が実際に消えたことを確認してから新しい AI を起動します。Windows ではこの操作に対応していません。
 
-この API は、要求の開始から 25 秒以内に結果を返すように各段階の待ちを打ち切ります。zsh・bash・fish では、`cwd` を指定した場合の移動と起動を `cd -- <cwd> && <起動コマンド>` の 1 行で送り、移動に失敗したら AI を起動しません（応答は成功のままです）。合図に対応していないシェルでは、移動と起動を別々の行で送ります。
+この API は、要求の開始から 25 秒以内に結果を返すように各段階の待ちを打ち切ります。zsh・bash・fish では、`cwd` を指定した場合の移動と起動を 移動の合図を挟んだ 1 行で送り、移動に失敗したら AI を起動せず、失敗を返します。合図に対応していないシェルでは、移動と起動を別々の行で送ります。
+
+zsh・bash・fish で `initialCommand` が未送信のペインを再起動した場合、`initialCommand` は起動した AI のプロセスを 10 秒以内に確認できたときだけ送ります。
 
 新しい `cwd` が初めて開くディレクトリの場合、起動し直した AI にも信頼確認プロンプトが出ることがあります。この画面には、ペイン新規作成時と同じ自動応答（既定では再起動から 30 秒以内、かつ起動完了検知から 3 秒以内）が効きます。起点は「ペインを作成した時刻」ではなく「この API で再起動した時刻」です。
 

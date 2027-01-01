@@ -25,20 +25,17 @@ function createPaneLaunchRuns() {
       let interrupt;
       let userInput = false;
       let notified = false;
-      let finish;
-      const done = new Promise((resolve) => { finish = resolve; });
-      const run = { interrupt: () => { userInput = true; interrupt(); }, done, finished: false };
-      run.finish = () => { run.finished = true; finish(); };
+      const run = { interrupt: () => { userInput = true; interrupt(); } };
       const interrupted = new Promise((resolve) => { interrupt = resolve; });
-      latest.get(ptyProcess)?.finish();
       latest.set(ptyProcess, run);
       if (reserve) reserved.set(ptyProcess, run);
       else reserved.delete(ptyProcess);
       watch?.suspend();
-      const release = () => {
-        if (reserved.get(ptyProcess) === run) reserved.delete(ptyProcess);
-        run.finish();
-      };
+      // 画面の復元で保留されていた利用者の入力は、起動の行より先に送り、この起動回への入力として数える。
+      for (const data of ptyProcess.sendHeldInput?.() ?? []) {
+        if (reserve && containsUserTerminalInput(data)) run.interrupt();
+      }
+      const release = () => { if (reserved.get(ptyProcess) === run) reserved.delete(ptyProcess); };
       const end = () => {
         release();
         if (latest.get(ptyProcess) !== run) return false;
@@ -65,11 +62,6 @@ function createPaneLaunchRuns() {
     noteInput(ptyProcess, data) {
       const run = reserved.get(ptyProcess);
       if (run && typeof data === 'string' && data.length > 0 && containsUserTerminalInput(data)) run.interrupt();
-    },
-    // 起動コマンドを書き終えていない起動回があれば、書き終える・取りやめると解決する Promise。無ければ null。
-    whenDone(ptyProcess) {
-      const run = latest.get(ptyProcess);
-      return run && !run.finished ? run.done : null;
     },
     isReserved: (ptyProcess) => Boolean(ptyProcess) && reserved.has(ptyProcess),
   };

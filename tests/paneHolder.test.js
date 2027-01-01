@@ -9,6 +9,12 @@ const vm = require('node:vm');
 const { serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder, readPaneMetadata, writePaneMetadata, stopHolder } = require('../utils/paneHolder');
 const { getReadyPatternForEngine } = require('../utils/trustPromptWatcher');
 
+// 画面へ送る内容を受け取る（本体と同じく、復元中は画面へ送る分を保留する）。
+function onScreenOutput(pane, callback) {
+  pane.onData((data) => { if (!pane.holdScreen(data)) callback(data); });
+  pane.onScreen(callback);
+}
+
 test('指定した tmux だけを版確認・コマンド・停止に使う', t => {
   const realTmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
   if (!realTmux) { t.skip('tmux is unavailable'); return; }
@@ -178,7 +184,7 @@ test('作り直す前の履歴取得が終わっても、新しい復元の取�
   const PaneAdapter = vm.runInNewContext(source.slice(start, end) + '\nPaneAdapter', context);
   const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
   const output = [];
-  pane.onData(data => output.push(data));
+  onScreenOutput(pane, data => output.push(data));
   pane.beginReplay();
   const oldReplay = pane.replay;
   // ウィンドウを作り直し、新しい復元を始めてから古い取得の %end が届く
@@ -235,7 +241,7 @@ test('画面の準備前は時間が経っても履歴と出力を流さず、�
   const keys = [];
   const pane = new PaneAdapter({ queueKeys: args => keys.push(args) }, '%1', 1, '@1');
   const output = [];
-  pane.onData(data => output.push(data));
+  onScreenOutput(pane, data => output.push(data));
   pane.beginReplay();
   pane.output(Buffer.from('capture'));
   pane.endCapture();
@@ -344,7 +350,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.match(holder.command(['display-message', '-p', '-t', pane.paneId, '#{window_width}x#{window_height}']), /101x37/);
     let output = '';
-    pane.onData(data => { output += data; });
+    onScreenOutput(pane, data => { output += data; });
     holder.accept(`%output ${pane.paneId} SPL`);
     holder.accept('IT\n');
     assert.match(output, /SPLIT/);
@@ -373,7 +379,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     assert.equal(fs.readFileSync(rawFile, 'utf8'), rawInput);
     const other = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH } });
     let otherOutput = '';
-    other.onData(data => { otherOutput += data; });
+    onScreenOutput(other, data => { otherOutput += data; });
     const bulk = 'y'.repeat(100 * 1024);
     const bulkStart = performance.now();
     pane.write(bulk);
@@ -543,7 +549,7 @@ test('tmux 実物: 切断後に同じペインと番号へ再接続する', asyn
     assert.match(secondHistory, /SECOND_ONLY/);
     attached.beginReplay();
     let replayed = '';
-    attached.onData(data => { replayed += data; });
+    onScreenOutput(attached, data => { replayed += data; });
     attached.write('echo AFTER_REPLAY\r');
     const history = await Promise.race([
       holder.capturePane(pane.paneId),

@@ -989,7 +989,7 @@ test('起動し直しでは、先に実際のシェルを調べる指定を渡�
   await turn();
   await timers.shift()();
   assert.deepEqual(options, [{ relaunch: false }, { relaunch: true }]);
-  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data\), checkShell: relaunch, canWrite \}/);
+  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data, \{ launch: true \}\), checkShell: relaunch, canWrite \}/);
 });
 
 // 画面の復元中のペインの再起動。停止の回数も数える。
@@ -1055,21 +1055,6 @@ for (const [label, replayed, expected] of [
     assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /waitForReplay: \(\) => whenPaneReplayed\(id, ptyProcess\),/);
   });
 }
-
-test('起動回の終わりは、起動コマンドを書いた・取りやめた・次の起動回に替わった時点で分かる（#843）', async () => {
-  const runs = require('../utils/paneLaunchRun').createPaneLaunchRuns();
-  const pty = {};
-  assert.equal(runs.whenDone(pty), null);
-  for (const end of [(run) => run.launched(), (run) => run.fail(), (run) => run.release(), () => runs.begin(pty)]) {
-    const run = runs.begin(pty, undefined, { reserve: false });
-    const done = track(runs.whenDone(pty).then(() => true));
-    await turn();
-    assert.equal(done.value, null);
-    end(run);
-    await turn();
-    assert.equal(done.value, true);
-  }
-});
 
 // 期限の後に届いた結果。タイマーは動かさず、時計だけを進めてから結果を返す。
 for (const [label, shellPath, name] of [

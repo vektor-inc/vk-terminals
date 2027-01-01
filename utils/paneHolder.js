@@ -337,9 +337,22 @@ class PaneAdapter {
     this.holder.command(['set-option', '-w', '-t', this.windowId, '@vk_resident_token', token]);
     this.residentToken = token;
   }
-  write(data) {
+  // launch は起動の処理が書く行の指定。画面の復元中でも保留せず、先に保留した入力を送ってから送る。
+  write(data, { launch = false } = {}) {
     if (this.exited || isTerminalQueryReplyOnly(data)) return;
-    if (this.replay) { this.replay.inputs.push(data); return; }
+    if (this.replay) {
+      if (!launch) { this.replay.inputs.push(data); return; }
+      this.sendHeldInput();
+    }
+    this.sendKeys(data);
+  }
+  // 復元で保留した入力を順に端末へ送り、送った分を返す。保留からは取り除く。
+  sendHeldInput() {
+    const held = this.replay?.inputs.splice(0) ?? [];
+    for (const data of held) this.sendKeys(data);
+    return held;
+  }
+  sendKeys(data) {
     const keys = encodeKeys(data);
     // 制御クライアントへの入力は順序を保ち、長い入力も main を止めずに送る。
     for (let i = 0; i < keys.length; i += 128) this.holder.queueKeys(['send-keys', '-t', this.paneId, '-H', ...keys.slice(i, i + 128)]);
@@ -370,20 +383,21 @@ class PaneAdapter {
     this.exit();
   }
   onData(callback) { this.events.on('data', callback); return { dispose: () => this.events.off('data', callback) }; }
+  // 画面だけへ流す内容（復元した内容と、復元中に保留した出力）の受け取り。
+  onScreen(callback) { this.events.on('screen', callback); return { dispose: () => this.events.off('screen', callback) }; }
   onExit(callback) { this.events.on('exit', callback); return { dispose: () => this.events.off('exit', callback) }; }
+  // 届いた出力は、復元中でもそのまま onData へ渡す。画面へ送る分の保留は holdScreen で行う。
   output(bytes) {
-    const data = this.decoder.decode(bytes, { stream: true });
-    if (this.replay?.phase === 'capturing') {
-      // 取得中の出力は、取得結果に含まれれば捨てる。履歴の取得が失敗したときだけ、流し直すために残す。
-      this.replay.captured.push(data);
-      if (this.replay.captured.length > 10000) this.replay.captured.shift();
-      return;
-    }
-    if (this.replay) {
-      this.replay.outputs.push(data);
-      if (this.replay.outputs.length > 10000) this.replay.outputs.shift();
-    }
-    else this.events.emit('data', data);
+    this.events.emit('data', this.decoder.decode(bytes, { stream: true }));
+  }
+  // 復元中は画面へ送る分を保留して true を返す。復元中でなければ何もせず false。
+  holdScreen(data) {
+    if (!this.replay) return false;
+    // 取得中の出力は、取得結果に含まれれば捨てる。履歴の取得が失敗したときだけ、流し直すために残す。
+    const queue = this.replay.phase === 'capturing' ? this.replay.captured : this.replay.outputs;
+    queue.push(data);
+    if (queue.length > 10000) queue.shift();
+    return true;
   }
   beginReplay() {
     // 画面の準備前に履歴を流すと出力が失われるため、準備完了か描画放棄まで待つ。
@@ -472,13 +486,13 @@ class PaneAdapter {
     if (!this.replay) return;
     const alternate = '\x1b[?1049h';
     if (modes.includes(alternate)) {
-      this.events.emit('data', this.buildAlternateScreenReplay(history, screen) + modes.replace(alternate, ''));
+      this.events.emit('screen', this.buildAlternateScreenReplay(history, screen) + modes.replace(alternate, ''));
     } else {
-      this.events.emit('data', history + modes);
+      this.events.emit('screen', history + modes);
     }
     // 履歴を取得できなかったときに残っている、取得中の出力（取得済みの画面に含まれない分）も流し直す。
-    for (const data of this.replay.captured ?? []) this.events.emit('data', data);
-    for (const data of this.replay.outputs) this.events.emit('data', data);
+    for (const data of this.replay.captured ?? []) this.events.emit('screen', data);
+    for (const data of this.replay.outputs) this.events.emit('screen', data);
     const inputs = this.replay.inputs;
     this.replay = null;
     this.flushResize();

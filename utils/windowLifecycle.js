@@ -213,67 +213,8 @@ function releasePendingPaneRestores(panes, outputReplay) {
       pane.endCapture(pane.replay);
       pane.finishReplay('', '');
     }
-    cancelDeferredReplay(id, pane, outputReplay);
     pane.pendingReplay = null;
   }
-}
-
-/**
- * 開始を遅らせている復元を取り消し、画面への出力の保留を解く。
- *
- * @param {string} id ペイン番号
- * @param {object} pane 保持役のペイン
- * @param {object} outputReplay createOutputReplayBuffer の戻り値
- */
-function cancelDeferredReplay(id, pane, outputReplay) {
-  if (!pane.deferredReplay) return;
-  pane.deferredReplay = null;
-  outputReplay.release(id);
-}
-
-/**
- * 保持役のペインの復元を始める。
- * 復元中は書き込みが保留され、準備の合図も届かないため、起動の処理中は終わるまで開始を遅らせる（issue #843）。
- * 遅らせる間の出力は、あとで流す履歴に含まれるため、画面へ送らない。
- * すでに復元中のペインは遅らせず作り直し、保留した入力を引き継ぐ。
- *
- * @param {string} id ペイン番号
- * @param {object} pane 保持役のペイン
- * @param {object} context
- * @param {Map<string, object>} context.panes ペイン番号からペインへの Map
- * @param {object} context.outputReplay createOutputReplayBuffer の戻り値
- * @param {() => Promise<void>|null|undefined} context.whenLaunchDone 起動の処理中なら、終わると解決する Promise
- */
-function startPaneReplay(id, pane, { panes, outputReplay, whenLaunchDone }) {
-  const begin = () => {
-    pane.beginReplay();
-    // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
-    // 今回の復元の目印（replay そのもの）を持たせる。
-    pane.pendingReplay = pane.replay;
-  };
-  const launching = !pane.replay && whenLaunchDone();
-  if (!launching) {
-    begin();
-    return;
-  }
-  // 画面の準備完了が先に届いた場合は、呼び出し側が resume に取得の処理を預ける。
-  const deferred = { resume: null };
-  pane.deferredReplay = deferred;
-  pane.pendingReplay = deferred;
-  outputReplay.hold(id);
-  const advance = () => {
-    // 閉じた・描画を放棄した・ペインが終了した・作り直された復元は進めない。
-    if (pane.deferredReplay !== deferred || panes.get(id) !== pane) return;
-    const next = whenLaunchDone();
-    if (next) {
-      next.then(advance);
-      return;
-    }
-    cancelDeferredReplay(id, pane, outputReplay);
-    begin();
-    deferred.resume?.();
-  };
-  launching.then(advance);
 }
 
 /**
@@ -300,8 +241,6 @@ async function waitForPaneReplay(pane, { timeoutMs, isAlive, pollMs = 100, now =
 module.exports = {
   destroyInternalBrowserOnWindowClosed,
   releasePendingPaneRestores,
-  cancelDeferredReplay,
-  startPaneReplay,
   waitForPaneReplay,
   isCloseShortcut,
   planLivePaneReattach,

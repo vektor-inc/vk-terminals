@@ -679,8 +679,8 @@ test('新規起動とrestartの双方が書き込み前baseline取得を通る',
   assert.match(source, /ptyShellExecutables\.set\(id, shell\)[\s\S]*?ptyShellExecutables\.get\(request\.termId\)/);
   assert.match(source, /ptyProcess\.onExit[\s\S]*?ptyShellExecutables\.delete\(id\)/);
   assert.match(source, /async function restartAgentInTerminal[\s\S]*?lifecycleLaunch\.cancelPending\(\);[\s\S]*?await stopAgentChildren/);
-  assert.match(source, /const readiness = await deadline\.race\(Promise\.race\(\[prepared\.ready,[\s\S]*?await deadline\.race\(lifecycleLaunch\.activate\(launch\),[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\)/);
-  assert.match(source, /const prepared = await deadline\.race\(lifecycleLaunch\.prepareWrite\(launch, command, canWrite\),[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\)/);
+  assert.match(source, /const readiness = await deadline\.race\(Promise\.race\(\[prepared\.ready,[\s\S]*?await deadline\.race\(lifecycleLaunch\.activate\(launch\),[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ immediate: true \}\)/);
+  assert.match(source, /const prepared = await deadline\.race\(lifecycleLaunch\.prepareWrite\(launch, command, canWrite\),[\s\S]*?lifecycleLaunch\.isCurrent\(launch\)[\s\S]*?ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ immediate: true \}\)/);
 });
 
 for (const [name, settle, expected] of [

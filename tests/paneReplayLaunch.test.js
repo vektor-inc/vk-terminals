@@ -12,7 +12,8 @@ const { EventEmitter } = require('node:events');
 const { createAgentLifecycleStore, parseProcessTable } = require('../utils/agentLifecycle');
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
 const { createPaneLaunchRuns } = require('../utils/paneLaunchRun');
-const { attachTrustAutoResponder } = require('../utils/trustPromptWatcher');
+const { attachTrustAutoResponder, getReadyPatternForEngine } = require('../utils/trustPromptWatcher');
+const { createTrustPromptGate } = require('../utils/trustPromptGate');
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -29,7 +30,7 @@ function loadPaneAdapter() {
 }
 
 // 本体へ登録した保持役のペイン。screen は画面へ送った内容、sent() は端末へ送った内容。
-function createRegisteredPane(storeOptions = {}) {
+function createRegisteredPane(storeOptions = {}, registerOptions = {}) {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const from = main.indexOf('function registerTerminalProcess(');
   const store = createAgentLifecycleStore({
@@ -53,7 +54,7 @@ function createRegisteredPane(storeOptions = {}) {
     win: { isDestroyed: () => false, webContents: { send: (channel, id, data) => { if (channel === 'terminal:data') screen.push(data); } } },
   });
   vm.runInContext(main.slice(from, main.indexOf('\n}\n', from) + 2), context);
-  context.registerTerminalProcess('1', pane, '/bin/zsh', { hasAgent: false });
+  context.registerTerminalProcess('1', pane, '/bin/zsh', { hasAgent: false, ...registerOptions });
   const sent = () => Buffer.from(keys.join(''), 'hex').toString('utf8');
   return { pane, store, screen, sent, output: (text) => pane.output(Buffer.from(text)), onSent: (callback) => { onSent = callback; } };
 }
@@ -143,7 +144,7 @@ test('起動の行は、保留していた入力を順番どおりに 1 回だ�
   pane.write('first ');
   pane.write('second ');
   assert.equal(sent(), '');
-  pane.write('launch\r', { launch: true });
+  pane.write('launch\r', { immediate: true });
   assert.equal(sent(), 'first second launch\r');
   pane.write('third');
   assert.equal(sent(), 'first second launch\r');
@@ -175,6 +176,96 @@ test('再起動と起動の処理が書く行は、すべて復元中も保留�
   for (const source of [restart, delayed]) {
     const writes = source.match(/ptyProcess\.write\(.*\);/g);
     assert.ok(writes.length >= 4);
-    assert.deepEqual(writes.filter((line) => !line.includes('{ launch: true }')), []);
+    assert.deepEqual(writes.filter((line) => !line.includes('{ immediate: true }')), []);
   }
 });
+
+const TRUST_SCREEN = 'Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n';
+const READY_SCREEN = '? for shortcuts';
+
+// ペイン作成時の監視を main.js から取り出し、登録した保持役のペインで動かす。launch.current は起動回が続いているか。
+function createCreationWatchedPane() {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const from = main.indexOf('    const stopWatchingIfDone = ');
+  const source = main.slice(from, main.indexOf('    // restartAgentInTerminal が同じ pty へ来た場合', from));
+  let watcher = null;
+  const terminal = createRegisteredPane({}, { getPromptWatcher: () => watcher });
+  const gates = new Map();
+  const context = vm.createContext({
+    ptys: new Map([['1', terminal.pane]]), id: '1', ptyProcess: terminal.pane, paneLaunchGates: gates, isFirstTerminal: true,
+    config: { initialCommand: 'hello' }, resolvedEngine: 'claude', work: null, WATCH_TIMEOUT_MS: 10000,
+    trustGate: createTrustPromptGate({ spawnTime: performance.now() }),
+    getReadyPatternForEngine, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
+    setTimeout: () => 1, clearTimeout() {},
+  });
+  vm.runInContext(`
+    let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, agentLaunchWritten = false, observingLaunch = false;
+    let watchedEngine = resolvedEngine, readyPattern = getReadyPatternForEngine(resolvedEngine), isWatchedLaunchCurrent = () => true;
+    let isRestartWatch = false, confirmWatchedForeground = null, buffer = '', recentChunks = [], promptWatcher = null, promptWatcherTimeoutId = null;
+    ${source}
+    globalThis.emit = (data) => promptWatcher && promptWatcher(data);
+  `, context);
+  watcher = (data) => context.emit(data);
+  const launch = { current: true };
+  gates.get('1').launchWritten('claude', () => launch.current);
+  return { ...terminal, launch };
+}
+
+// 再起動後の監視を、登録した保持役のペインへ取り付ける。
+function createRestartWatchedPane() {
+  const terminal = createRegisteredPane();
+  const launch = { current: true };
+  const responder = attachTrustAutoResponder(terminal.pane, { spawnTime: performance.now(), engine: 'claude', isAlive: () => launch.current });
+  return { ...terminal, launch, responder };
+}
+
+for (const [label, create, screenText, input] of [
+  ['作成時の信頼確認への Enter', createCreationWatchedPane, TRUST_SCREEN, '\r'],
+  ['再起動時の信頼確認への Enter', createRestartWatchedPane, TRUST_SCREEN, '\r'],
+  ['初期指示', createCreationWatchedPane, READY_SCREEN, 'hello\r'],
+]) {
+  test(`${label}は、復元中でもその場で 1 回だけ送る（#843）`, () => {
+    const terminal = create();
+    terminal.pane.beginReplay();
+    terminal.output(screenText);
+    assert.equal(terminal.sent(), input);
+    terminal.pane.finishReplay('', '');
+    assert.equal(terminal.sent(), input);
+    terminal.responder?.dispose();
+  });
+
+  test(`${label}は、保留している利用者の入力を順番どおりに先に送ってから送る（#843）`, () => {
+    const terminal = create();
+    terminal.pane.beginReplay();
+    terminal.pane.write('first ');
+    terminal.pane.write('second ');
+    terminal.output(screenText);
+    assert.equal(terminal.sent(), `first second ${input}`);
+    terminal.pane.finishReplay('', '');
+    assert.equal(terminal.sent(), `first second ${input}`);
+    terminal.responder?.dispose();
+  });
+
+  test(`${label}は、AI が終了した後の復元の完了では送らない（#843）`, () => {
+    const terminal = create();
+    terminal.pane.beginReplay();
+    terminal.output(screenText);
+    // AI の終了より後に端末へ届いた分だけを比べる。
+    terminal.launch.current = false;
+    const sentBeforeExit = terminal.sent();
+    terminal.pane.finishReplay('', '');
+    assert.equal(terminal.sent(), sentBeforeExit);
+    terminal.responder?.dispose();
+  });
+
+  test(`${label}は、復元中に始まる次の起動回で利用者の入力に数えない（#843）`, () => {
+    const terminal = create();
+    terminal.pane.beginReplay();
+    terminal.output(screenText);
+    const run = createPaneLaunchRuns().begin(terminal.pane);
+    assert.equal(run.hasUserInput(), false);
+    terminal.pane.finishReplay('', '');
+    assert.equal(terminal.sent(), input);
+    terminal.responder?.dispose();
+  });
+}

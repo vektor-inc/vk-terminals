@@ -142,7 +142,8 @@ function attachTrustAutoResponder(ptyProcess, options = {}) {
       buffer = '';
       log('trust prompt detected after restart, sending Enter');
       if (isAlive()) {
-        ptyProcess.write('\r');
+        // 自動の入力は、画面の復元中でもその場で送る。
+        ptyProcess.write('\r', { immediate: true });
       }
       stopIfDone(nowValue);
       return;

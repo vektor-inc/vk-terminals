@@ -125,7 +125,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         if (!cleanupAllowed || !result?.cleanupCommand || ptys.get(id) !== ptyProcess || !hasNoUserInputSinceLaunch()) return;
         // 利用者が入力した行や、後の起動回が使うシェルへは書かない。
         if (run.hasUserInput() || !run.isCurrent()) return;
-        try { ptyProcess.write(`${result.cleanupCommand}\r`, { launch: true }); } catch (_error) {}
+        try { ptyProcess.write(`${result.cleanupCommand}\r`, { immediate: true }); } catch (_error) {}
       };
       // 利用者が入力した行へ準備コマンド・起動コマンドをつなげないため、入力があった起動回は書かない。
       // 入力を押さえない起動回（合図に未対応のシェル）は、入力を数えない。
@@ -164,9 +164,9 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
       }
       try {
         // 終了した Codex が残した入力がシェルの行に混ざらないよう、先に行を消す（Ctrl+U）。
-        if (relaunching) ptyProcess.write('\x15', { launch: true });
+        if (relaunching) ptyProcess.write('\x15', { immediate: true });
         if (result.status === 'ready') {
-          ptyProcess.write(`${result.setupCommand}\r`, { launch: true });
+          ptyProcess.write(`${result.setupCommand}\r`, { immediate: true });
           result.markSetupWritten?.();
           // 利用者の入力があれば、合図を待たずに取りやめる。
           const readiness = await Promise.race([result.ready, run.interrupted.then(() => 'user-input')]);
@@ -210,7 +210,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
           return;
         }
         commandWriteStarted = true;
-        ptyProcess.write(`${result.command}\r`, { launch: true });
+        ptyProcess.write(`${result.command}\r`, { immediate: true });
         commandWritten = true;
         run.launched();
         onLaunchWritten();

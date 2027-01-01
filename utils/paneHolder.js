@@ -337,11 +337,12 @@ class PaneAdapter {
     this.holder.command(['set-option', '-w', '-t', this.windowId, '@vk_resident_token', token]);
     this.residentToken = token;
   }
-  // launch は起動の処理が書く行の指定。画面の復元中でも保留せず、先に保留した入力を送ってから送る。
-  write(data, { launch = false } = {}) {
+  // immediate は起動の処理が書く行と、画面を見て自動で送る入力の指定。画面の復元中でもその場で送る。
+  // 先に保留した入力があれば、それを送ってから送る。
+  write(data, { immediate = false } = {}) {
     if (this.exited || isTerminalQueryReplyOnly(data)) return;
     if (this.replay) {
-      if (!launch) { this.replay.inputs.push(data); return; }
+      if (!immediate) { this.replay.inputs.push(data); return; }
       this.sendHeldInput();
     }
     this.sendKeys(data);

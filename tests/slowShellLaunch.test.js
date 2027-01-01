@@ -989,7 +989,7 @@ test('起動し直しでは、先に実際のシェルを調べる指定を渡�
   await turn();
   await timers.shift()();
   assert.deepEqual(options, [{ relaunch: false }, { relaunch: true }]);
-  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data, \{ launch: true \}\), checkShell: relaunch, canWrite \}/);
+  assert.match(fs.readFileSync(require.resolve('../main.js'), 'utf8'), /write: \(data\) => ptyProcess\.write\(data, \{ immediate: true \}\), checkShell: relaunch, canWrite \}/);
 });
 
 // 画面の復元中のペインの再起動。停止の回数も数える。

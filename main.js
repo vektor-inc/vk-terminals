@@ -3935,6 +3935,10 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     let initialCommandGaveUp = false;
     // 起動コマンドを書かないと決まったら中止する。中止は終端で、後の再起動でも initialCommand を送らない。
     let initialCommandAborted = false;
+    // 送る前に AI が前景にいるか確かめている間。未送信のまま監視を保ち、重ねて送らない。
+    let initialCommandConfirming = false;
+    // 確かめた結果などで送らないと決まったら立てる。後の再起動でも送らない。
+    let initialCommandDropped = false;
     // 起動完了を待っている AI。再起動で initialCommand を引き継ぐときは、実際に起動したエンジンと起動回へ置き換える。
     let watchedEngine = resolvedEngine;
     let readyPattern = READY_PATTERN;
@@ -3963,13 +3967,13 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     });
 
     // 自動応答の窓が閉じ（経過時間超過、または ready 検知から猶予超過）、かつ
-    // initialCommand の送信ももう起こらない（送信済み・警告のみで諦めた・最初のペイン
+    // initialCommand の送信ももう起こらない（送信済み・警告のみで諦めた・送らないと決めた・最初のペイン
     // でない・initialCommand 未設定のいずれか）場合、promptWatcher を無効化して
     // 以降の走査を止める。now は呼び出し側から渡す（未指定時のみ performance.now() を
     // 読む）。promptWatcher 内は既に読んだ now をそのまま渡すことで、1回の呼び出しで
     // 時刻を二重に読まないようにしている（安藤の指摘・LOW）。
     const stopWatchingIfDone = (now = performance.now()) => {
-      const initialCommandPending = isFirstTerminal && !!config.initialCommand && !sent && !initialCommandGaveUp && !initialCommandAborted;
+      const initialCommandPending = isFirstTerminal && !!config.initialCommand && !sent && !initialCommandGaveUp && !initialCommandAborted && !initialCommandDropped;
       if (trustGate.shouldStopWatching(now, { initialCommandPending })) {
         if (promptWatcherTimeoutId) {
           clearTimeout(promptWatcherTimeoutId);
@@ -3982,33 +3986,48 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // 画面の復元中は初期指示を送らない。控えた出力も捨て、後で新しく ready を検知したときに送れるようにする。
     const skipInitialCommand = () => {
       if (!skipsAutoInput(ptyProcess, 'initialCommand', (message) => console.log(`${LOG_PREFIX} ${message}`))) return false;
-      sent = false;
       buffer = '';
       recentChunks = [];
       return true;
     };
 
+    // 初期指示が未送信で、これから送り始めてよいか。
+    const canStartInitialCommand = () => !sent && !initialCommandConfirming && !initialCommandDropped;
+    const dropInitialCommand = () => {
+      initialCommandDropped = true;
+      stopWatchingIfDone();
+    };
+
     const sendInitialCommand = (reason) => {
-      if (sent || initialCommandAborted || !config.initialCommand || skipInitialCommand()) return;
-      sent = true;
+      if (!canStartInitialCommand() || initialCommandAborted || !config.initialCommand || skipInitialCommand()) return;
       if (!confirmWatchedForeground) {
         writeInitialCommand(reason);
         return;
       }
+      initialCommandConfirming = true;
       const isLaunchCurrent = isWatchedLaunchCurrent;
       confirmWatchedForeground().then((foreground) => {
+        initialCommandConfirming = false;
         // 確かめている間に次の起動回が始まった・中止された場合は送らない。
         if (foreground && !initialCommandAborted && isWatchedLaunchCurrent === isLaunchCurrent) writeInitialCommand(reason);
-        else stopWatchingIfDone();
-      }, () => stopWatchingIfDone());
+        else dropInitialCommand();
+      }, () => {
+        initialCommandConfirming = false;
+        dropInitialCommand();
+      });
     };
     const writeInitialCommand = (reason) => {
       // 同じ PTY の、監視を始めたときと同じ起動回にだけ送る。
-      if (ptys.get(id) === ptyProcess && isWatchedLaunchCurrent() && !skipInitialCommand()) {
+      if (ptys.get(id) !== ptyProcess || !isWatchedLaunchCurrent()) {
+        dropInitialCommand();
+        return;
+      }
+      if (!skipInitialCommand()) {
         // initialCommand 後に過去の表示を根拠として猶予後の例外応答をしない。
         // ready 猶予内の通常応答は、分割された信頼確認画面を処理するため維持する。
         trustGate.disableDelayedRestrictedResponse();
         ptyProcess.write(config.initialCommand + '\r');
+        sent = true;
         console.log(`${LOG_PREFIX} initialCommand sent (${reason})`);
       }
       stopWatchingIfDone();
@@ -4034,7 +4053,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       if (isFirstTerminal && config.initialCommand) {
         if (watchedEngine === 'claude' && !isRestartWatch) {
           promptWatcherTimeoutId = setTimeout(() => {
-            if (!sent) {
+            if (canStartInitialCommand()) {
               console.warn(`${LOG_PREFIX} Claude ready prompt not detected within ${WATCH_TIMEOUT_MS}ms, sending initialCommand as fallback`);
               sendInitialCommand('timeout fallback');
             }
@@ -4042,7 +4061,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
           }, WATCH_TIMEOUT_MS);
         } else {
           promptWatcherTimeoutId = setTimeout(() => {
-            if (!sent) {
+            if (canStartInitialCommand()) {
               console.warn(`${LOG_PREFIX} ready prompt not detected within ${WATCH_TIMEOUT_MS}ms for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines and restarts)`);
               // 盲打ちを諦めた（＝以後 initialCommand が送られる見込みが無い）ことを記録する。
               initialCommandGaveUp = true;
@@ -4124,12 +4143,12 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         // 信頼承認後はタイムアウトをリセット（initialCommand 待ち継続）。
         // ここも engine が 'claude' のときだけ盲打ちフォールバックを再設定する（issue #367）。
         // claude 以外は対応7と同じ理由で「送信はしない・警告だけ出す」タイマーを設定する。
-        if (isFirstTerminal && config.initialCommand && !sent) {
+        if (isFirstTerminal && config.initialCommand && canStartInitialCommand()) {
           clearTimeout(promptWatcherTimeoutId);
           promptWatcherTimeoutId = null;
           if (watchedEngine === 'claude' && !isRestartWatch) {
             promptWatcherTimeoutId = setTimeout(() => {
-              if (!sent) {
+              if (canStartInitialCommand()) {
                 console.warn(`${LOG_PREFIX} Claude ready prompt not detected after trust confirmation, sending initialCommand as fallback`);
                 sendInitialCommand('timeout fallback after trust');
               }
@@ -4137,7 +4156,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
             }, WATCH_TIMEOUT_MS);
           } else {
             promptWatcherTimeoutId = setTimeout(() => {
-              if (!sent) {
+              if (canStartInitialCommand()) {
                 console.warn(`${LOG_PREFIX} ready prompt not detected after trust confirmation for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines and restarts)`);
                 initialCommandGaveUp = true;
               }
@@ -4161,7 +4180,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       }
 
       // initialCommand 送信（最初のターミナルのみ）
-      if (ready && isFirstTerminal && !sent) {
+      if (ready && isFirstTerminal && canStartInitialCommand()) {
         clearTimeout(promptWatcherTimeoutId);
         promptWatcherTimeoutId = null;
         sendInitialCommand('ready detected');

@@ -185,7 +185,7 @@ const TRUST_SCREEN = 'Do you trust the files in this folder?\r\n❯ 1. Yes, I tr
 const READY_SCREEN = '? for shortcuts';
 
 // ペイン作成時の監視を main.js から取り出し、登録した保持役のペインで動かす。タイマーは手で進める。
-function createCreationWatchedPane(launchOptions) {
+function createCreationWatchedPane(launchOptions, clock = performance) {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const from = main.indexOf('    const stopWatchingIfDone = ');
   const source = main.slice(from, main.indexOf('    // restartAgentInTerminal が同じ pty へ来た場合', from));
@@ -196,13 +196,13 @@ function createCreationWatchedPane(launchOptions) {
   const context = vm.createContext({
     ptys: new Map([['1', terminal.pane]]), id: '1', ptyProcess: terminal.pane, paneLaunchGates: gates, isFirstTerminal: true,
     config: { initialCommand: 'hello' }, resolvedEngine: 'claude', work: null, WATCH_TIMEOUT_MS: 10000,
-    trustGate: createTrustPromptGate({ spawnTime: performance.now() }),
-    getReadyPatternForEngine, skipsAutoInput, stripAnsiForPattern: (data) => data, performance, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
+    trustGate: createTrustPromptGate({ spawnTime: clock.now() }),
+    getReadyPatternForEngine, skipsAutoInput, stripAnsiForPattern: (data) => data, performance: clock, LOG_PREFIX: 'test', console: { log() {}, warn() {} },
     setTimeout: (callback) => { timers.push(callback); return timers.length; },
     clearTimeout: (timer) => { timers[timer - 1] = null; },
   });
   vm.runInContext(`
-    let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, agentLaunchWritten = false, observingLaunch = false;
+    let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, initialCommandConfirming = false, initialCommandDropped = false, agentLaunchWritten = false, observingLaunch = false;
     let watchedEngine = resolvedEngine, readyPattern = getReadyPatternForEngine(resolvedEngine), isWatchedLaunchCurrent = () => true;
     let isRestartWatch = false, confirmWatchedForeground = null, buffer = '', recentChunks = [], promptWatcher = null, promptWatcherTimeoutId = null;
     ${source}
@@ -211,7 +211,7 @@ function createCreationWatchedPane(launchOptions) {
   watcher = (data) => context.emit(data);
   gates.get('1').launchWritten('claude', () => true, launchOptions);
   const fireTimers = () => timers.splice(0, timers.length).forEach((callback) => callback?.());
-  return { ...terminal, fireTimers };
+  return { ...terminal, fireTimers, gate: gates.get('1') };
 }
 
 // 再起動後の監視を、登録した保持役のペインへ取り付ける。
@@ -303,3 +303,67 @@ test('前景の確認を待つ間に画面の復元が始まった場合は、�
   await turn();
   assert.equal(terminal.sent(), 'hello\r');
 });
+
+// 前景の確認の返事を手で返す、再起動した起動の指定。
+function restartLaunch() {
+  const answers = [];
+  return { answers, options: { restart: true, confirmForeground: () => new Promise((resolve, reject) => answers.push({ resolve, reject })) } };
+}
+
+test('復元中に見送り、ready の猶予が切れてから再起動した場合も、確認中の復元の後の新しい ready で 1 回だけ送る（#843）', async () => {
+  let now = 0;
+  const terminal = createCreationWatchedPane(undefined, { now: () => now });
+  terminal.pane.beginReplay();
+  terminal.output(READY_SCREEN);
+  terminal.pane.finishReplay('', '');
+  now += 5000;
+  const { answers, options } = restartLaunch();
+  terminal.gate.suspend();
+  terminal.gate.launchWritten('claude', () => true, options);
+  terminal.output(READY_SCREEN);
+  terminal.pane.beginReplay();
+  answers.shift().resolve(true);
+  await turn();
+  assert.equal(terminal.sent(), '');
+  terminal.pane.finishReplay('', '');
+  terminal.output(READY_SCREEN);
+  answers.shift().resolve(true);
+  await turn();
+  terminal.output(READY_SCREEN);
+  assert.equal(answers.length, 0);
+  assert.equal(terminal.sent(), 'hello\r');
+});
+
+test('前景の確認中に ready や信頼確認の画面が重ねて届き、タイマーが進んでも、確認は 1 回で 1 回だけ送る（#843）', async () => {
+  const { answers, options } = restartLaunch();
+  const terminal = createCreationWatchedPane(options);
+  terminal.output(READY_SCREEN);
+  terminal.output(READY_SCREEN);
+  terminal.output(TRUST_SCREEN);
+  terminal.fireTimers();
+  terminal.output(READY_SCREEN);
+  assert.equal(answers.length, 1);
+  answers.shift().resolve(true);
+  await turn();
+  terminal.output(READY_SCREEN);
+  assert.equal(answers.length, 0);
+  assert.equal(terminal.sent().split('hello\r').length - 1, 1);
+});
+
+for (const [label, finish] of [
+  ['前景でない', ({ answer }) => answer.resolve(false)],
+  ['確認に失敗した', ({ answer }) => answer.reject(new Error('unknown'))],
+  ['中止された', ({ answer, gate }) => { gate.abort(); answer.resolve(true); }],
+  ['起動回が替わった', ({ answer, gate, options }) => { gate.suspend(); gate.launchWritten('claude', () => true, options); answer.resolve(true); }],
+]) {
+  test(`前景の確認の結果が「${label}」の場合は送らず、後の ready でも確認し直さない（#843）`, async () => {
+    const { answers, options } = restartLaunch();
+    const terminal = createCreationWatchedPane(options);
+    terminal.output(READY_SCREEN);
+    finish({ answer: answers.shift(), gate: terminal.gate, options });
+    await turn();
+    terminal.output(READY_SCREEN);
+    assert.equal(answers.length, 0);
+    assert.equal(terminal.sent(), '');
+  });
+}

@@ -255,7 +255,7 @@ function createCreationWatcher() {
     clearTimeout: (timer) => { timers[timer - 1] = null; },
   });
   vm.runInContext(`
-    let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, agentLaunchWritten = false, observingLaunch = false;
+    let sent = false, initialCommandGaveUp = false, initialCommandAborted = false, initialCommandConfirming = false, initialCommandDropped = false, agentLaunchWritten = false, observingLaunch = false;
     let watchedEngine = resolvedEngine, readyPattern = getReadyPatternForEngine(resolvedEngine), isWatchedLaunchCurrent = () => true;
     let isRestartWatch = false, confirmWatchedForeground = null, buffer = '', recentChunks = [], promptWatcher = null, promptWatcherTimeoutId = null;
     ${slice('    const stopWatchingIfDone = ', '    // restartAgentInTerminal が同じ pty へ来た場合')}

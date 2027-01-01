@@ -242,7 +242,7 @@ test('初回起動は、準備中に利用者が入力したら起動コマン�
 });
 
 // /api/send の受け口を main.js から取り出し、準備中のペインへ送る。
-function sendWhile({ input, reserveAt }) {
+function sendWhile({ input, reserveAt, reserve = true }) {
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
   const from = source.indexOf("    if (req.method === 'POST' && url.pathname === '/api/send') {");
   const block = source.slice(from, source.indexOf('\n    if (req.method === ', from + 10));
@@ -258,7 +258,7 @@ function sendWhile({ input, reserveAt }) {
     userInputRevisions: { note() {} }, win: null, SEND_ENTER_SPLIT_DELAY_MS: 1,
     setTimeout: (callback) => { releaseEnter = callback; },
   });
-  if (reserveAt === 'before') runs.begin(pane);
+  if (reserveAt === 'before') runs.begin(pane, undefined, { reserve });
   vm.runInContext(`(function (req, res, url) {\n${block}\n})`, context)({ method: 'POST' },
     { writeHead: (status) => { response.status = status; }, end: (body) => { response.body = JSON.parse(body); } }, { pathname: '/api/send' });
   if (reserveAt === 'before-enter') runs.begin(pane);
@@ -469,5 +469,30 @@ for (const [state, reach] of Object.entries(STATES)) {
       if (state === '予約前') await run.start();
       assert.deepEqual(await run.finish(), TABLE[state][column]);
     });
+  });
+}
+
+test('再起動で AI の起動を確認できないまま時間切れになったら、初期指示の監視を中止する（#843）', async () => {
+  const pane = createFakePane();
+  pane.store.waitForStart = async () => false;
+  const events = [];
+  const restart = loadRestart(pane, { overrides: { paneLaunchGates: new Map([['1', {
+    suspend: () => events.push('suspend'), observe() {},
+    launchWritten: () => events.push('written'), abort: () => events.push('abort'),
+  }]]) } });
+  const running = restart();
+  await turn();
+  pane.resolveReady(SHELL_READY.OK);
+  assert.equal(await running, true);
+  await settle();
+  assert.deepEqual(events, ['suspend', 'abort']);
+});
+
+for (const [name, shellPath] of [['sh', '/bin/sh'], ['PowerShell', '/usr/bin/pwsh']]) {
+  test(`合図に未対応のシェル（${name}）では、起動の予約中でも /api/send が通る（#843）`, () => {
+    const { supportsPromptHook } = require('../utils/agentLifecycle');
+    const { response, written } = sendWhile({ input: 'hello', reserveAt: 'before', reserve: supportsPromptHook(shellPath) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(written, ['hello']);
   });
 }

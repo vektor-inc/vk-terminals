@@ -229,3 +229,62 @@ test('モバイル画面は、AI の起動中で断られた送信に専用の�
   assert.match(mobile, /body\.error === "agent-launch-in-progress" \? AGENT_LAUNCH_SEND_ERROR_MESSAGE/);
   assert.ok(mainSource.includes(`message: '${message}。'`));
 });
+
+// 再起動 API の受け口を、停止と起動の処理だけ差し替えて動かす。
+async function callRestartRoute(outcome) {
+  let depth = 0;
+  let end = mainSource.indexOf('{', routeStart);
+  for (; end < mainSource.length; end += 1) {
+    if (mainSource[end] === '{') depth += 1;
+    else if (mainSource[end] === '}' && --depth === 0) break;
+  }
+  const block = `if (req.method === 'POST' && ${mainSource.slice(routeStart, end + 1)}`;
+  const request = { ok: true, termId: '7', engine: 'claude', expectedGeneration: 1, cwd: '/work' };
+  const committed = [];
+  const context = {
+    isForbiddenOrigin: () => false,
+    readJsonBody: (req, res, limit, callback) => { context.pending = callback(JSON.stringify(request)); },
+    validateRestartAgentRequest: () => ({ ...request }), isValidEngine: () => true, isValidModelForEngine: () => true,
+    validateCodexLaunchOptions: () => true, validateClaudeSettingsPresetForEngine: () => true, isValidConversationId: () => true,
+    isExistingDirectory: async () => true, ptys: new Map([['7', { pid: 10 }]]), agentGenerations: new Map([['7', 1]]),
+    isProtectedResidentPane: () => false,
+    resolveCodexLaunchOptions: () => ({ ok: true, options: {}, discard() {} }),
+    resolveClaudeSettingsLaunchOptions: (engine, flag, options) => options,
+    runGitHubReachabilityGate: async (_policy, { proceed }) => proceed(), githubReachabilityCheck() {},
+    ptyShutdownGate: { isPaneCreationBlocked: () => false }, win: { isDestroyed: () => false, webContents: { send() {} } },
+    restartAgentOperations: new Map(), RESTART_AGENT_QUEUE_TIMEOUT_MS: 1000,
+    buildChangeDirectoryCommand: () => "cd -- '/work'", ptyShellExecutables: new Map([['7', '/bin/zsh']]),
+    stagePaneBackgroundWork: () => ({ options: {}, commit: () => committed.push('background'), discard() {} }),
+    createPaneAgentLaunch: (id, pane, { beforeWrite }) => { beforeWrite(2, 'token'); return {}; },
+    conditionalTerminalInput: { markChanged() {} },
+    restartAgentInTerminal: async () => outcome,
+    claimPaneRestartSlot: () => ({ slot: null, release() {} }),
+    createDeadline: require('../utils/paneLaunchRun').createDeadline, RESTART_AGENT_DEADLINE_MS: 25000,
+    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, GITHUB_REACHABILITY_TIMEOUT_MS: 10000,
+    RESTART_HANDOVER_FAILED: 'handover-failed', RESTART_OUT_OF_TIME: 'out-of-time', RESTART_INPUT_CANCELLED: 'input-cancelled',
+    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', RESTART_SHELL_UNREAD: 'shell-unread', RESTART_SHELL_NOT_READY: 'shell-not-ready',
+    RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
+    agentLifecycles: { isCurrent: () => false, initialize() {} },
+    Date, Promise, setTimeout, clearTimeout, console: { error() {}, warn() {}, log() {} }, LOG_PREFIX: 'test',
+  };
+  const run = vm.runInNewContext(`(function (req, res, url) { ${block} })`, context);
+  const reply = {};
+  run({ method: 'POST' }, { writeHead: (status) => { reply.status = status; }, end: (body) => { reply.body = JSON.parse(body); } }, { pathname: '/api/restart-agent' });
+  await context.pending;
+  return { ...reply, committed };
+}
+
+for (const [outcome, status, extra] of [
+  ['move-failed', 500, { error: 'failed to change directory; agent was not launched' }],
+  ['move-unconfirmed', 500, { error: 'could not confirm the directory change; check the pane' }],
+  ['shell-unread', 500, { reopenRequired: true }],
+  ['expired-after-stop', 504, { error: 'deadline exceeded; agent was not launched' }],
+]) {
+  test(`再起動 API は ${outcome} を失敗として返し、起動後の状態を確定しない`, async () => {
+    const reply = await callRestartRoute(outcome);
+    assert.equal(reply.status, status);
+    assert.equal(reply.body.stopped, true);
+    for (const [key, value] of Object.entries(extra)) assert.equal(reply.body[key], value);
+    assert.deepEqual(reply.committed, []);
+  });
+}

@@ -265,7 +265,7 @@ async function callRestartRoute(outcome) {
     RESTART_HANDOVER_FAILED: 'handover-failed', RESTART_OUT_OF_TIME: 'out-of-time', RESTART_INPUT_CANCELLED: 'input-cancelled',
     RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', RESTART_SHELL_UNREAD: 'shell-unread', RESTART_SHELL_NOT_READY: 'shell-not-ready',
     RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
-    agentLifecycles: { isCurrent: () => false, initialize() {} },
+    agentLifecycles: { isCurrent: () => false, initialize() {}, readShellName: async () => null },
     Date, Promise, setTimeout, clearTimeout, console: { error() {}, warn() {}, log() {} }, LOG_PREFIX: 'test',
   };
   const run = vm.runInNewContext(`(function (req, res, url) { ${block} })`, context);

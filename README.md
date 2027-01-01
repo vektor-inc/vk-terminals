@@ -1204,7 +1204,7 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - 再開する会話が `cwd` と別の作業フォルダのもの（Claude Code）: `409 {"error":"conversation belongs to a different working directory"}`（実行中の AI は止めません）
 - 再開する会話を新しい専用 `CODEX_HOME` へ引き継げない（Codex のタスク用ポリシー）: `500 {"error":"conversation could not be handed over"}`（AI を止めた後に引き継ぎを行うため、この場合は AI が停止してペインがシェルの状態で残ります。新しい会話では起動せず、世代も進めません）
 - 再開した AI が起動直後（5 秒以内）に終了した: `500 {"error":"resume failed: agent exited right after launch","generation":<次の世代>}`（会話が再開できなかった可能性が高い状態です。新しい会話では起動し直していません。AI は終了した状態のままで、世代は進んでいます）
-- `cwd` をペインのシェルで指定できない: `400 {"error":"invalid cwd"}`（実行中の AI は止めません）
+- `cwd` をペインで動いているシェルで指定できない: `400 {"error":"invalid cwd"}`（実行中の AI は止めません）
 - Origin が不正: `403 {"error":"forbidden origin"}`
 - 指定ペインが存在しない: `404 {"error":"terminal <id> not found"}`
 - 世代が一致しない: `409 {"error":"generation mismatch","currentGeneration":<現在の世代>}`

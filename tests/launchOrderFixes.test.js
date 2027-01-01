@@ -91,7 +91,7 @@ test('起動コマンドを書いた直後の最初の出力に信頼確認が�
         prepareMove: () => ({ line: 'move', result: new Promise((resolve) => { resolveMove = resolve; }), promptReady: Promise.resolve('ok'), markWritten() {} }),
       }),
     },
-  }, { changeDirectory: "cd -- '/work'", overrides: { attachTrustAutoResponder } });
+  }, { cwd: '/work', overrides: { attachTrustAutoResponder } });
   const running = restart();
   await turn();
   await turn();
@@ -483,7 +483,7 @@ for (const [name, limit, deadline] of [['準備の上限', 30, undefined], ['要
         }),
       },
     }, {
-      changeDirectory: "cd -- '/work'",
+      cwd: '/work',
       restartOptions: deadline ? { deadline: createDeadline(deadline) } : {},
       overrides: { DEFAULT_SHELL_READY_TIMEOUT_MS: limit, RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
     });
@@ -510,7 +510,7 @@ for (const [name, restartOptions] of [['期限のある再起動', undefined], [
         }),
       },
     }, {
-      changeDirectory: "cd -- '/work'",
+      cwd: '/work',
       restartOptions: restartOptions || { deadline: createDeadline(25000) },
       overrides: { DEFAULT_SHELL_READY_TIMEOUT_MS: 30, RESTART_AGENT_MIN_BEFORE_STOP_MS: 0 },
     });

@@ -312,7 +312,7 @@ const { writePrivateJson } = require('./utils/privateFile');
 // ログインシェルの PATH を本体・ペインへ反映する（issue #454）。
 const { initializeLoginShellPath, appendCommonBinDirectories } = require('./utils/loginShellPath');
 const { pickTerminalShell } = require('./utils/terminalShell');
-const { buildChangeDirectoryCommand, buildFileDropText } = require('./utils/shellQuoting');
+const { buildChangeDirectoryCommand, buildFileDropText, buildRestartMoveCommand } = require('./utils/shellQuoting');
 const {
   createAgentGenerationStore,
   validateRestartAgentRequest,
@@ -4803,7 +4803,7 @@ function startResidents() {
             onSignal,
             clearInput,
             onLaunchAttempt: () => { launchAttempted = true; },
-          }), null);
+          }));
         if (result === RESTART_GUARDED) return guarded;
         // false（取り消し）にすると起動の失敗に数えず繰り返すため、失敗として投げる。
         if (result === RESTART_SHELL_NOT_READY) throw new Error('Resident shell was not ready; the agent was not launched');
@@ -5257,7 +5257,7 @@ function claimPaneRestartSlot(termId) {
   return { slot, release };
 }
 
-async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline = createDeadline(Infinity), cwd } = {}) {
+async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, { deadline = createDeadline(Infinity) } = {}) {
   // 残り時間が足りなければ、何にも触れずに返す。
   if (deadline.remaining() < RESTART_AGENT_MIN_BEFORE_STOP_MS) return RESTART_OUT_OF_TIME;
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
@@ -5367,10 +5367,9 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     // 合図に未対応のシェルには適用しない（起動コマンドをそのまま送る）。
     const interruptedByUser = () => prepared.status === 'ready' && run?.hasUserInput() === true;
     const cancelByUser = () => { run.cancelledByUser(); return RESTART_INPUT_CANCELLED; };
-    // 移動の行は、実際に動いているシェルに合わせて作る。そのシェル向けに作れなければ null。
-    const resolveChangeDirectory = () => (changeDirectoryCommand !== null && prepared.switchedShell
-      ? buildChangeDirectoryCommand(cwd, prepared.switchedShell)
-      : changeDirectoryCommand);
+    const moveRequested = request.cwd !== undefined;
+    // 移動の行は、実際に動いているシェルに合わせて作る。正しく作れなければ null。
+    const resolveMoveCommand = () => buildRestartMoveCommand(request.cwd, prepared.shellName, ptyShellExecutables.get(request.termId));
     if (prepared.status === 'ready') {
       let cleanupAllowed = false;
       const cleanupPromptHook = () => {
@@ -5395,11 +5394,11 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       if (readiness === SHELL_READY.FAILED) cleanupPromptHook();
       // 移動は起動と別の行で書き、成功の合図を確かめるまで起動コマンドを書かない。
       // cwd は制御文字を拒否して存在確認済みでも、この write までに名前が変わる可能性がある。
-      // 残る通常文字は、ペインのシェルに合わせた移動コマンドで一つの引数として扱う。
-      if (changeDirectoryCommand !== null) {
+      // 残る通常文字は、実際のシェルに合わせた移動コマンドで一つの引数として扱う。
+      if (moveRequested) {
         if (interruptedByUser()) return cancelByUser();
         if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-        const moveCommand = resolveChangeDirectory();
+        const moveCommand = resolveMoveCommand();
         if (moveCommand === null) return RESTART_MOVE_FAILED;
         const move = prepared.prepareMove(moveCommand, { hooked: readiness === SHELL_READY.OK });
         ptyProcess.write(`${move.line}\r`);
@@ -5428,9 +5427,9 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     // 初期指示を書く直前にも、この起動が終了していないことを確かめる。
     const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch) && !lifecycleLaunch.hasCompleted(launch);
     if (prepared.status === 'ready') run.observe();
-    // 合図に未対応のシェルには、移動と起動を続けて送る。
-    else if (changeDirectoryCommand !== null) {
-      const moveCommand = resolveChangeDirectory();
+    // 合図に未対応のシェル（別のシェルに切り替わっている場合を含む）には、移動と起動を続けて送る。
+    else if (moveRequested) {
+      const moveCommand = resolveMoveCommand();
       if (moveCommand === null) return RESTART_MOVE_FAILED;
       ptyProcess.write(`${moveCommand}\r`);
     }
@@ -7030,6 +7029,10 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: policyCheck.error }));
             return;
           }
+          // cwd を表せるかは、実際に動いているシェルで判断する。後の直列化の区間は同期のため、先に名前を調べる。
+          const runningShell = request.cwd === undefined
+            ? null
+            : await deadline.race(agentLifecycles.readShellName(ptys.get(request.termId).pid), null);
           // 会話の再開は、AI を止める前に「その会話が再開できる場所にあるか」を確かめ、無ければ止めずに失敗を返す。
           // 直列化の待機ループから operation の登録までは同期で進める必要があるため、非同期の探索はこの前に済ませる。
           let resumeRollout = null;
@@ -7127,11 +7130,9 @@ function startHttpApi() {
               return;
             }
 
-            // ペインのシェルで表せない cwd は、AI を止める前に断る。
-            const changeDirectoryCommand = request.cwd === undefined
-              ? null
-              : buildChangeDirectoryCommand(request.cwd, ptyShellExecutables.get(request.termId));
-            if (request.cwd !== undefined && changeDirectoryCommand === null) {
+            // 実際のシェルで表せない cwd は、AI を止める前に断る。
+            // 名前が分からない場合は、どのシェルでも移動できないパス（相対パス・制御文字）だけをここで断る。
+            if (request.cwd !== undefined && buildChangeDirectoryCommand(request.cwd, runningShell || 'sh') === null) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: 'invalid cwd' }));
               return;
@@ -7195,7 +7196,7 @@ function startHttpApi() {
             // 最初の非同期待機より前に旧画面の識別値を無効化し、停止処理中のペインへ
             // 直前の確認結果を使った Enter が割り込まないようにする。
             conditionalTerminalInput.markChanged(request.termId);
-            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand, { deadline, cwd: request.cwd });
+            const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, { deadline });
             // Map に入れるのは operation 自身ではなく「このハンドラーの完了（finally）で解決する
             // Promise」にする。operation は停止と起動コマンドの書き込みで解決するが、その後に
             // 早期終了待ち（会話の再開時は最大 RESUME_EARLY_EXIT_WINDOW_MS）が続く。解決済みの Promise を

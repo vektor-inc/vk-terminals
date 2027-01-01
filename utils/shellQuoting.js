@@ -6,6 +6,10 @@
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
 const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'mksh']);
 const POWERSHELL_SHELLS = new Set(['powershell', 'pwsh', 'pwsh-preview']);
+// シェルだが、引用の規則を持たないもの。
+const UNQUOTABLE_SHELLS = new Set(['tcsh', 'csh']);
+// 引用なしでも、どのシェルでも 1 つの引数になる絶対パス。
+const PLAIN_ABSOLUTE_PATH = /^\/[A-Za-z0-9/._-]*$/;
 const POSIX_SINGLE_QUOTE = /'/g;
 const POWERSHELL_SINGLE_QUOTES = /['\u2018\u2019\u201a\u201b]/g;
 const FISH_QUOTED_ESCAPES = /[\\']/g;
@@ -23,6 +27,16 @@ function classifyShell(shellExecutable) {
   if (name === 'fish') return 'fish';
   if (POSIX_SHELLS.has(name)) return 'posix';
   return 'unknown';
+}
+
+/**
+ * プログラム名がシェルかを判定する。
+ *
+ * @param {string} name 実行中のプログラム名。
+ * @returns {boolean} シェルなら true。
+ */
+function isShellName(name) {
+  return classifyShell(name) !== 'unknown' || UNQUOTABLE_SHELLS.has(name);
 }
 
 /**
@@ -85,4 +99,18 @@ function buildChangeDirectoryCommand(cwd, shellExecutable) {
   return null;
 }
 
-module.exports = { buildChangeDirectoryCommand, buildFileDropText, classifyShell, quoteShellPath };
+/**
+ * 再起動で作業フォルダを移動するコマンドを、実際に動いているシェルに合わせて組み立てる。
+ *
+ * @param {unknown} cwd 移動先のフォルダ。
+ * @param {string|null|undefined} runningShell 実際に動いているシェルの名前。調べられなければ空。
+ * @param {unknown} shellExecutable ペインで起動したシェルの実行ファイル。
+ * @returns {string|null} 移動のコマンド。正しく表せないときは null。
+ */
+function buildRestartMoveCommand(cwd, runningShell, shellExecutable) {
+  if (runningShell) return buildChangeDirectoryCommand(cwd, runningShell);
+  // シェルが分からない場合は、どのシェルでも同じ意味になるパスだけを送る。
+  return typeof cwd === 'string' && PLAIN_ABSOLUTE_PATH.test(cwd) ? buildChangeDirectoryCommand(cwd, shellExecutable) : null;
+}
+
+module.exports = { buildChangeDirectoryCommand, buildFileDropText, buildRestartMoveCommand, classifyShell, isShellName, quoteShellPath };

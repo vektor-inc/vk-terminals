@@ -254,7 +254,7 @@ test('長い移動先への再起動は、移動の行と起動の行を分け�
   fs.mkdirSync(directory, { recursive: true });
   zsh.shell.write('sleep 3\r');
   await sleep(200);
-  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${directory}'` })(), true);
+  assert.equal(await loadRestart(zsh, { cwd: directory })(), true);
   await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
   await sleep(500);
   assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
@@ -319,7 +319,7 @@ test('POST /api/restart-agent は要求の開始からの期限を 30 秒より�
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
   assert.ok(Number(source.match(/const RESTART_AGENT_DEADLINE_MS = (\d+);/)[1]) < 30000);
   assert.match(source, /const deadline = createDeadline\(RESTART_AGENT_DEADLINE_MS\);[\s\S]{0,600}?readJsonBody/);
-  assert.match(source, /changeDirectoryCommand, \{ deadline, cwd: request\.cwd \}\);/);
+  assert.match(source, /lifecycleLaunch, \{ deadline \}\);/);
   assert.match(source, /Math\.min\(RESUME_EARLY_EXIT_WINDOW_MS, deadline\.remaining\(\)\)/);
 });
 
@@ -462,7 +462,7 @@ for (const shellPath of ['/bin/zsh', '/bin/bash']) {
     await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
     const directory = path.join(path.dirname(zsh.command.split(' ')[0]), 'work dir');
     fs.mkdirSync(directory);
-    assert.equal(await loadRestart(zsh, { shellPath, changeDirectory: `cd -- '${directory}'` })(), true);
+    assert.equal(await loadRestart(zsh, { shellPath, cwd: directory })(), true);
     await waitFor(() => zsh.store.get('1', 2) === 'running', 5000, 'running');
     await waitFor(() => zsh.store.get('1', 2) === 'exited', 10000, 'exited');
     assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
@@ -472,7 +472,7 @@ for (const shellPath of ['/bin/zsh', '/bin/bash']) {
   test(`${name}: 移動に失敗したら AI を起動しない（#843）`, { skip, timeout: 20000 }, async (t) => {
     const zsh = createSlowZsh(t, { startupSeconds: 0, shellPath });
     await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
-    assert.equal(await loadRestart(zsh, { shellPath, changeDirectory: "cd -- '/nonexistent-vk-843'" })(), 'move-failed');
+    assert.equal(await loadRestart(zsh, { shellPath, cwd: '/nonexistent-vk-843' })(), 'move-failed');
     await sleep(1000);
     assert.deepEqual(zsh.calls(), []);
   });
@@ -483,7 +483,7 @@ test('zsh: 移動先のプロンプトの処理が約 6 秒かかっても起動
   await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
   const directory = path.join(path.dirname(zsh.command.split(' ')[0]), 'slow');
   fs.mkdirSync(directory);
-  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${directory}'` })(), true);
+  assert.equal(await loadRestart(zsh, { cwd: directory })(), true);
   await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
   await sleep(500);
   assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
@@ -504,7 +504,7 @@ test('zsh の PS1 の展開が遅くても、1,300 バイトを超える起動�
 test('zsh の PS1 の展開が遅くても、移動をともなう再起動の長い起動コマンドが 1 回だけ最後まで実行される（#843）', { skip, timeout: 45000 }, async (t) => {
   const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: SLOW_PROMPT, argument: OVER_ONE_LINE });
   await waitFor(() => zsh.output().includes('VK_PROMPT>'), 10000, 'prompt');
-  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${os.tmpdir()}'` })(), true);
+  assert.equal(await loadRestart(zsh, { cwd: os.tmpdir() })(), true);
   await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
   await sleep(500);
   assert.deepEqual(zsh.calls(), [`${OVER_ONE_LINE} --end`]);
@@ -513,7 +513,7 @@ test('zsh の PS1 の展開が遅くても、移動をともなう再起動の�
 test('zsh の chpwd が 6 秒かかっても、移動して起動する（#843）', { skip, timeout: 30000 }, async (t) => {
   const zsh = createSlowZsh(t, { startupSeconds: 0, zshrc: 'chpwd() { sleep 6 }\n' });
   await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
-  assert.equal(await loadRestart(zsh, { changeDirectory: `cd -- '${os.tmpdir()}'` })(), true);
+  assert.equal(await loadRestart(zsh, { cwd: os.tmpdir() })(), true);
   await waitFor(() => zsh.calls().length > 0, 5000, 'agent call');
   assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
 });
@@ -547,24 +547,19 @@ test('zsh の準備コマンドの行は、行の編集が始まる前に受け�
 });
 
 // ─── 起動時の設定が別のシェルへ exec する環境 ───
-const { buildChangeDirectoryCommand } = require('../utils/shellQuoting');
-
 let nodePty = null;
 try { nodePty = require('node-pty'); } catch (_error) {}
 const skipExec = process.platform === 'win32' || !nodePty ||
   spawnSync('/bin/zsh', ['--version']).status !== 0 || spawnSync('/bin/bash', ['--version']).status !== 0;
-// 行単位の入力の上限を超える長さ。行の編集が始まる前に書くと末尾が欠ける。
-const SWITCHED_ARGUMENT = 'x'.repeat(1400);
 
 // 製品と同じ起動（ログインシェルではない）の PTY を作り、設定ファイルから target へ exec する。
-// 切り替え先は、プロンプトの表示の前を 3 秒遅らせる。
+// exec の前を 1 秒遅らせ、長い準備コマンドが切れて入力行に残る状態を作る。
 function createSwitchingShell(t, { shellPath, target }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-exec-shell-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-  const slowPrompt = target.endsWith('zsh') ? 'precmd() { sleep 3 }' : "PROMPT_COMMAND='sleep 3'";
   const rc = (shell) => (shell.endsWith('zsh') ? '.zshrc' : '.bashrc');
-  fs.writeFileSync(path.join(root, rc(shellPath)), `exec ${target}\n`);
-  fs.writeFileSync(path.join(root, rc(target)), `${slowPrompt}\nPS1='VK_PROMPT> '\n`);
+  fs.writeFileSync(path.join(root, rc(shellPath)), `sleep 1\nexec ${target}\n`);
+  fs.writeFileSync(path.join(root, rc(target)), "PS1='VK_PROMPT> '\n");
   const calls = path.join(root, 'calls');
   const agent = path.join(root, 'fake-ai');
   fs.writeFileSync(agent, `#!/bin/sh\nprintf '%s %s\\n' "$PWD" "$*" >> '${calls}'\n`, { mode: 0o755 });
@@ -580,14 +575,14 @@ function createSwitchingShell(t, { shellPath, target }) {
     root,
     shell,
     store,
-    command: `${agent} ${SWITCHED_ARGUMENT} --end`,
+    command: `${agent} ok --end`,
     calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []),
     output: () => output,
   };
 }
 
 for (const [shellPath, target] of [['/bin/bash', '/bin/zsh'], ['/bin/zsh', '/bin/bash']]) {
-  test(`${shellPath} から ${target} へ exec する環境の初回起動は、長いコマンドが末尾まで 1 回だけ実行される（#843）`, { skip: skipExec, timeout: 30000 }, async (t) => {
+  test(`${shellPath} から ${target} へ exec する環境は、初回起動も続く 2 回の再起動も 1 回ずつ実行される（#843）`, { skip: skipExec, timeout: 40000 }, async (t) => {
     const pane = createSwitchingShell(t, { shellPath, target });
     let notReady = 0;
     const token = pane.store.initialize('1', 1);
@@ -598,32 +593,20 @@ for (const [shellPath, target] of [['/bin/bash', '/bin/zsh'], ['/bin/zsh', '/bin
       isLaunchCurrent: () => pane.store.isCurrent('1', 1, token),
       onShellNotReady: () => { notReady += 1; },
     });
-    await waitFor(() => pane.calls().length > 0, 18000, 'agent call');
-    await sleep(500);
-    assert.deepEqual(pane.calls(), [`${pane.root} ${SWITCHED_ARGUMENT} --end`]);
+    await waitFor(() => pane.calls().length === 1, 12000, 'first agent call');
     assert.equal(notReady, 0);
+    const cwd = path.join(pane.root, "it's");
+    fs.mkdirSync(cwd);
+    assert.equal(await loadRestart(pane, { shellPath })(), true);
+    await waitFor(() => pane.calls().length === 2, 5000, 'second agent call');
+    assert.equal(await loadRestart(pane, { shellPath, cwd })(), true);
+    await waitFor(() => pane.calls().length === 3, 5000, 'third agent call');
+    await sleep(500);
+    assert.deepEqual(pane.calls(), [`${pane.root} ok --end`, `${pane.root} ok --end`, `${cwd} ok --end`]);
   });
-
-  for (const withCwd of [false, true]) {
-    test(`${target} へ切り替わった ${shellPath} のペインの再起動（cwd ${withCwd ? 'あり' : 'なし'}）は、長いコマンドが末尾まで 1 回だけ実行される（#843）`, { skip: skipExec, timeout: 30000 }, async (t) => {
-      const pane = createSwitchingShell(t, { shellPath, target });
-      await waitFor(() => pane.output().includes('VK_PROMPT>'), 12000, 'prompt');
-      const cwd = withCwd ? path.join(pane.root, "it's") : undefined;
-      if (cwd) fs.mkdirSync(cwd);
-      const restart = loadRestart(pane, {
-        shellPath,
-        changeDirectory: cwd ? buildChangeDirectoryCommand(cwd, shellPath) : null,
-        restartOptions: { cwd },
-      });
-      assert.equal(await restart(), true);
-      await waitFor(() => pane.calls().length > 0, 12000, 'agent call');
-      await sleep(500);
-      assert.deepEqual(pane.calls(), [`${cwd || pane.root} ${SWITCHED_ARGUMENT} --end`]);
-    });
-  }
 }
 
-// 手で進める時計と、動いているプログラムを差し替えた準備待ち。
+// 手で進める時計と、動いているプログラムの名前を差し替えた準備待ち。
 async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell = false }) {
   let now = 0;
   let timers = [];
@@ -631,17 +614,18 @@ async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell =
   const reads = [];
   const store = createAgentLifecycleStore({
     listProcesses: () => Promise.reject(new Error('ps failed')),
-    readShellProcess: async (pid) => {
+    readShellName: async (pid) => {
       reads.push(pid);
-      const value = typeof found === 'function' ? found(reads.length) : found;
-      return typeof value === 'string' ? { name: value, foreground: true } : value;
+      return typeof found === 'function' ? found(reads.length) : found;
     },
     setTimer: (callback, delay) => { const timer = { callback, at: now + delay }; timers.push(timer); return timer; },
     clearTimer: (timer) => { timers = timers.filter((item) => item !== timer); },
     now: () => now,
   });
   const write = (data) => { written.push(data); store.noteInput('1', data); };
-  const prepared = await store.prepare('1', 1, store.initialize('1', 1), 10, 'agent', shellPath, { write, checkShell });
+  const token = store.initialize('1', 1);
+  const prepare = (options) => store.prepare('1', 1, token, 10, 'agent', shellPath, options);
+  const prepared = await prepare({ write, checkShell });
   prepared.markSetupWritten?.();
   let readiness = null;
   prepared.ready?.then((value) => { readiness = value; });
@@ -654,19 +638,14 @@ async function prepareSwitchCheck({ found, shellPath = '/bin/bash', checkShell =
       await turn();
     }
   };
-  const answer = async (line) => {
-    const marker = line.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
-    const visible = store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`);
-    await turn();
-    return visible;
-  };
-  return { store, prepared, written, reads, advance, answer, readiness: () => readiness };
+  return { store, prepare, prepared, written, reads, advance, readiness: () => readiness };
 }
 
 test('合図がすぐ届けば、動いているプログラムを調べない（#843）', async () => {
   const wait = await prepareSwitchCheck({ found: 'zsh' });
   await wait.advance(1000);
-  await wait.answer(wait.prepared.setupCommand);
+  const marker = wait.prepared.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
+  wait.store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`);
   await wait.advance(20000);
   assert.deepEqual(wait.reads, []);
   assert.deepEqual(wait.written, []);
@@ -678,7 +657,6 @@ for (const [label, options] of [
   ['パスが違う同じシェル（zsh）', { found: 'zsh', shellPath: '/opt/homebrew/bin/zsh' }],
   ['シェルでないプログラム', { found: 'tmux' }],
   ['1 回だけ別のシェルの名前', { found: (count) => (count === 1 ? 'sh' : 'bash') }],
-  ['別のシェルが前景にない', { found: { name: 'zsh', foreground: false } }],
   ['プログラムを調べられない', { found: () => { throw new Error('ps failed'); } }],
 ]) {
   test(`準備待ちが長くても、何も書かずに時間切れにする: ${label}（#843）`, async () => {
@@ -690,52 +668,22 @@ for (const [label, options] of [
   });
 }
 
-for (const [shellPath, actual, setup, rearm, hasCleanup] of [
-  ['/bin/bash', 'zsh', /precmd_functions\+=/, /unset vk_a_/, false],
-  ['/bin/zsh', 'bash', /PROMPT_COMMAND/, /vk_agent_armed_[a-f0-9]+=0/, true],
-  ['/bin/zsh', 'fish', /--on-event fish_prompt/, /set -g vk_agent_armed_[a-f0-9]+ 0/, false],
-]) {
-  test(`${shellPath} が ${actual} に替わったら、そのシェルの準備コマンドを 1 回だけ書き、合図で OK にする（#843）`, async () => {
-    // 前景になるまでは見送る。
-    const wait = await prepareSwitchCheck({ shellPath, found: (count) => ({ name: actual, foreground: count > 4 }) });
-    await wait.advance(3400);
-    assert.deepEqual(wait.written, []);
-    await wait.advance(1000);
-    assert.equal(wait.written.length, 1);
-    assert.equal(wait.written[0][0], '\x15');
-    assert.match(wait.written[0], setup);
-    assert.equal(wait.prepared.switchedShell, actual);
-    assert.equal(wait.readiness(), null);
-    assert.equal(await wait.answer(wait.written[0]), '');
-    assert.equal(wait.readiness(), SHELL_READY.OK);
-    // 後始末・hook の掛け直しも、実際のシェルで作る。
-    assert.equal(Boolean(wait.prepared.cleanupCommand), hasCleanup);
-    assert.match(wait.prepared.prepareMove("cd -- '/work'", { hooked: true }).line, rearm);
-    await wait.advance(20000);
-    assert.equal(wait.written.length, 1);
+for (const actual of ['zsh', 'fish', 'tcsh', 'pwsh']) {
+  test(`別のシェル（${actual}）に替わったら、行を消すだけで待たずに起動へ進み、次の起動を未読で止めない（#843）`, async () => {
+    const wait = await prepareSwitchCheck({ found: (count) => (count <= 2 ? actual : null) });
+    await wait.advance(3000);
+    assert.deepEqual(wait.written, ['\x15']);
+    assert.equal(wait.readiness(), SHELL_READY.FAILED);
+    assert.equal(wait.prepared.shellName, actual);
+    assert.equal(wait.prepared.cleanupCommand, null);
+    // 未読の記録が残っていれば、次の prepare はここで解決しない。
+    let next = null;
+    wait.prepare({}).then((value) => { next = value; });
+    await wait.advance(100);
+    assert.equal(next?.status, 'ready');
     await wait.store.close();
   });
 }
-
-test('切り替え後の準備の合図が、最初の準備コマンドから 15 秒以内に無ければ時間切れにする（#843）', async () => {
-  const wait = await prepareSwitchCheck({ found: 'zsh' });
-  await wait.advance(14900);
-  assert.equal(wait.written.length, 1);
-  assert.equal(wait.readiness(), null);
-  await wait.advance(100);
-  assert.equal(wait.readiness(), SHELL_READY.TIMEOUT);
-  await wait.store.close();
-});
-
-test('合図に対応しないシェルに替わったら、行を消して起動へ進む（#843）', async () => {
-  const wait = await prepareSwitchCheck({ found: 'tcsh' });
-  await wait.advance(3000);
-  assert.deepEqual(wait.written, ['\x15']);
-  assert.equal(wait.readiness(), SHELL_READY.FAILED);
-  assert.equal(wait.prepared.switchedShell, 'tcsh');
-  assert.equal(wait.prepared.cleanupCommand, null);
-  await wait.store.close();
-});
 
 for (const [label, stop] of [
   ['準備コマンドより後に入力があった', (wait) => wait.store.noteInput('1', 'l')],
@@ -751,52 +699,61 @@ for (const [label, stop] of [
   });
 }
 
-for (const [label, options, expected] of [
-  ['別のシェル', { found: 'zsh' }, { status: 'ready', switchedShell: 'zsh', setup: /precmd_functions\+=/ }],
-  ['同じシェル', { found: 'bash' }, { status: 'ready', switchedShell: undefined, setup: /PROMPT_COMMAND/ }],
-  ['調べられない', { found: null }, { status: 'ready', switchedShell: undefined, setup: /PROMPT_COMMAND/ }],
-  ['合図に対応しないシェル', { found: 'dash' }, { status: 'passthrough', switchedShell: 'dash' }],
-  ['$SHELL が未対応で別のシェル', { found: 'fish', shellPath: '/bin/tcsh' }, { status: 'passthrough', switchedShell: 'fish' }],
+for (const [label, options, status] of [
+  ['別のシェル', { found: 'zsh' }, 'passthrough'],
+  ['合図に対応しないシェル', { found: 'dash' }, 'passthrough'],
+  ['$SHELL が未対応で別のシェル', { found: 'fish', shellPath: '/bin/tcsh' }, 'passthrough'],
+  ['同じシェル', { found: 'bash' }, 'ready'],
+  ['調べられない', { found: null }, 'ready'],
 ]) {
-  test(`先に実際のシェルを調べる起動は、1 回調べて準備の対象を決める: ${label}（#843）`, async () => {
+  test(`先に実際のシェルを調べる起動は、1 回調べて準備するかを決める: ${label}（#843）`, async () => {
     const wait = await prepareSwitchCheck({ ...options, checkShell: true });
     assert.equal(wait.reads.length, 1);
-    assert.equal(wait.prepared.status, expected.status);
-    assert.equal(wait.prepared.switchedShell, expected.switchedShell);
-    if (expected.setup) assert.match(wait.prepared.setupCommand, expected.setup);
+    assert.equal(wait.prepared.status, status);
+    assert.equal(wait.prepared.shellName, options.found);
     await wait.store.close();
   });
 }
 
-for (const [actual, status, expected] of [
-  ['fish', 'ready', { result: true, move: "cd -- '/it\\'s'" }],
-  ['bash', 'ready', { result: true, move: "cd -- '/it'\\''s'" }],
-  ['dash', 'passthrough', { result: true, move: "cd -- '/it'\\''s'" }],
-  ['tcsh', 'passthrough', { result: 'move-failed', move: null }],
-  ['tcsh', 'ready', { result: 'move-failed', move: null }],
+test('前の準備コマンドが未読でも、別のシェルが動いていれば待たずにそのまま送る（#843）', async () => {
+  let actual = 'bash';
+  const wait = await prepareSwitchCheck({ found: () => actual });
+  actual = 'zsh';
+  assert.equal((await wait.prepare({ checkShell: true })).status, 'passthrough');
+  await wait.store.close();
+});
+
+for (const [shellName, cwd, move] of [
+  ['fish', "/it's", "cd -- '/it\\'s'"],
+  ['bash', "/it's", "cd -- '/it'\\''s'"],
+  ['tcsh', '/work', null],
+  ['tmux', '/work', null],
+  [null, '/work/a_b-1.2', "cd -- '/work/a_b-1.2'"],
+  [null, '/work dir', null],
+  [null, "/it's", null],
 ]) {
-  test(`再起動の移動の行は、実際のシェル ${actual}（${status}）に合わせて作る（#843）`, async () => {
-    const written = [];
-    const fake = {
-      shell: { pid: 10, write: (data) => written.push(data) },
-      command: 'agent',
-      store: {
-        cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true,
-        waitForStart: async () => true, hasCompleted: () => false,
-        prepare: async (id, generation, token, pid, command) => (status === 'passthrough'
-          ? { status, command, switchedShell: actual }
-          : {
-            status, command, switchedShell: actual, setupCommand: 'setup-hook', ready: Promise.resolve(SHELL_READY.FAILED),
-            prepareMove: (line) => ({ line, result: Promise.resolve('ok'), promptReady: Promise.resolve('ok'), markWritten() {} }),
-          }),
-      },
-    };
-    const restart = loadRestart(fake, { changeDirectory: 'cd -- from-shell-env', restartOptions: { cwd: "/it's" } });
-    assert.equal(await restart(), expected.result);
-    const moves = written.filter((line) => line.startsWith('cd '));
-    assert.deepEqual(moves, expected.move === null ? [] : [`${expected.move}\r`]);
-    assert.equal(written.includes('agent\r'), expected.result === true);
-  });
+  for (const status of ['passthrough', 'ready']) {
+    test(`再起動の移動の行は、実際のシェル ${shellName}（${status}）に合わせて作る: ${cwd}（#843）`, async () => {
+      const written = [];
+      const fake = {
+        shell: { pid: 10, write: (data) => written.push(data) },
+        command: 'agent',
+        store: {
+          cancelPending() {}, initialize: () => 'token', isCurrent: () => true, activate: async () => true,
+          waitForStart: async () => true, hasCompleted: () => false,
+          prepare: async (id, generation, token, pid, command) => (status === 'passthrough'
+            ? { status, command, shellName }
+            : {
+              status, command, shellName, setupCommand: 'setup-hook', ready: Promise.resolve(SHELL_READY.FAILED),
+              prepareMove: (line) => ({ line, result: Promise.resolve('ok'), promptReady: Promise.resolve('ok'), markWritten() {} }),
+            }),
+        },
+      };
+      assert.equal(await loadRestart(fake, { cwd })(), move === null ? 'move-failed' : true);
+      const setup = status === 'ready' ? ['setup-hook\r'] : [];
+      assert.deepEqual(written, move === null ? setup : [...setup, `${move}\r`, 'agent\r']);
+    });
+  }
 }
 
 test('起動し直しでは、先に実際のシェルを調べる指定を渡す（#843）', async () => {

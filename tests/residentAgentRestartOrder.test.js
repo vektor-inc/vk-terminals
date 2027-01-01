@@ -5453,7 +5453,7 @@ test('#840: 起動コマンドの前の Ctrl+C は、使い回すペインの起
   const launch = extra => ({ cancelPending() {}, beforeWrite: () => ({}), prepareWrite: async () => ({ status: 'skipped', command: 'claude --x' }),
     afterStop: () => true, activate: async () => {}, isCurrent: () => true, ...extra });
   w.state.cli = false;
-  const run = extra => w.state.mainContext.restartAgentInTerminal(pane, { termId: '5', engine: 'claude' }, { residentCommand: 'claude --x' }, launch(extra), null);
+  const run = extra => w.state.mainContext.restartAgentInTerminal(pane, { termId: '5', engine: 'claude' }, { residentCommand: 'claude --x' }, launch(extra));
   await run({});
   const plain = writes.splice(0);
   await run({ clearInput: true });

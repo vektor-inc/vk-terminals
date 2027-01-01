@@ -34,7 +34,7 @@ function createTimers() {
   };
 }
 
-function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overrides = {} } = {}) {
+function createMatrixRun(loadRestart, { cwd = '/work', overrides = {} } = {}) {
   const written = [];
   const clock = createTimers();
   const stopped = deferred();
@@ -47,7 +47,7 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overr
   const waiting = createAgentLifecycleStore({
     listProcesses: async () => PROCESS_TABLE, setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: clock.now,
     // 偽の PID を実際の ps で調べないようにする。
-    readShellProcess: async () => null,
+    readShellName: async () => null,
   });
   store.close();
   const wrapped = {
@@ -61,7 +61,7 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'", overr
   let isLaunchCurrent = null;
   const deadline = createDeadline(25000, { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   const restart = loadRestart({ shell, command: 'agent', store: wrapped }, {
-    changeDirectory,
+    cwd,
     restartOptions: { deadline },
     overrides: {
       RESTART_AGENT_MIN_BEFORE_STOP_MS: 1,

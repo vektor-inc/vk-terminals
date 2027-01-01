@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS } = require('../../utils/agentLifecycle');
 
 // main.js の再起動の処理を、そのままの形で取り出して動かす。
-function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptions, shellPath = '/bin/zsh' } = {}) {
+function loadRestart(zsh, { overrides = {}, cwd, restartOptions, shellPath = '/bin/zsh' } = {}) {
   const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
   const start = source.indexOf('function createPaneAgentLaunch(');
   const end = source.indexOf('// ─── HTTP API', start);
@@ -13,7 +13,7 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
   const context = vm.createContext({
     agentLifecycles: zsh.store, SHELL_READY, DEFAULT_SHELL_READY_TIMEOUT_MS,
     supportsPromptHook: require('../../utils/agentLifecycle').supportsPromptHook,
-    buildChangeDirectoryCommand: require('../../utils/shellQuoting').buildChangeDirectoryCommand,
+    buildRestartMoveCommand: require('../../utils/shellQuoting').buildRestartMoveCommand,
     externalSends: require('../../utils/externalSendTracker').createExternalSendTracker(),
     RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
     RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', AGENT_START_CONFIRM_TIMEOUT_MS: 300,
@@ -34,8 +34,8 @@ function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptio
   });
   vm.runInContext(source.slice(start, end), context);
   const restart = () => context.restartAgentInTerminal(
-    zsh.shell, { termId: '1', engine: 'claude' }, { residentCommand: zsh.command },
-    context.createPaneAgentLaunch('1', zsh.shell), changeDirectory, restartOptions,
+    zsh.shell, { termId: '1', engine: 'claude', ...(cwd === undefined ? {} : { cwd }) }, { residentCommand: zsh.command },
+    context.createPaneAgentLaunch('1', zsh.shell), restartOptions,
   );
   restart.context = context;
   return restart;

@@ -3297,17 +3297,14 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     shellStartup?.onInput(data);
     return result;
   };
-  const captureScreen = () => {
-    const generation = agentGenerations.get(id);
-    return { ...conditionalTerminalInput.capture(id, generation), agentLifecycleState: agentLifecycles.get(id, generation) };
-  };
   ptyProcess.onData((data) => {
     const visibleData = agentLifecycles.filterOutput(id, data);
     let screenSnapshot = null;
     if (visibleData) {
       conditionalTerminalInput.markChanged(id);
       silentWriteRefresher.noteOutput(id);
-      screenSnapshot = captureScreen();
+      const generation = agentGenerations.get(id);
+      screenSnapshot = { ...conditionalTerminalInput.capture(id, generation), agentLifecycleState: agentLifecycles.get(id, generation) };
     }
     getPromptWatcher()?.(data);
     if (visibleData && !ptyProcess.isTmuxPane) outputReplay.append(id, visibleData);
@@ -3321,7 +3318,9 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   // 復元した内容と、復元中に保留した出力は、画面の表示だけに使う。
   ptyProcess.onScreen?.((data) => {
     conditionalTerminalInput.markChanged(id);
-    if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, data, captureScreen());
+    const generation = agentGenerations.get(id);
+    const screenSnapshot = { ...conditionalTerminalInput.capture(id, generation), agentLifecycleState: agentLifecycles.get(id, generation) };
+    if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, data, screenSnapshot);
   });
   ptyProcess.onExit(() => {
     // 終了が確定したペインは控えから外す。制御クライアントが落ちた通知だけのときは、実物が残りうるため控えを保つ。

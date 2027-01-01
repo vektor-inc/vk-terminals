@@ -148,7 +148,7 @@ test('main は PTY 入出力を識別値へ反映し、条件付き Enter を専
   const sendRouteStart = source.indexOf("if (req.method === 'POST' && url.pathname === '/api/send')");
   const sendRouteEnd = source.indexOf("if (req.method === 'POST' && url.pathname === '/api/widgets/command')", sendRouteStart);
   const sendRoute = source.slice(sendRouteStart, sendRouteEnd);
-  assert.match(source, /ptyProcess\.write = \(data\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\)/);
+  assert.match(source, /ptyProcess\.write = \(data, options\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\)/);
   assert.match(source, /ptyProcess\.onData\(\(data\) => \{[\s\S]*?conditionalTerminalInput\.markChanged\(id\)[\s\S]*?terminal:data/);
   assert.match(source, /validateConditionalEnterRequest\(parsed\)[\s\S]*conditionalTerminalInput\.writeEnter/);
   assert.ok(
@@ -228,7 +228,7 @@ function terminalInputHarness() {
   const writes = [];
   const startupInputs = [];
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const wrapper = source.match(/ptyProcess\.write = \(data\) => \{[\s\S]*?\n  \};/)[0];
+  const wrapper = source.match(/ptyProcess\.write = \(data, options\) => \{[\s\S]*?\n  \};/)[0];
   const handler = source.match(/ipcMain\.on\('terminal:input'[\s\S]*?\n\}\);/)[0];
   const { isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly } = require('../utils/terminalUserInput');
   const ptyProcess = {};
@@ -407,7 +407,7 @@ test('issue #517: ペイン削除後・世代不明のときは何も送らな�
 test('issue #517: main は書き込み・リサイズで採り直しを予約し、出力で取り消し、renderer へ送る', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const rendererSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  assert.match(source, /ptyProcess\.write = \(data\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\);[\s\S]*?silentWriteRefresher\.noteInput\(id,[^\n]+\);\s*const result = writeToPty\(data\);[\s\S]*?agentLifecycles\.noteInput\(id, data\);\s*shellStartup\?\.onInput\(data\);\s*return result;/);
+  assert.match(source, /ptyProcess\.write = \(data, options\) => \{\s*conditionalTerminalInput\.markChanged\(id, !\(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\)\);[\s\S]*?silentWriteRefresher\.noteInput\(id,[^\n]+\);\s*const result = writeToPty\(data, options\);[\s\S]*?agentLifecycles\.noteInput\(id, data\);\s*shellStartup\?\.onInput\(data\);\s*return result;/);
   assert.match(source, /conditionalTerminalInput\.markChanged\(id\);\s*silentWriteRefresher\.noteWrite\(id\);\s*try \{ p\.resize/);
   assert.match(source, /silentWriteRefresher\.noteOutput\(id\)/);
   assert.match(source, /'terminal:screen-refresh'/);
@@ -417,7 +417,7 @@ test('issue #517: main は書き込み・リサイズで採り直しを予約し
 
 test('ラッパー経由の書き込みでは採り直しを予約せず、制御応答・フォーカス通知の terminal:input で予約し直す', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const wrapper = source.match(/ptyProcess\.write = \(data\) => \{[\s\S]*?\n  \};/)[0];
+  const wrapper = source.match(/ptyProcess\.write = \(data, options\) => \{[\s\S]*?\n  \};/)[0];
   assert.doesNotMatch(wrapper, /noteWrite/);
   const handler = source.match(/ipcMain\.on\('terminal:input'[\s\S]*?\n\}\);/)[0];
   assert.match(handler, /p\.write\(data\);[\s\S]*?if \(isTerminalQueryReplyOnly\(data\) \|\| isTerminalFocusNotificationOnly\(data\)\) silentWriteRefresher\.noteWrite\(id\);/);

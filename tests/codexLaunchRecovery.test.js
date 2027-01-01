@@ -214,7 +214,7 @@ test('main.js: 通常の Codex 起動は再試行し、作業依頼は直後の�
   assert.match(source, /onEarlyExit: work \? \(\) => \{ residentPaneWatch\.failWork/);
   assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data(?:, kind)?\) => \{[\s\S]*?launchInputQuiet\.shouldDrop\(id, data\)[\s\S]*?p\.write\(data\);/);
   // 再起動 API で Codex を起動するときも、書き込み直後から抑制する。
-  assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);
+  assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`, \{ launch: true \}\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);
 });
 
 // 起動し直しを待っている間に利用者が入力したら、行を消したり別のプログラムへ書き込んだりしない。

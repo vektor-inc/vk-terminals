@@ -224,7 +224,7 @@ test('restart-agent は移動のコマンドを共通の処理で作り、AI を
   assert.match(restartFunction, /buildRestartMoveCommand\(request\.cwd, prepared\.shellName \|\| confirmed, /);
   // AI を止める前に確かめた名前も、再起動の処理へ渡す。
   assert.match(handler, /probedShell: \{ ptyProcess: probedPty, generation: request\.expectedGeneration, name: runningShell \}/);
-  assert.match(restartFunction, /ptyProcess\.write\(`\$\{moveCommand\}\\r`\)/);
+  assert.match(restartFunction, /ptyProcess\.write\(`\$\{moveCommand\}\\r`, \{ launch: true \}\)/);
   // 準備を確かめたシェルには、移動の行を先に送り、成功してから起動する（issue #843）。
-  assert.match(restartFunction, /prepared\.prepareMove\(moveCommand, \{ hooked: [^}]+\}\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`\)/);
+  assert.match(restartFunction, /prepared\.prepareMove\(moveCommand, \{ hooked: [^}]+\}\);\s*ptyProcess\.write\(`\$\{move\.line\}\\r`, \{ launch: true \}\)/);
 });

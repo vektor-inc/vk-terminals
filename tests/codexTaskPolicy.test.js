@@ -1651,18 +1651,18 @@ test('restart-agent: 到達確認前と待機後に存在・世代を確認し�
   };
   const earlyNotFoundAt = at('if (!ptys.has(request.termId))');
   const earlyMismatchAt = at('generationBeforeReachabilityCheck');
-  const dryRunAt = at('{ dryRun: true, cwd: request.cwd }');
+  const dryRunAt = at('{ dryRun: true, cwd: request.cwd, spawnSync: git.spawnSync }');
   const waitAt = at('restartAgentOperations.get(request.termId)))');
   const notFoundAt = handler.indexOf('if (!ptyProcess)', waitAt);
   const mismatchAt = handler.indexOf('generation mismatch', waitAt);
-  const prepareAt = at('resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1 })');
+  const prepareAt = at('resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1, spawnSync: git.spawnSync })');
   const operationAt = at('restartAgentInTerminal(ptyProcess');
   assert.ok(earlyNotFoundAt < earlyMismatchAt && earlyMismatchAt < dryRunAt);
   assert.ok(dryRunAt < waitAt && waitAt < notFoundAt && notFoundAt < mismatchAt && mismatchAt < prepareAt && prepareAt < operationAt);
   // 本番の準備から operation の登録までに await を挟まない（直列化の隙間を作らない）。
   assert.equal(/await/.test(handler.slice(prepareAt, at('claimPaneRestartSlot(request.termId)'))), false);
   // 停止失敗・PTY 消滅・例外のどれでも、起動に使われなかった専用フォルダを回収する。
-  assert.ok(/finally \{\s*if \(!launchHomeInUse\) \{?\s*launchResolution\.discard\(\);/.test(handler));
+  assert.ok(/finally \{\s*if \(!launchHomeInUse && !launchAttempted\) \{\s*if \(pendingCopy\) pendingCopy\.finally\(\(\) => launchResolution\.discard\(\)\);\s*else launchResolution\.discard\(\);/.test(handler));
   assert.ok(handler.indexOf('launchHomeInUse = true;') > handler.indexOf("error: 'failed to stop agent'"));
 });
 

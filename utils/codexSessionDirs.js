@@ -116,6 +116,7 @@ async function listTaskCodexSessionDirs(dataDir, opts = {}) {
     }
     let scanned = 0;
     for (const name of names) {
+      if (opts.isExpired?.()) break;
       if (!LAUNCH_HOME_NAME_PATTERN.test(name)) continue;
       if (scanned >= MAX_PRESET_ENTRIES) break;
       scanned += 1;
@@ -129,6 +130,7 @@ async function listTaskCodexSessionDirs(dataDir, opts = {}) {
   homes.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (a.home < b.home ? -1 : 1));
   const out = [];
   for (const { home } of homes.slice(0, maxHomes)) {
+    if (opts.isExpired?.()) break;
     // 各段の lstat の後に途中の階層が差し替えられた場合に備え、返す直前に途中にリンクが無いことを確かめ直す。
     const parentSessions = path.join(home, SESSIONS_DIR_NAME);
     if (await lstatRealDirectory(parentSessions) && await isCanonicalPath(parentSessions)) out.push(parentSessions);

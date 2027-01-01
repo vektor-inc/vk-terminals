@@ -3,6 +3,7 @@
 const { getPsPath } = require('./psPath');
 
 const { quoteShellArgument: quoteForSingleShellArgument } = require('./restartAgent');
+const { containsUserTerminalInput } = require('./terminalUserInput');
 
 const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -239,6 +240,15 @@ function supportsPromptHook(shellPath, platform = process.platform) {
 // `printf %b` で制御文字列を出す、シェルの引数。
 const markerArgument = (body) => quoteForSingleShellArgument(`\\033]1337;${body}\\007`);
 
+// 準備の hook を掛け直すシェルの文。次のプロンプトは準備完了の合図になり、終了の合図はその次のプロンプトで出る。
+function buildPromptHookRearm(marker, shellPath) {
+  const armed = `vk_agent_armed_${marker}`;
+  const shell = pathBasename(shellPath);
+  if (shell === PROMPT_HOOK_SHELLS.zsh) return `unset ${armed}`;
+  if (shell === PROMPT_HOOK_SHELLS.bash) return `${armed}=0`;
+  return `set -g ${armed} 0`;
+}
+
 function buildPromptHookCommand(marker, shellPath) {
   const name = `vk_agent_prompt_${marker}`;
   const armed = `vk_agent_armed_${marker}`;
@@ -279,13 +289,20 @@ function createAgentLifecycleStore(options = {}) {
   const clearTimer = options.clearTimer || clearTimeout;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const states = new Map();
-  // ペインへ書いたが、シェルが読んだと確かめられていない準備コマンド（issue #843）。
-  const unreadSetups = new Map();
+  // ペインへ書いたが、シェルが読んだと確かめられていない行（準備コマンド・移動の行。issue #843）。
+  const unreadLines = new Map();
   // 分割して届いた合図の持ち越し。起動世代が替わっても、後半と突き合わせる。
   const outputBuffers = new Map();
   // ペインごとの、作業フォルダの移動の合図の待ち。
   const moves = new Map();
   const dropMove = (id) => { moves.get(id)?.resolve('cancelled'); moves.delete(id); };
+  // 書いた行を、読まれた合図（signals のどれか）が届くまで未読として覚える。
+  const trackUnreadLine = (id, signals) => {
+    let resolve;
+    const read = new Promise((done) => { resolve = done; });
+    unreadLines.set(id, { signals, read, resolve });
+  };
+  const readySignals = (marker) => [`${READY_MARKER_PREFIX}${marker}:ok${MARKER_SUFFIX}`, `${READY_MARKER_PREFIX}${marker}:fail${MARKER_SUFFIX}`];
   let closed = false;
   let pollTimer = null;
   let pollDueAt = 0;
@@ -496,9 +513,9 @@ function createAgentLifecycleStore(options = {}) {
       Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       // プロンプトフックに未対応のシェルでは、そのまま起動コマンドを送る。
       if (!supportsPromptHook(shellPath, platform)) return { status: 'passthrough', command };
-      // 前の準備コマンドが未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待ち、待った分は準備待ちの上限から引く。
+      // 前に書いた行が未読のまま書き足すと、端末の未読入力の上限を超えて切れる。読まれるまで待ち、待った分は準備待ちの上限から引く。
       let waitedMs = 0;
-      const unread = unreadSetups.get(id);
+      const unread = unreadLines.get(id);
       if (unread) {
         const startedAt = now();
         let finish;
@@ -507,8 +524,8 @@ function createAgentLifecycleStore(options = {}) {
         entry.readyTimer = setTimer(() => settleReady(entry, SHELL_READY.TIMEOUT), readyTimeoutMs);
         const settleRead = () => { if (entry.readyResolve === finish) settleReady(entry, SHELL_READY.OK); };
         unread.read.then(settleRead);
-        // 準備コマンドのあとに Ctrl+C が通っていれば、未読の入力は捨てられている。短い行を送り、
-        // シェルが入力を読めると確かめてからやり直す。捨てられた確認が無いうちは、何も書き足さない。
+        // 未読の行のあとに Ctrl+C が通り、その後の入力が無ければ、入力行は空になっている。短い行を送り、
+        // シェルが入力を読めると確かめてからやり直す。それを確認できないうちは、何も書き足さない。
         if (unread.discarded && write) {
           const probe = crypto.randomBytes(24).toString('hex');
           unread.probe = probe;
@@ -547,23 +564,21 @@ function createAgentLifecycleStore(options = {}) {
       const cleanupCommand = pathBasename(shellPath) === 'bash'
         ? `type vk_agent_cleanup_${entry.marker} >/dev/null 2>&1 && vk_agent_cleanup_${entry.marker}`
         : null;
-      // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の準備コマンドを書かせない。
-      const markSetupWritten = () => {
-        let resolve;
-        const read = new Promise((done) => { resolve = done; });
-        unreadSetups.set(id, { marker: setupMarker, read, resolve });
-      };
-      // 移動と起動を 1 行で送り、移動できたか（'ok' / 'failed' / 'cancelled'）を合図で受け取る。
-      const chainMove = (changeDirectoryCommand, launchCommand) => {
+      // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の行を書かせない。
+      const markSetupWritten = () => trackUnreadLine(id, readySignals(setupMarker));
+      // 移動だけの行と、その結果（'ok' / 'failed' / 'cancelled'）の合図の待ちを作る。行を書いた直後に markWritten を呼ぶ。
+      // hooked（準備の hook が設定できた）なら、同じ行で hook を掛け直し、その後のプロンプト表示まで待って 'ok' にする。
+      const prepareMove = (changeDirectoryCommand, { hooked }) => {
         dropMove(id);
-        const move = { marker: crypto.randomBytes(24).toString('hex') };
+        const move = { marker: crypto.randomBytes(24).toString('hex'), succeeded: false, prompt: hooked ? readySignals(setupMarker)[0] : null };
         const moved = new Promise((resolve) => { move.resolve = resolve; });
         moves.set(id, move);
         const signal = (result) => `printf %b ${markerArgument(`VKAgentLifecycleMove=${move.marker}:${result}`)}`;
-        // 起動した AI が失敗で終わると後ろの合図も出るが、先に届いた合図だけを採る。
-        return { line: `${changeDirectoryCommand} && ${signal('ok')} && ${launchCommand} || ${signal('fail')}`, moved };
+        const rearm = hooked ? ` && ${buildPromptHookRearm(setupMarker, shellPath)}` : '';
+        const markWritten = () => trackUnreadLine(id, ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`));
+        return { line: `${changeDirectoryCommand}${rearm} && ${signal('ok')} || ${signal('fail')}`, moved, markWritten };
       };
-      return { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten, chainMove };
+      return { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten, prepareMove };
     },
     async activate(termId, generation, launchToken) {
       const id = String(termId);
@@ -690,39 +705,63 @@ function createAgentLifecycleStore(options = {}) {
       const entry = states.get(String(termId));
       return Boolean(entry && !closed && entry.generation === generation && entry.launchToken === launchToken);
     },
-    // PTY へ通した入力を知らせる。Ctrl+C は、端末の未読入力（書いた準備コマンド）を捨てる。
+    // PTY へ通した入力を知らせる。Ctrl+C は、端末の未読入力（書いた行と入力途中の文字）を捨てる。
+    // その後に利用者の入力があれば、入力行が空とは言えないため、短い行を送る許可を取り消す。
     noteInput(termId, data) {
-      const unread = unreadSetups.get(String(termId));
-      if (unread && typeof data === 'string' && data.includes('\x03')) unread.discarded = true;
+      const unread = unreadLines.get(String(termId));
+      if (!unread || typeof data !== 'string') return;
+      const interruptedAt = data.lastIndexOf('\x03');
+      if (interruptedAt >= 0) unread.discarded = true;
+      const rest = data.slice(interruptedAt + 1);
+      if (rest.length > 0 && containsUserTerminalInput(rest)) unread.discarded = false;
+    },
+    // 起動した AI が、今も端末の前景で動いているか。確かめられなければ false。
+    async isForeground(termId, generation, launchToken) {
+      const id = String(termId);
+      const entry = states.get(id);
+      const isCurrent = () => !closed && states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken;
+      if (!isCurrent() || entry.cancelled || !entry.activated) return false;
+      let processes;
+      try { processes = await readProcesses(isCurrent); } catch (_error) { return false; }
+      if (!isCurrent() || entry.cancelled) return false;
+      const shell = processes.get(entry.shellPid);
+      if (!shell || !isSameProcessStart(shell.lstart, entry.shellLstart) || shell.tpgid === shell.pgid) return false;
+      return [...(entry.trackedGroups.get(shell.tpgid) || [])].some(([pid, lstart]) => {
+        const found = processes.get(pid);
+        return found?.pgid === shell.tpgid && isSameProcessStart(found.lstart, lstart);
+      });
     },
     filterOutput(termId, data) {
       if (typeof data !== 'string') return data;
       const id = String(termId);
       const entry = states.get(id);
-      const unread = unreadSetups.get(id);
+      const unread = unreadLines.get(id);
       const move = moves.get(id);
       const carried = outputBuffers.get(id) || '';
       outputBuffers.delete(id);
       if (!entry?.marker && !unread && !move) return carried + data;
-      const readyMarkers = (value) => [`${READY_MARKER_PREFIX}${value}:ok${MARKER_SUFFIX}`, `${READY_MARKER_PREFIX}${value}:fail${MARKER_SUFFIX}`];
       const marker = entry?.marker ? `${MARKER_PREFIX}${entry.marker}${MARKER_SUFFIX}` : null;
-      const [readyOk, readyFail] = entry?.marker ? readyMarkers(entry.marker) : [null, null];
-      // 取り消し・時間切れのあとに読まれた準備コマンドの合図も、読まれた確認として受け取る。
-      const unreadMarkers = unread ? [...readyMarkers(unread.marker), ...(unread.probe ? readyMarkers(unread.probe) : [])] : [];
+      const [readyOk, readyFail] = entry?.marker ? readySignals(entry.marker) : [null, null];
+      // 取り消し・時間切れのあとに読まれた行の合図も、読まれた確認として受け取る。
+      const unreadMarkers = unread ? [...unread.signals, ...(unread.probe ? readySignals(unread.probe) : [])] : [];
       const moveMarkers = move ? ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`) : [];
       let visible = carried + data;
+      // 移動の結果は、下の未読の行の合図を取り除く前に読む。
+      if (move) {
+        const [moved, failed] = moveMarkers.map((value) => visible.indexOf(value));
+        if (failed >= 0 && !move.succeeded && (moved < 0 || failed < moved)) move.resolve('failed');
+        if (moved >= 0) move.succeeded = true;
+        // 掛け直した hook の合図は、移動の合図より後に届いたものだけを数える。
+        if (move.succeeded && (!move.prompt || visible.indexOf(move.prompt, Math.max(0, moved)) >= 0)) move.resolve('ok');
+      }
       if (unreadMarkers.some((value) => visible.includes(value))) {
-        unreadSetups.delete(id);
+        unreadLines.delete(id);
         unread.resolve();
         for (const value of unreadMarkers) {
           if (value !== readyOk && value !== readyFail) visible = visible.replaceAll(value, '');
         }
       }
-      if (moveMarkers.some((value) => visible.includes(value))) {
-        const [moved, failed] = moveMarkers.map((value) => visible.indexOf(value));
-        move.resolve(moved >= 0 && (failed < 0 || moved < failed) ? 'ok' : 'failed');
-        for (const value of moveMarkers) visible = visible.replaceAll(value, '');
-      }
+      for (const value of moveMarkers) visible = visible.replaceAll(value, '');
       if (entry.marker && (visible.includes(readyOk) || visible.includes(readyFail))) {
         const ok = visible.includes(readyOk);
         visible = visible.replaceAll(readyOk, '').replaceAll(readyFail, '');
@@ -760,8 +799,8 @@ function createAgentLifecycleStore(options = {}) {
     },
     getEntry(termId, generation) { const entry = states.get(String(termId)); return entry?.generation === generation ? entry : null; },
     get(termId, generation) { const entry = states.get(String(termId)); return entry && entry.generation === generation ? entry.state : null; },
-    delete(termId) { const id = String(termId); const entry = states.get(id); if (entry) stop(entry); states.delete(id); unreadSetups.delete(id); outputBuffers.delete(id); dropMove(id); },
-    async close() { closed = true; for (const entry of states.values()) stop(entry); states.clear(); unreadSetups.clear(); outputBuffers.clear(); for (const id of [...moves.keys()]) dropMove(id); },
+    delete(termId) { const id = String(termId); const entry = states.get(id); if (entry) stop(entry); states.delete(id); unreadLines.delete(id); outputBuffers.delete(id); dropMove(id); },
+    async close() { closed = true; for (const entry of states.values()) stop(entry); states.clear(); unreadLines.clear(); outputBuffers.clear(); for (const id of [...moves.keys()]) dropMove(id); },
   };
 }
 

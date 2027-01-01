@@ -12,6 +12,7 @@ const { spawnSync } = require('node:child_process');
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
 const { createAgentLifecycleStore, SHELL_READY } = require('../utils/agentLifecycle');
 const { TmuxHolder, stopHolder, supportsHolderCommands } = require('../utils/paneHolder');
+const { loadRestart } = require('./helpers/loadRestart');
 
 // 起動コマンドが切れるのは保持役（tmux）経由で書いた場合のため、製品の保持役を専用ソケットで使う。
 const skip = process.platform === 'win32' || spawnSync('/bin/zsh', ['--version']).status !== 0 ||
@@ -28,19 +29,21 @@ async function waitFor(predicate, timeoutMs, name) {
   }
 }
 
-function createSlowZsh(t, { startupSeconds, storeOptions = {} }) {
+function createSlowZsh(t, { startupSeconds, storeOptions = {}, shellPath = '/bin/zsh', agentSeconds = 0 }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-slow-zsh-')));
-  fs.writeFileSync(path.join(root, '.zshrc'), `sleep ${startupSeconds}\nPS1='VK_PROMPT> '\n`);
+  for (const name of ['.zshrc', '.bashrc', '.bash_profile']) {
+    fs.writeFileSync(path.join(root, name), `sleep ${startupSeconds}\nPS1='VK_PROMPT> '\n`);
+  }
   const calls = path.join(root, 'calls');
   const agent = path.join(root, 'fake-ai');
-  fs.writeFileSync(agent, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\n`, { mode: 0o755 });
+  fs.writeFileSync(agent, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nsleep ${agentSeconds}\n`, { mode: 0o755 });
   const env = { PATH: process.env.PATH, HOME: root, ZDOTDIR: root, TERM: 'xterm-256color', HISTFILE: path.join(root, 'history'), VK_TERMINALS_HOLDER_RUN_DIR: root };
   const holder = new TmuxHolder({ presence: 'absent', env, home: root });
   t.after(() => {
     try { holder.disconnect(); } catch (_error) {}
     try { stopHolder(holder.socket, 'tmux', env); } catch (_error) {}
   });
-  const shell = holder.createPane({ shell: '/bin/zsh', cwd: root, env, termId: '1' });
+  const shell = holder.createPane({ shell: shellPath, cwd: root, env, termId: '1' });
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const store = createAgentLifecycleStore({ pollIntervalMs: 20, ...storeOptions });
   t.after(() => store.close());
@@ -69,42 +72,6 @@ function launch(zsh, overrides = {}) {
     delayMs: 200,
     ...overrides,
   });
-}
-
-// main.js の再起動の処理を、そのままの形で取り出して動かす。
-function loadRestart(zsh, { overrides = {}, changeDirectory = null, restartOptions } = {}) {
-  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
-  const start = source.indexOf('function createPaneAgentLaunch(');
-  const end = source.indexOf('// ─── HTTP API', start);
-  let generation = 1;
-  const context = vm.createContext({
-    agentLifecycles: zsh.store, SHELL_READY,
-    supportsPromptHook: require('../utils/agentLifecycle').supportsPromptHook,
-    externalSends: require('../utils/externalSendTracker').createExternalSendTracker(),
-    RESTART_SHELL_UNREAD: 'shell-unread', RESTART_MOVE_FAILED: 'move-failed', RESTART_MOVE_UNCONFIRMED: 'move-unconfirmed',
-    RESTART_EXPIRED_AFTER_STOP: 'expired-after-stop', MOVE_CONFIRM_TIMEOUT_MS: 5000, AGENT_START_CONFIRM_TIMEOUT_MS: 300,
-    notifyLaunchCancelled() {},
-    agentGenerations: { get: () => generation, increment: () => ++generation },
-    restartAgentOperations: new Map(), shellStartupReadiness: new WeakMap(),
-    ptys: new Map([['1', zsh.shell]]), ptyShellExecutables: new Map([['1', '/bin/zsh']]),
-    restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), paneLaunchGates: new Map(),
-    paneLaunchRuns: require('../utils/paneLaunchRun').createPaneLaunchRuns(), createDeadline: require('../utils/paneLaunchRun').createDeadline,
-    RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000, RESTART_INPUT_CANCELLED: 'input-cancelled', RESTART_OUT_OF_TIME: 'out-of-time',
-    stopAgentChildren: async () => true, listProcessesForRestart: async () => new Map(),
-    STOP_GUARDED: 'stop-guarded', RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', RESTART_SHELL_NOT_READY: 'shell-not-ready',
-    workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {}, markInputSent() {} }),
-    RESOLVED_TRUST_WINDOW_MS: 30000, RESOLVED_READY_GRACE_MS: 3000, RESIDENT_CLEAR_INPUT_DELAY_MS: 200,
-    isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
-    performance, process, setTimeout, console: { log() {}, warn() {} }, LOG_PREFIX: 'test',
-    ...overrides,
-  });
-  vm.runInContext(source.slice(start, end), context);
-  const restart = () => context.restartAgentInTerminal(
-    zsh.shell, { termId: '1', engine: 'claude' }, { residentCommand: zsh.command },
-    context.createPaneAgentLaunch('1', zsh.shell), changeDirectory, restartOptions,
-  );
-  restart.context = context;
-  return restart;
 }
 
 test('zsh の起動が 3 秒遅れても、起動コマンドは切れずに 1 回だけ実行される（#843）', { skip, timeout: 20000 }, async (t) => {
@@ -279,7 +246,7 @@ test('本文を送ったあとに起動の準備が始まったら、分けて�
   assert.deepEqual(written, ['hello']);
 });
 
-test('長い移動先への再起動は、移動と起動を 1 行で送り、切れずに 1 回だけ起動する（#843）', { skip, timeout: 20000 }, async (t) => {
+test('長い移動先への再起動は、移動の行と起動の行を分けて送り、切れずに 1 回だけ起動する（#843）', { skip, timeout: 20000 }, async (t) => {
   const zsh = createSlowZsh(t, { startupSeconds: 0 });
   await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
   const directory = path.join(path.dirname(zsh.command.split(' ')[0]), ...Array(4).fill('d'.repeat(180)));
@@ -290,15 +257,6 @@ test('長い移動先への再起動は、移動と起動を 1 行で送り、�
   await waitFor(() => zsh.calls().length > 0, 10000, 'agent call');
   await sleep(500);
   assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
-});
-
-test('移動に失敗したら AI を起動しない（#843）', { skip, timeout: 20000 }, async (t) => {
-  const zsh = createSlowZsh(t, { startupSeconds: 0 });
-  await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
-  assert.equal(await loadRestart(zsh, { changeDirectory: "cd -- '/nonexistent-vk-843'" })(), 'move-failed');
-  await waitFor(() => zsh.output().includes('nonexistent-vk-843'), 5000, 'cd error');
-  await sleep(1000);
-  assert.deepEqual(zsh.calls(), []);
 });
 
 test('時間切れの直後に同じペインで再起動しても、前の準備コマンドが読まれるまで次を書かず、1 回だけ起動する（#843）', { skip, timeout: 30000 }, async (t) => {
@@ -413,10 +371,10 @@ const STATES = {
   予約前: async () => {},
   旧AIの停止中: async (run) => { await run.start(); },
   準備コマンド未読: async (run) => { await run.start(); await run.stop(); },
-  準備完了: async (run) => { await run.start(); await run.stop(); await run.ready(); },
-  移動中: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); },
-  起動コマンド書き込み後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); await run.move(); },
-  起動確認後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.activate(); await run.move(); await run.confirm(); },
+  移動中: async (run) => { await run.start(); await run.stop(); await run.ready(); },
+  移動後の起動直前: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.move(); },
+  起動コマンド書き込み後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.move(); await run.activate(); },
+  起動確認後: async (run) => { await run.start(); await run.stop(); await run.ready(); await run.move(); await run.activate(); await run.confirm(); },
   中止: async (run) => { await run.start(); await run.stop(); run.runs.noteInput(run.shell, 'a'); await settle(); },
 };
 const EVENTS = {
@@ -438,25 +396,23 @@ const SUPERSEDED = { result: false, launched: false, watch: 'none', notices: 0 }
 const NOT_READY = { result: 'shell-not-ready', launched: false, watch: 'abort', notices: 0 };
 const EXPIRED = { result: 'expired-after-stop', launched: false, watch: 'abort', notices: 0 };
 const OUT_OF_TIME = { result: 'out-of-time', launched: false, watch: 'none', notices: 0 };
-const MOVE_FAILED = { result: 'move-failed', launched: true, watch: 'abort', notices: 0 };
-const UNCONFIRMED = { result: 'move-unconfirmed', launched: true, watch: 'abort', notices: 0 };
-// 起動コマンドの行を書いたあとの取り消し・世代交代は、書いた行は戻せず、監視を作らない。
-const WRITTEN_STALE = { ...STALE, launched: true };
-const WRITTEN_SUPERSEDED = { ...SUPERSEDED, launched: true };
+// 移動の失敗・時間切れでは、起動コマンドを書かない。
+const MOVE_FAILED = { result: 'move-failed', launched: false, watch: 'abort', notices: 0 };
+const UNCONFIRMED = { result: 'move-unconfirmed', launched: false, watch: 'abort', notices: 0 };
 
 // 列は EVENTS の順。「予約前」の出来事は、あとから始まる起動回へ持ち越さない。
 const TABLE = {
   予約前: [OK, OK, OK, OK, OK, OK, STALE, OK, OUT_OF_TIME, OK],
   旧AIの停止中: [BY_INPUT, BY_INPUT, OK, OK, OK, OK, STALE, SUPERSEDED, EXPIRED, OK],
   準備コマンド未読: [BY_INPUT, BY_INPUT, OK, OK, OK, NOT_READY, STALE, SUPERSEDED, NOT_READY, OK],
-  準備完了: [BY_INPUT, BY_INPUT, OK, OK, OK, OK, STALE, SUPERSEDED, NOT_READY, OK],
-  移動中: [OK, OK, OK, OK, OK, UNCONFIRMED, WRITTEN_STALE, WRITTEN_SUPERSEDED, UNCONFIRMED, MOVE_FAILED],
+  移動中: [BY_INPUT, BY_INPUT, OK, OK, OK, UNCONFIRMED, STALE, SUPERSEDED, UNCONFIRMED, MOVE_FAILED],
+  移動後の起動直前: [BY_INPUT, BY_INPUT, OK, OK, OK, OK, STALE, SUPERSEDED, NOT_READY, OK],
   起動コマンド書き込み後: [OK, OK, OK, OK, OK, OK, { ...OK, watch: 'abort' }, { ...OK, watch: 'none' }, OK, OK],
   起動確認後: [OK, OK, OK, OK, OK, OK, OK, OK, OK, OK],
   中止: [BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT, BY_INPUT],
 };
 // 入力を起動用に押さえている（/api/send を 409 で断る）状態。
-const RESERVED = ['旧AIの停止中', '準備コマンド未読', '準備完了', '移動中'];
+const RESERVED = ['旧AIの停止中', '準備コマンド未読', '移動中', '移動後の起動直前'];
 
 for (const [state, reach] of Object.entries(STATES)) {
   Object.entries(EVENTS).forEach(([event, apply], column) => {
@@ -494,5 +450,29 @@ for (const [name, shellPath] of [['sh', '/bin/sh'], ['PowerShell', '/usr/bin/pws
     const { response, written } = sendWhile({ input: 'hello', reserveAt: 'before', reserve: supportsPromptHook(shellPath) });
     assert.equal(response.status, 200);
     assert.deepEqual(written, ['hello']);
+  });
+}
+
+// 移動の行と起動の行を、実物のシェルで確かめる。移動の直後のプロンプトで終了と扱わないことも見る。
+for (const shellPath of ['/bin/zsh', '/bin/bash']) {
+  const name = path.basename(shellPath);
+  test(`${name}: 移動に成功してから起動し、AI の終了は AI が終わった後に検知する（#843）`, { skip, timeout: 30000 }, async (t) => {
+    const zsh = createSlowZsh(t, { startupSeconds: 0, shellPath, agentSeconds: 3, storeOptions: { pollIntervalMs: 20 } });
+    await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+    const directory = path.join(path.dirname(zsh.command.split(' ')[0]), 'work dir');
+    fs.mkdirSync(directory);
+    assert.equal(await loadRestart(zsh, { shellPath, changeDirectory: `cd -- '${directory}'` })(), true);
+    await waitFor(() => zsh.store.get('1', 2) === 'running', 5000, 'running');
+    await waitFor(() => zsh.store.get('1', 2) === 'exited', 10000, 'exited');
+    assert.deepEqual(zsh.calls(), [`${LONG_ARGUMENT} --end`]);
+    assert.doesNotMatch(zsh.output(), /\x1b\]1337;VKAgentLifecycle/);
+  });
+
+  test(`${name}: 移動に失敗したら AI を起動しない（#843）`, { skip, timeout: 20000 }, async (t) => {
+    const zsh = createSlowZsh(t, { startupSeconds: 0, shellPath });
+    await waitFor(() => zsh.output().includes('VK_PROMPT>'), 5000, 'prompt');
+    assert.equal(await loadRestart(zsh, { shellPath, changeDirectory: "cd -- '/nonexistent-vk-843'" })(), 'move-failed');
+    await sleep(1000);
+    assert.deepEqual(zsh.calls(), []);
   });
 }

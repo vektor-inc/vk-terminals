@@ -285,7 +285,7 @@ const {
 } = require('./utils/githubReachability');
 const { scheduleLaunchCommand } = require('./utils/delayedLaunch');
 const { supportsPromptHook } = require('./utils/agentLifecycle');
-const { createPaneLaunchRuns, createDeadline } = require('./utils/paneLaunchRun');
+const { createPaneLaunchRuns, createDeadline, createBoundedSpawnSync } = require('./utils/paneLaunchRun');
 const launchAttempts = require('./utils/launchAttempts');
 const { createLaunchInputQuietWindow } = require('./utils/launchInputQuiet');
 const { createSetupShellInput } = require('./utils/setupShellInput');
@@ -593,7 +593,7 @@ const RESTART_SHELL_NOT_READY = 'shell-not-ready';
 const RESTART_INPUT_CANCELLED = 'input-cancelled';
 // restartAgentInTerminal の戻り値の 1 つ。残り時間が足りないため、何も停止せずにやめた。
 const RESTART_OUT_OF_TIME = 'out-of-time';
-// restartAgentInTerminal の戻り値の 1 つ。前の準備コマンドをシェルが読んだと確かめられず、新しい起動をやめた。
+// restartAgentInTerminal の戻り値の 1 つ。前に書いた行をシェルが読んだと確かめられず、新しい起動をやめた。
 const RESTART_SHELL_UNREAD = 'shell-unread';
 // restartAgentInTerminal の戻り値。移動に失敗した・移動の結果を確かめられなかった。
 const RESTART_MOVE_FAILED = 'move-failed';
@@ -605,6 +605,8 @@ const MOVE_CONFIRM_TIMEOUT_MS = 5000;
 const AGENT_START_CONFIRM_TIMEOUT_MS = 10000;
 // 準備中の入力で AI の自動起動を取りやめたときに、ペインの表示へ出す案内。
 const LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に入力があったため、AI の自動起動を取りやめました。AI を使うには、このペインを閉じて開き直してください。';
+// 常駐エージェントのペインは閉じられず、次の周期で起動し直すため、案内を分ける。
+const RESIDENT_LAUNCH_CANCELLED_NOTICE = '[VK Terminals] 起動の準備中に入力があったため、今回の起動を取りやめました。少し待つと自動で起動し直します。起動するまで入力しないでください。';
 // POST /api/restart-agent 全体の期限。VK Orchestrator が応答を打ち切る 30 秒より短くする（issue #843）。
 const RESTART_AGENT_DEADLINE_MS = 25000;
 // 動いている AI を止めてよい残り時間の下限（停止・準備の確認・起動コマンドの書き込みに使う分）。
@@ -924,14 +926,14 @@ function launchAttemptPaneState(termId, generation) {
 // dryRun: true は専用 CODEX_HOME を作らず、固定できる状態かの事前確認だけを行う（HTTP 受け口用）。
 // cwd はタスクの作業フォルダで、タスク用ポリシーが操作を拘束するリポジトリを決める（ポリシー付きでは必須）。
 // 戻り値の discard() は、専用 CODEX_HOME を作ったのに Codex の起動に使わなかったときに呼んで回収する。
-function resolveCodexLaunchOptions(engine, options, { dryRun = false, cwd, termId, generation } = {}) {
+function resolveCodexLaunchOptions(engine, options, { dryRun = false, cwd, termId, generation, spawnSync } = {}) {
   let paneSend;
   if (!dryRun && engine === 'codex' && options.codexPolicy !== undefined && termId) {
     try {
       paneSend = paneSendBroker.bind({ termId, generation, cwd: fs.realpathSync(cwd) }, { staged: true });
     } catch (_) { console.warn(`${LOG_PREFIX} pane-send unavailable; launching Codex without it`); }
   }
-  const resolved = resolveCodexTaskPolicyLaunchOptions(engine, options, createCodexPolicyDeps({ dryRun, cwd, paneSend }));
+  const resolved = resolveCodexTaskPolicyLaunchOptions(engine, options, createCodexPolicyDeps({ dryRun, cwd, paneSend, ...(spawnSync ? { spawnSync } : {}) }));
   if (!resolved.ok) { paneSend?.discard(); return resolved; }
   const discard = resolved.discard;
   return { ...resolved, activatePaneSend: () => paneSend?.activate(), discard: () => { paneSend?.discard(); return discard(); } };
@@ -3272,9 +3274,9 @@ ipcMain.handle('clipboard:write-text', async (_event, text) => {
 
 // 新規作成と再接続で、入力・出力・終了時の管理を同じ経路へ登録する。
 // ペインの表示にだけ 1 行出す。PTY へは書かず、合図・初期指示・信頼確認の監視にも渡さない。
-function notifyLaunchCancelled(id, ptyProcess) {
+function notifyLaunchCancelled(id, ptyProcess, { resident = false } = {}) {
   if (ptys.get(id) !== ptyProcess) return;
-  const text = `\r\n${LAUNCH_CANCELLED_NOTICE}\r\n`;
+  const text = `\r\n${resident ? RESIDENT_LAUNCH_CANCELLED_NOTICE : LAUNCH_CANCELLED_NOTICE}\r\n`;
   if (!ptyProcess.isTmuxPane) outputReplay.append(id, text);
   if (outputReplay.isHeld(id)) return;
   if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, text, null);
@@ -3915,6 +3917,9 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     let watchedEngine = resolvedEngine;
     let readyPattern = READY_PATTERN;
     let isWatchedLaunchCurrent = () => true;
+    // 再起動した起動は、時間切れで初期指示を送らず、送る直前に AI が前景にいることを確かめる。
+    let isRestartWatch = false;
+    let confirmWatchedForeground = null;
     // 起動コマンドの行を書いてから起動を確かめるまでの間。出力は控えるだけで、何も送らない。
     let observingLaunch = false;
     // 起動コマンドを書くまでは、シェルへ何も送らない（initialCommand・信頼確認への Enter・起動完了の検知を始めない。issue #843）。
@@ -3955,6 +3960,18 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     const sendInitialCommand = (reason) => {
       if (sent || initialCommandAborted || !config.initialCommand) return;
       sent = true;
+      if (!confirmWatchedForeground) {
+        writeInitialCommand(reason);
+        return;
+      }
+      const isLaunchCurrent = isWatchedLaunchCurrent;
+      confirmWatchedForeground().then((foreground) => {
+        // 確かめている間に次の起動回が始まった・中止された場合は送らない。
+        if (foreground && !initialCommandAborted && isWatchedLaunchCurrent === isLaunchCurrent) writeInitialCommand(reason);
+        else stopWatchingIfDone();
+      }, () => stopWatchingIfDone());
+    };
+    const writeInitialCommand = (reason) => {
       // 同じ PTY の、監視を始めたときと同じ起動回にだけ送る。
       if (ptys.get(id) === ptyProcess && isWatchedLaunchCurrent()) {
         // initialCommand 後に過去の表示を根拠として猶予後の例外応答をしない。
@@ -3984,7 +4001,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     };
     const startInitialCommandTimer = () => {
       if (isFirstTerminal && config.initialCommand) {
-        if (watchedEngine === 'claude') {
+        if (watchedEngine === 'claude' && !isRestartWatch) {
           promptWatcherTimeoutId = setTimeout(() => {
             if (!sent) {
               console.warn(`${LOG_PREFIX} Claude ready prompt not detected within ${WATCH_TIMEOUT_MS}ms, sending initialCommand as fallback`);
@@ -3995,7 +4012,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         } else {
           promptWatcherTimeoutId = setTimeout(() => {
             if (!sent) {
-              console.warn(`${LOG_PREFIX} ready prompt not detected within ${WATCH_TIMEOUT_MS}ms for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
+              console.warn(`${LOG_PREFIX} ready prompt not detected within ${WATCH_TIMEOUT_MS}ms for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines and restarts)`);
               // 盲打ちを諦めた（＝以後 initialCommand が送られる見込みが無い）ことを記録する。
               initialCommandGaveUp = true;
             }
@@ -4019,9 +4036,11 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         buffer = '';
         recentChunks = [];
       },
-      launchWritten(engine = resolvedEngine, isLaunchCurrent = () => true) {
+      launchWritten(engine = resolvedEngine, isLaunchCurrent = () => true, { restart = false, confirmForeground = null } = {}) {
         if (agentLaunchWritten || initialCommandAborted) return;
         agentLaunchWritten = true;
+        isRestartWatch = restart;
+        confirmWatchedForeground = confirmForeground;
         if (engine !== watchedEngine) readyPattern = getReadyPatternForEngine(engine);
         watchedEngine = engine;
         isWatchedLaunchCurrent = isLaunchCurrent;
@@ -4071,7 +4090,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         if (isFirstTerminal && config.initialCommand && !sent) {
           clearTimeout(promptWatcherTimeoutId);
           promptWatcherTimeoutId = null;
-          if (watchedEngine === 'claude') {
+          if (watchedEngine === 'claude' && !isRestartWatch) {
             promptWatcherTimeoutId = setTimeout(() => {
               if (!sent) {
                 console.warn(`${LOG_PREFIX} Claude ready prompt not detected after trust confirmation, sending initialCommand as fallback`);
@@ -4082,7 +4101,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
           } else {
             promptWatcherTimeoutId = setTimeout(() => {
               if (!sent) {
-                console.warn(`${LOG_PREFIX} ready prompt not detected after trust confirmation for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines)`);
+                console.warn(`${LOG_PREFIX} ready prompt not detected after trust confirmation for engine '${watchedEngine}'; initialCommand was not sent (blind fallback is disabled for non-claude engines and restarts)`);
                 initialCommandGaveUp = true;
               }
               stopWatchingIfDone();
@@ -4756,6 +4775,7 @@ function startResidents() {
       let launched = false;
       let stopped = false; // 旧 CLI を終了して、起動コマンドを書く段階へ進んだ。
       let exhausted = false; // 旧起動の失敗が上限に達し、起動コマンドを書かなかった。
+      let launchAttempted = false; // 起動コマンドを書こうとした。以後は起動した可能性があるため、起動用の資材を残す。
       let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
         staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, { residentStatusline: true }, ptyShellExecutables.get(termId));
@@ -4781,6 +4801,7 @@ function startResidents() {
             },
             onSignal,
             clearInput,
+            onLaunchAttempt: () => { launchAttempted = true; },
           }), null);
         if (result === RESTART_GUARDED) return guarded;
         // false（取り消し）にすると起動の失敗に数えず繰り返すため、失敗として投げる。
@@ -4795,7 +4816,7 @@ function startResidents() {
         // 終了のあとの false は、書き込みの前の取り消し（書き込みの例外は、そのまま投げる）。
         return (result === false || result === RESTART_INPUT_CANCELLED) && stopped ? 'cancelled' : result === true;
       } finally {
-        if (!launched) staged?.discard();
+        if (!launched && !launchAttempted) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
     stopPane: async (id, { shutdown = false, beforeSignal, onSignal, ownerToken } = {}) => {
@@ -5183,19 +5204,21 @@ async function listProcessesForRestart(signal) {
 // 再開する会話が再開できる場所にあるかを確かめる（AI を止める前の事前確認）。
 // Claude Code は設定フォルダの projects 配下と作業フォルダの対応、Codex はタスク用ポリシーの有無で探す場所を決める。
 // 戻り値の rollout は、タスク用ポリシー付きの Codex が新しい専用 CODEX_HOME へ複製する元のファイル。
-async function locateResumeConversation(request) {
+async function locateResumeConversation(request, { isExpired } = {}) {
   if (request.engine === 'claude') {
     return resumeConversation.locateClaudeConversation({
       conversationId: request.resumeConversationId,
       cwd: request.cwd,
       claudeConfigDir: resumeConversation.resolveClaudeConfigDir(),
+      isExpired,
     });
   }
   return resumeConversation.locateCodexConversation({
     conversationId: request.resumeConversationId,
     taskPolicy: request.codexPolicy !== undefined,
     personalCodexHome: resolvePersonalCodexHome(),
-    listTaskSessionDirs: () => listTaskCodexSessionDirs(DATA_DIR),
+    listTaskSessionDirs: () => listTaskCodexSessionDirs(DATA_DIR, { isExpired }),
+    isExpired,
   });
 }
 
@@ -5209,8 +5232,11 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
       hooks.beforeWrite?.(generation, launchToken);
       return { generation, launchToken };
     },
-    prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => ptyProcess.write(data) }),
+    prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId), { write: data => { if (ptys.get(termId) === ptyProcess) ptyProcess.write(data); } }),
     waitForStart: launch => agentLifecycles.waitForStart(termId, launch.generation, launch.launchToken, AGENT_START_CONFIRM_TIMEOUT_MS),
+    isForeground: launch => agentLifecycles.isForeground(termId, launch.generation, launch.launchToken),
+    // 任意。起動コマンドを書く直前に呼ぶ。以後は起動した可能性があるため、呼び出し側は起動用の資材を残す。
+    ...(hooks.onLaunchAttempt ? { onLaunchAttempt: hooks.onLaunchAttempt } : {}),
     afterStop: () => hooks.afterStop ? hooks.afterStop() : true,
     // 任意。あると restartAgentInTerminal は、旧 CLI へ最初の終了シグナルを送る直前に呼ぶ（偽なら何も終了せずにやめる）。
     ...(hooks.beforeStop ? { beforeStop: hooks.beforeStop } : {}),
@@ -5249,7 +5275,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     lifecycleLaunch.cancelPending();
     run = paneLaunchRuns.begin(ptyProcess, paneLaunchGates.get(request.termId), {
       reserve: reservable,
-      onCancelled: () => notifyLaunchCancelled(request.termId, ptyProcess),
+      onCancelled: () => notifyLaunchCancelled(request.termId, ptyProcess, { resident: Boolean(launchOptions.residentCommand) }),
     });
   };
   const guard = lifecycleLaunch.beforeStop ? willSignal => {
@@ -5360,6 +5386,21 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       }
       if (!cleanupAllowed) return readiness === SHELL_READY.TIMEOUT ? RESTART_SHELL_NOT_READY : false;
       if (readiness === SHELL_READY.FAILED) cleanupPromptHook();
+      // 移動は起動と別の行で書き、成功の合図を確かめるまで起動コマンドを書かない。
+      // cwd は制御文字を拒否して存在確認済みでも、この write までに名前が変わる可能性がある。
+      // 残る通常文字は、ペインのシェルに合わせた移動コマンドで一つの引数として扱う。
+      if (changeDirectoryCommand !== null) {
+        if (interruptedByUser()) return cancelByUser();
+        if (deadline.expired()) return RESTART_SHELL_NOT_READY;
+        const move = prepared.prepareMove(changeDirectoryCommand, { hooked: readiness === SHELL_READY.OK });
+        ptyProcess.write(`${move.line}\r`);
+        move.markWritten();
+        const answered = Promise.race([move.moved, run.interrupted.then(() => 'user-input')]);
+        const moved = await deadline.race(createDeadline(MOVE_CONFIRM_TIMEOUT_MS).race(answered, 'timeout'), 'timeout');
+        if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
+        if (!isLaunchStillCurrent()) return false;
+        if (moved !== 'ok') return moved === 'failed' ? RESTART_MOVE_FAILED : RESTART_MOVE_UNCONFIRMED;
+      }
       if (readiness === SHELL_READY.OK) await deadline.race(lifecycleLaunch.activate(launch), false);
       if (!isLaunchStillCurrent()) {
         cleanupPromptHook();
@@ -5369,34 +5410,25 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     }
     // 期限を過ぎて応答したあとに、起動コマンドを書かない。
     if (deadline.expired()) return RESTART_SHELL_NOT_READY;
-    // cwd は制御文字を拒否して存在確認済みでも、この write までに名前が変わる可能性がある。
-    // 残る通常文字は、ペインのシェルに合わせた移動コマンドで一つの引数として扱う。
-    // 準備を確かめたシェルには、移動に成功したときだけ起動する 1 行で送る。合図に未対応のシェルには別々の行で送る。
     const isLaunchedCurrent = () => lifecycleLaunch.isCurrent(launch);
     if (prepared.status === 'ready') run.observe();
-    if (changeDirectoryCommand !== null && prepared.status === 'ready') {
-      const move = prepared.chainMove(changeDirectoryCommand, prepared.command);
-      ptyProcess.write(`${move.line}\r`);
-      if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
-      const moved = await deadline.race(createDeadline(MOVE_CONFIRM_TIMEOUT_MS).race(move.moved, 'timeout'), 'timeout');
-      if (!isLaunchStillCurrent()) return false;
-      if (moved !== 'ok') return moved === 'failed' ? RESTART_MOVE_FAILED : RESTART_MOVE_UNCONFIRMED;
-    } else {
-      if (changeDirectoryCommand !== null) ptyProcess.write(`${changeDirectoryCommand}\r`);
-      ptyProcess.write(`${prepared.command}\r`);
-      if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
-    }
+    // 合図に未対応のシェルには、移動と起動を続けて送る。
+    else if (changeDirectoryCommand !== null) ptyProcess.write(`${changeDirectoryCommand}\r`);
+    lifecycleLaunch.onLaunchAttempt?.();
+    ptyProcess.write(`${prepared.command}\r`);
+    if (request.engine === 'codex') launchInputQuiet.begin(request.termId);
     // ペイン作成時の起動を取り消して再起動した場合は、initialCommand の待ちをこの起動へ作り直す。
     // 合図に対応するシェルでは、AI のプロセスを確かめてから監視を有効にする。確かめられなければ中止する。
     watchHandedOff = true;
     run?.release();
     if (prepared.status !== 'ready') {
-      run?.launched(request.engine, isLaunchedCurrent);
+      run?.launched(request.engine, isLaunchedCurrent, { restart: true });
     } else if (paneLaunchGates.has(request.termId)) {
       const confirming = run;
       lifecycleLaunch.waitForStart(launch).then((started) => {
-        if (started && isLaunchStillCurrent()) confirming.launched(request.engine, isLaunchedCurrent);
-        else confirming.fail();
+        if (started && isLaunchStillCurrent()) {
+          confirming.launched(request.engine, isLaunchedCurrent, { restart: true, confirmForeground: () => lifecycleLaunch.isForeground(launch) });
+        } else confirming.fail();
       });
     }
 
@@ -5465,15 +5497,27 @@ function startHttpApi() {
   //     割れて文字化け→JSON 破損するのを防ぐ）。
   //   - サイズ制限はバイト数で判定し、超過したら 413 を返して破棄する（onBody は呼ばない）。
   //     onTooLarge を渡した呼び出しは、超過した時点の応答と接続の後始末を自分で行う。
-  const readJsonBody = (req, res, maxBytes, onBody, onTooLarge) => {
+  //   - timeoutMs を渡すと、受信がその時間で終わらないときに onTimeout を呼ぶ（onBody は呼ばない）。
+  //   - 受信の完了・サイズ超過・時間切れ・切断は、最初の 1 つだけを扱う。
+  const readJsonBody = (req, res, maxBytes, onBody, onTooLarge, { timeoutMs, onTimeout } = {}) => {
     const chunks = [];
     let size = 0;
-    let aborted = false;
-    req.on('data', chunk => {
-      if (aborted) return;
+    let settled = false;
+    let timer = null;
+    const settle = () => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('close', settle);
+      return true;
+    };
+    const onData = chunk => {
+      if (settled) return;
       size += chunk.length; // chunk は Buffer なので length はバイト数
       if (size > maxBytes) {
-        aborted = true;
+        settle();
         chunks.length = 0;
         if (onTooLarge) { onTooLarge(); return; }
         res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -5482,9 +5526,9 @@ function startHttpApi() {
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (aborted) return;
+    };
+    const onEnd = () => {
+      if (!settle()) return;
       Promise.resolve(onBody(Buffer.concat(chunks).toString('utf8'))).catch((error) => {
         console.error(`${LOG_PREFIX} HTTP request callback failed:`, error?.message || error);
         if (!res.headersSent) {
@@ -5492,7 +5536,17 @@ function startHttpApi() {
           res.end(JSON.stringify({ error: 'internal server error' }));
         }
       });
-    });
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('close', settle);
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        if (!settle()) return;
+        chunks.length = 0;
+        onTimeout();
+      }, timeoutMs);
+    }
   };
 
   // ─── 起動試行（issue #657。仕様は docs/specification-launch-attempts.md） ───────────────
@@ -6886,11 +6940,7 @@ function startHttpApi() {
         res.end(JSON.stringify({ error: 'not enough time left to restart; agent was not stopped', stopped: false, ...extra }));
       };
       const EXPIRED = Symbol('expired');
-      let bodyExpired = false;
-      const bodyTimer = setTimeout(() => { bodyExpired = true; replyOutOfTime(); }, deadline.remaining());
       readJsonBody(req, res, 10 * 1024, async (body) => {
-        clearTimeout(bodyTimer);
-        if (bodyExpired) return;
         // ここで捕まえられない例外は未処理の Promise の reject になる。
         // 想定外の分岐も 500 で返せるよう全体を try で囲む。
         try {
@@ -6951,7 +7001,10 @@ function startHttpApi() {
           // （承認方針だけを付けた Codex を個人設定のまま再起動しない。issue #428）。
           // ここは事前確認だけで専用 CODEX_HOME を作らない。待機・存在確認（404）・世代確認（409）を通る前に
           // 作ると、これらで終わるリクエストの専用フォルダが残るため、本番の準備は確認の後で行う。
-          const policyCheck = resolveCodexLaunchOptions(request.engine, request, { dryRun: true, cwd: request.cwd });
+          // 同期の Git 実行は期限のタイマーを止めるため、AI を止める前に残しておく時間を除いた残り時間で打ち切る。
+          const git = createBoundedSpawnSync(() => deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS);
+          const policyCheck = resolveCodexLaunchOptions(request.engine, request, { dryRun: true, cwd: request.cwd, spawnSync: git.spawnSync });
+          if (git.timedOut()) { replyOutOfTime({ generation: agentGenerations.get(request.termId) }); return; }
           if (!policyCheck.ok) {
             res.writeHead(503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: policyCheck.error }));
@@ -6961,8 +7014,8 @@ function startHttpApi() {
           // 直列化の待機ループから operation の登録までは同期で進める必要があるため、非同期の探索はこの前に済ませる。
           let resumeRollout = null;
           if (request.resumeConversationId !== undefined) {
-            const located = await deadline.race(locateResumeConversation(request), EXPIRED);
-            if (located === EXPIRED) { replyOutOfTime({ generation: agentGenerations.get(request.termId) }); return; }
+            const located = await deadline.race(locateResumeConversation(request, { isExpired: () => deadline.expired() }), EXPIRED);
+            if (located === EXPIRED || deadline.expired()) { replyOutOfTime({ generation: agentGenerations.get(request.termId) }); return; }
             if (!located.ok) {
               res.writeHead(located.status, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: located.error }));
@@ -7058,7 +7111,12 @@ function startHttpApi() {
             // 専用 CODEX_HOME は、直列化の待機・存在確認・世代確認を通った後、AI を止める前に用意する。
             // 同期処理だけで operation の登録まで進むので、待機ループとの間に隙間は生じない。
             // 停止に失敗する・PTY が消える・起動コマンドを書けない場合は、使われなかった専用フォルダを回収する。
-            const launchResolution = resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1 });
+            const launchResolution = resolveCodexLaunchOptions(request.engine, request, { cwd: request.cwd, termId: request.termId, generation: currentGeneration + 1, spawnSync: git.spawnSync });
+            if (git.timedOut()) {
+              if (launchResolution.ok) launchResolution.discard();
+              replyOutOfTime({ generation: currentGeneration });
+              return;
+            }
             if (!launchResolution.ok) {
               res.writeHead(503, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: launchResolution.error }));
@@ -7089,13 +7147,21 @@ function startHttpApi() {
             }
             launchOptions = stagedBackgroundWork.options;
             let launchHomeInUse = false;
+            // 起動コマンドを書こうとしたか。書こうとした後は、起動した可能性があるため起動用の資材を残す。
+            let launchAttempted = false;
+            // 会話の複製。期限で打ち切っても裏で続くため、専用 CODEX_HOME は終わってから回収する。
+            let pendingCopy = null;
             let startedGeneration = null;
             let startedLaunchToken = null;
             const lifecycleLaunch = createPaneAgentLaunch(request.termId, ptyProcess, {
               beforeWrite: (generation, token) => { startedGeneration = generation; startedLaunchToken = token; },
-              afterStop: () => resumeRollout === null || launchResolution.options.codexPolicyHome === undefined
-                || resumeConversation.copyRolloutIntoPolicyHome(resumeRollout, launchResolution.options.codexPolicyHome, undefined, { isExpired: () => deadline.expired() })
-                  .then(copied => copied.ok),
+              afterStop: () => {
+                if (resumeRollout === null || launchResolution.options.codexPolicyHome === undefined) return true;
+                pendingCopy = resumeConversation.copyRolloutIntoPolicyHome(resumeRollout, launchResolution.options.codexPolicyHome, undefined, { isExpired: () => deadline.expired() })
+                  .then(copied => copied.ok);
+                return pendingCopy;
+              },
+              onLaunchAttempt: () => { launchAttempted = true; },
             });
             // 最初の非同期待機より前に旧画面の識別値を無効化し、停止処理中のペインへ
             // 直前の確認結果を使った Enter が割り込まないようにする。
@@ -7192,8 +7258,9 @@ function startHttpApi() {
               res.writeHead(500, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: 'failed to stop agent' }));
             } finally {
-              if (!launchHomeInUse) {
-                launchResolution.discard();
+              if (!launchHomeInUse && !launchAttempted) {
+                if (pendingCopy) pendingCopy.finally(() => launchResolution.discard());
+                else launchResolution.discard();
                 stagedBackgroundWork.discard();
               }
               if (restartAgentOperations.get(request.termId) === slot) {
@@ -7213,6 +7280,10 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: 'failed to stop agent' }));
           }
         }
+      }, undefined, {
+        timeoutMs: deadline.remaining(),
+        // 残りの本文は読まないため、応答のあとに接続を閉じる。
+        onTimeout: () => { res.setHeader('Connection', 'close'); replyOutOfTime(); },
       });
       return;
     }

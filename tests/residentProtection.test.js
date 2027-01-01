@@ -364,6 +364,7 @@ function restartEndpoint({ protectedNow, onGate = () => {} }) {
     validateCodexLaunchOptions: () => true, validateClaudeSettingsPresetForEngine: () => true, isValidConversationId: () => true,
     isExistingDirectory: async () => true, ptys: new Map([['7', {}]]), agentGenerations: new Map([['7', 1]]),
     isProtectedResidentPane: () => protectedNow.value,
+    createBoundedSpawnSync: require('../utils/paneLaunchRun').createBoundedSpawnSync, RESTART_AGENT_MIN_BEFORE_STOP_MS: 10000,
     resolveCodexLaunchOptions: () => { calls.policy++; return { ok: true }; },
     locateResumeConversation: async () => ({ ok: true }),
     githubReachabilityCheck: () => {},

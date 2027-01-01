@@ -127,7 +127,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
           try { onShellNotReady(); } catch (_error) {}
         }
       };
-      // 前の準備コマンドが読まれず、新しい準備コマンドを書けなかった。
+      // 前に書いた行が読まれず、新しい準備コマンドを書けなかった。
       if (result?.status === 'not-ready') {
         reportShellNotReady();
         abandon();

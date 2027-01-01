@@ -1214,7 +1214,7 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - シェルの準備を 15 秒以内（要求全体の期限が先に来る場合はその期限まで）に確かめられない（zsh・bash・fish）: `500 {"error":"shell was not ready; agent was not launched","stopped":true,"generation":<次の世代>}`（実行中だった AI は停止していて、新しい AI は起動していません。起動コマンドは書いていないので、返った `generation` を指定して再起動し直せます）
 - 前の準備コマンドをシェルが読んだと確かめられない: `500 {"error":"shell did not read the previous command; agent was not launched. reopen the pane if this keeps failing","stopped":true,"generation":<次の世代>,"reopenRequired":true}`（新しい AI は起動していません。繰り返す場合はペインを開き直してください）
 - `cwd` への移動に失敗した: `500 {"error":"failed to change directory; agent was not launched","stopped":true,"generation":<次の世代>}`（旧 AI は停止し、新しい AI は起動していません）
-- 移動の結果を 5 秒以内に確かめられない: `500 {"error":"could not confirm the directory change; check the pane","stopped":true,"generation":<次の世代>}`
+- 移動の結果を 5 秒以内に確かめられない: `500 {"error":"could not confirm the directory change; check the pane","stopped":true,"generation":<次の世代>}`（起動コマンドは書いていないので、新しい AI は起動していません）
 - AI を停止したあと、起動の準備の前に期限が来た: `504 {"error":"deadline exceeded; agent was not launched","stopped":true,"generation":<現在の世代>}`
 - 準備中に利用者がそのペインへキー入力した（zsh・bash・fish）: `500 {"error":"launch cancelled by user input; agent was not launched","stopped":true,"generation":<次の世代>}`（起動コマンドは書いていません。端末が自動で返す応答や通知は入力と数えません）
 - 要求の開始から 25 秒の期限までに、AI を止めて起動し直す時間（10 秒）が残っていない: `504 {"error":"not enough time left to restart; agent was not stopped","stopped":false,"generation":<現在の世代>}`（実行中の AI は止めていません。本文の受信、`cwd` の確認、会話の探索、GitHub の到達確認、先行リクエストや送信の待ちが長かった場合です。本文の受信と `cwd` の確認の途中で期限が来た場合は `generation` を含みません）
@@ -1223,9 +1223,9 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 
 停止時はまず `SIGTERM` を送り、猶予後も残る子孫プロセスには `SIGKILL` を送ります。ログインシェル配下のすべての子孫プロセスが対象になるため、そのペインで手動起動した `npm run dev` 等の常駐プロセスも停止します。PTY のログインシェル自身は停止せず、対象 PID が実際に消えたことを確認してから新しい AI を起動します。Windows ではこの操作に対応していません。
 
-この API は、要求の開始から 25 秒以内に結果を返すように各段階の待ちを打ち切ります。zsh・bash・fish では、`cwd` を指定した場合の移動と起動を 移動の合図を挟んだ 1 行で送り、移動に失敗したら AI を起動せず、失敗を返します。合図に対応していないシェルでは、移動と起動を別々の行で送ります。
+この API は、要求の開始から 25 秒以内に結果を返すように各段階の待ちを打ち切ります。zsh・bash・fish では、`cwd` を指定した場合は移動の行だけを先に送り、移動の成功を確かめてから起動コマンドを送ります。移動に失敗した・5 秒以内に確かめられなかった場合は、起動コマンドを送らず失敗を返します。合図に対応していないシェルでは、移動と起動を続けて送ります。
 
-zsh・bash・fish で `initialCommand` が未送信のペインを再起動した場合、`initialCommand` は起動した AI のプロセスを 10 秒以内に確認できたときだけ送ります。
+`initialCommand` が未送信のペインを再起動した場合、`initialCommand` は起動完了の表示を検知したときだけ送ります（時間切れでは送りません）。zsh・bash・fish では、起動した AI のプロセスを 10 秒以内に確認でき、送る直前にも AI が前景で動いているときだけ送ります。
 
 新しい `cwd` が初めて開くディレクトリの場合、起動し直した AI にも信頼確認プロンプトが出ることがあります。この画面には、ペイン新規作成時と同じ自動応答（既定では再起動から 30 秒以内、かつ起動完了検知から 3 秒以内）が効きます。起点は「ペインを作成した時刻」ではなく「この API で再起動した時刻」です。
 

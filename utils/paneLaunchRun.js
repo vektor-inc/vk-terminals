@@ -4,6 +4,7 @@
 //   - 利用者のキー入力はそのまま PTY へ通し、入力があった起動回は起動コマンドを書かない
 //   - ペイン作成時の初期指示の監視を、起動回の開始で止め、起動コマンドを書いたら作り直し、書かずに終わったら中止する
 
+const childProcess = require('child_process');
 const { containsUserTerminalInput } = require('./terminalUserInput');
 
 function createPaneLaunchRuns() {
@@ -44,7 +45,7 @@ function createPaneLaunchRuns() {
         // 起動コマンドの行を書く直前。起動を確かめるまでの出力を、監視が取りこぼさないようにする。
         observe() { if (latest.get(ptyProcess) === run) watch?.observe?.(); },
         release,
-        launched(engine, isLaunchCurrent) { if (end()) watch?.launchWritten(engine, isLaunchCurrent); },
+        launched(engine, isLaunchCurrent, watchOptions) { if (end()) watch?.launchWritten(engine, isLaunchCurrent, watchOptions); },
         fail() { if (end()) watch?.abort(); },
         cancelledByUser() {
           if (notified) return;
@@ -84,4 +85,25 @@ function createDeadline(ms, { now = () => performance.now(), setTimer = setTimeo
   };
 }
 
-module.exports = { createPaneLaunchRuns, createDeadline };
+/**
+ * 同期のプロセス実行に時間の上限を付ける。上限を超えた呼び出しがあったかは timedOut() で分かる（issue #843）。
+ * @param {() => number} remaining 使ってよい残り時間（ミリ秒）
+ */
+function createBoundedSpawnSync(remaining, spawnSync = childProcess.spawnSync) {
+  let timedOut = false;
+  return {
+    timedOut: () => timedOut,
+    spawnSync(command, args, options) {
+      const timeout = Math.floor(remaining());
+      if (!(timeout > 0)) {
+        timedOut = true;
+        return { status: null, stdout: '', stderr: '', error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) };
+      }
+      const result = spawnSync(command, args, { ...options, timeout, killSignal: 'SIGKILL' });
+      if (result.error?.code === 'ETIMEDOUT') timedOut = true;
+      return result;
+    },
+  };
+}
+
+module.exports = { createPaneLaunchRuns, createDeadline, createBoundedSpawnSync };

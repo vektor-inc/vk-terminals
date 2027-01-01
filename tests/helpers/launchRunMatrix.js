@@ -84,7 +84,11 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
   const setupLine = () => written.find((line) => line.includes('VKAgentLifecycleReady'));
   const moveLine = () => written.find((line) => line.includes('VKAgentLifecycleMove'));
   const readySignal = () => markerBytes(setupLine(), 'ok');
-  const moveSignal = (status) => markerBytes(moveLine(), status);
+  // 移動の成功は、移動の合図と、掛け直した hook がプロンプトで出す合図の 2 つで届く。
+  const moveSignal = (status) => {
+    const signal = markerBytes(moveLine(), status);
+    return signal && status === 'ok' ? signal + readySignal() : signal;
+  };
 
   let result;
   let finished = false;
@@ -125,6 +129,11 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
       const signal = api.pendingSignal();
       return signal ? emit(signal.slice(12)) : '';
     },
+    // 移動の合図を届けずに残りを進め、戻り値を返す。
+    async finishWithoutMove() {
+      await running;
+      return result;
+    },
     // 残りの段階を順に進め、起動回の結末を返す。
     async finish() {
       stopped.resolve(true);
@@ -139,9 +148,7 @@ function createMatrixRun(loadRestart, { changeDirectory = "cd -- '/work'" } = {}
       return api.outcome();
     },
     outcome() {
-      const launched = changeDirectory === null
-        ? written.includes('agent\r')
-        : written.some((line) => line.includes(' && agent || '));
+      const launched = written.includes('agent\r');
       return {
         result: finished ? result : 'pending',
         launched,

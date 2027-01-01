@@ -123,7 +123,7 @@ test('入力で取りやめた通知は、起動回につき 1 回だけ出す',
 
 test('取りやめの案内は、PTY や監視を通さずに画面の表示だけへ流す', () => {
   const from = mainSource.indexOf('const LAUNCH_CANCELLED_NOTICE');
-  const notice = mainSource.slice(from, mainSource.indexOf('\n', from));
+  const notice = mainSource.slice(from, mainSource.indexOf('// POST /api/restart-agent 全体の期限', from));
   const start = mainSource.indexOf('function notifyLaunchCancelled(');
   const body = mainSource.slice(start, mainSource.indexOf('\n}\n', start) + 2);
   const sent = [];
@@ -206,10 +206,10 @@ const routeStart = mainSource.indexOf("url.pathname === '/api/restart-agent'");
 const route = mainSource.slice(routeStart, mainSource.indexOf('// POST /api/', routeStart + 100));
 
 test('本文の受信と停止前の非同期の待ちは、要求の期限で打ち切る', () => {
-  assert.match(route, /const bodyTimer = setTimeout\(\(\) => \{ bodyExpired = true; replyOutOfTime\(\); \}, deadline\.remaining\(\)\);\s*readJsonBody/);
-  assert.match(route, /if \(bodyExpired\) return;/);
+  assert.match(route, /timeoutMs: deadline\.remaining\(\),/);
+  assert.match(route, /onTimeout: \(\) => \{ res\.setHeader\('Connection', 'close'\); replyOutOfTime\(\); \},/);
   assert.match(route, /await deadline\.race\(isExistingDirectory\(request\.cwd\), EXPIRED\)/);
-  assert.match(route, /await deadline\.race\(locateResumeConversation\(request\), EXPIRED\)/);
+  assert.match(route, /await deadline\.race\(locateResumeConversation\(request, [^\n]+\), EXPIRED\)/);
 });
 
 test('新しい AI を起動しなかった再起動は、成功にせず、起動後の状態を確定する前に返す', () => {
@@ -248,6 +248,7 @@ async function callRestartRoute(outcome) {
     validateCodexLaunchOptions: () => true, validateClaudeSettingsPresetForEngine: () => true, isValidConversationId: () => true,
     isExistingDirectory: async () => true, ptys: new Map([['7', { pid: 10 }]]), agentGenerations: new Map([['7', 1]]),
     isProtectedResidentPane: () => false,
+    createBoundedSpawnSync: require('../utils/paneLaunchRun').createBoundedSpawnSync,
     resolveCodexLaunchOptions: () => ({ ok: true, options: {}, discard() {} }),
     resolveClaudeSettingsLaunchOptions: (engine, flag, options) => options,
     runGitHubReachabilityGate: async (_policy, { proceed }) => proceed(), githubReachabilityCheck() {},

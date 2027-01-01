@@ -85,7 +85,7 @@ async function isRegularFile(filePath, onUnreadable) {
  * @param {{ conversationId: string, cwd?: string, claudeConfigDir: string }} params
  * @returns {Promise<{ ok: true } | { ok: false, status: number, error: string }>}
  */
-async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable }) {
+async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable, isExpired = () => false }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   const projectsDir = path.join(claudeConfigDir, 'projects');
   let entries;
@@ -110,11 +110,13 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
   });
   // リンクの作業フォルダは会話の置き場にしない。この会話のファイルが先にあるものだけを知らせる。
   for (const entry of entries.filter((item) => item.isSymbolicLink())) {
+    if (isExpired()) break;
     await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), reporterFor(entry.name));
   }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
+    if (isExpired()) break;
     if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), reporterFor(name))) holders.push(name);
   }
   if (holders.length === 0) return { ok: false, status: 404, error: 'conversation not found' };
@@ -134,7 +136,7 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
  * @param {string} conversationId
  * @returns {Promise<{ sessionsDir: string, relativeDir: string[], fileName: string, filePath: string } | null>}
  */
-async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
+async function findCodexRollout(sessionsDirs, conversationId, onUnreadable, { isExpired = () => false } = {}) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
   const fileNamePattern = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${conversationId}\\.jsonl$`);
   // リンクのフォルダは探さない。先にこの会話のファイル名があるかだけを確かめて知らせる。levels は下に残る月・日の階層の数。
@@ -149,7 +151,9 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
     }
   };
   // levels が null ならファイルを、数ならフォルダを列挙する。
+  // 呼び出し側の期限を過ぎたら、残りのフォルダは読まない。
   const listNames = async (dir, test, levels = null) => {
+    if (isExpired()) return [];
     const wantDirectory = levels !== null;
     try {
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -188,7 +192,7 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
  *   taskPolicy が true のときはタスク専用 CODEX_HOME の sessions（member 用を除く）だけ、false のときは個人の CODEX_HOME の sessions だけを探す。
  * @returns {Promise<{ ok: true, rollout: object } | { ok: false, status: number, error: string }>}
  */
-async function locateCodexConversation({ conversationId, taskPolicy, personalCodexHome, listTaskSessionDirs }) {
+async function locateCodexConversation({ conversationId, taskPolicy, personalCodexHome, listTaskSessionDirs, isExpired = () => false }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   let dirs;
   if (taskPolicy) {
@@ -200,7 +204,7 @@ async function locateCodexConversation({ conversationId, taskPolicy, personalCod
   } else {
     dirs = [path.join(personalCodexHome, SESSIONS_DIR_NAME)];
   }
-  const rollout = await findCodexRollout(dirs, conversationId);
+  const rollout = await findCodexRollout(dirs, conversationId, undefined, { isExpired });
   if (!rollout) return { ok: false, status: 404, error: 'conversation not found' };
   return { ok: true, rollout };
 }

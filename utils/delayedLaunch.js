@@ -78,6 +78,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
     return true;
   };
   // 待ちの後の判定。起動し直しの入力は isStillCurrent() も偽にするため、その前に呼んで案内する。
+  // 引き継がれた起動回が古い案内を出さないよう、待ちの後では interruptedByUser() を直接呼ばない。
   const cancelledByInput = () => isSameLaunch() && run.isCurrent() && interruptedByUser();
   return setTimer(() => {
     // 待っている間にペインが閉じた・同じ ID が別の PTY になった場合は、書き込まず回収する。
@@ -144,7 +145,7 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
         try { ptyProcess.write(`${result.cleanupCommand}\r`, { launch: true }); } catch (_error) {}
       };
       if (result?.status === 'cancelled') {
-        interruptedByUser();
+        cancelledByInput();
         abandon();
         return;
       }
@@ -179,14 +180,14 @@ function scheduleLaunchCommand({ ptys, id, ptyProcess, command, prepareCommand =
           result.markSetupWritten?.();
           // 利用者の入力があれば、合図を待たずに取りやめる。
           const readiness = await Promise.race([result.ready, run.interrupted.then(() => 'user-input')]);
-          if (interruptedByUser()) {
+          if (cancelledByInput()) {
             abandon();
             return;
           }
           // 後始末は、シェルが準備コマンドを読んだと確かめられた場合だけ書く。
           cleanupAllowed = readiness === SHELL_READY.OK || readiness === SHELL_READY.FAILED;
           // hook の出力待ちの間にも PTY identity・世代を再確認する。失敗時も元行は無加工で送る。
-          if (!isStillCurrent()) {
+          if (!isStillCurrent() || !run.isCurrent()) {
             cleanupPromptHook();
             abandon();
             return;

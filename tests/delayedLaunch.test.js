@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const { scheduleLaunchCommand } = require('../utils/delayedLaunch');
 const { createAgentLifecycleStore } = require('../utils/agentLifecycle');
+const { createPaneLaunchRuns } = require('../utils/paneLaunchRun');
 
 // 登録した関数を溜めるだけの setTimeout 差し替え。テストが好きなタイミングで発火させる。
 function createTimers() {
@@ -305,5 +306,52 @@ for (const [readiness, expectedWrites, expectedNotified] of [
     assert.deepEqual(pane.written, expectedWrites);
     assert.equal(notified, expectedNotified);
     assert.equal(discarded.length, readiness === 'timeout' || readiness === 'cancelled' ? 1 : 0);
+  });
+}
+
+// 起動の準備を途中で止めておける起動。入力と引き継ぎは、実物の起動回の管理へ通す。
+function scheduleHeldLaunch(prepared) {
+  const runs = createPaneLaunchRuns();
+  const written = [];
+  const notices = [];
+  const ptyProcess = { write: (data) => written.push(data) };
+  let currentToken = 1;
+  const { timers } = schedule({
+    ptys: new Map([['1', ptyProcess]]),
+    ptyProcess,
+    prepareCommand: () => prepared,
+    isLaunchCurrent: () => currentToken === 1,
+    beginLaunchRun: () => runs.begin(ptyProcess, undefined, { onCancelled: () => notices.push('initial') }),
+  });
+  timers.fire();
+  return {
+    written,
+    notices,
+    type: () => runs.noteInput(ptyProcess, 'l'),
+    // 再起動が同じ PTY の起動を引き継ぐ（起動世代を進めてから、新しい起動回を始める）。
+    takeOver: () => { currentToken = 2; runs.begin(ptyProcess, undefined, { onCancelled: () => notices.push('restart') }); },
+  };
+}
+
+for (const [label, takesOver, expected] of [['別の再起動が引き継いだ後は案内しない', true, []], ['同じ起動回なら案内は 1 回', false, ['initial']]]) {
+  test(`準備中の入力の後、準備が取りやめで完了した場合: ${label}（#843）`, async () => {
+    let finishPrepare;
+    const launch = scheduleHeldLaunch(new Promise((resolve) => { finishPrepare = resolve; }));
+    launch.type();
+    if (takesOver) launch.takeOver();
+    finishPrepare({ status: 'cancelled' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(launch.notices, expected);
+    assert.deepEqual(launch.written, []);
+  });
+
+  test(`準備の合図を待つ間の入力の場合: ${label}（#843）`, async () => {
+    const launch = scheduleHeldLaunch({ status: 'ready', command: 'agent', setupCommand: 'setup', ready: new Promise(() => {}) });
+    launch.type();
+    // 待ちの続きが動く前に引き継ぐ。
+    if (takesOver) launch.takeOver();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(launch.notices, expected);
+    assert.deepEqual(launch.written, ['setup\r']);
   });
 }

@@ -3272,7 +3272,6 @@ ipcMain.handle('clipboard:write-text', async (_event, text) => {
   }
 });
 
-// 新規作成と再接続で、入力・出力・終了時の管理を同じ経路へ登録する。
 // ペインの表示にだけ 1 行出す。PTY へは書かず、合図・初期指示・信頼確認の監視にも渡さない。
 function notifyLaunchCancelled(id, ptyProcess, { resident = false } = {}) {
   if (ptys.get(id) !== ptyProcess) return;
@@ -3282,6 +3281,7 @@ function notifyLaunchCancelled(id, ptyProcess, { resident = false } = {}) {
   if (win && !win.isDestroyed()) win.webContents.send('terminal:data', id, text, null);
 }
 
+// 新規作成と再接続で、入力・出力・終了時の管理を同じ経路へ登録する。
 function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation = 1, getPromptWatcher = () => null, stopPromptWatcher = () => {}, shellStartup = null } = {}) {
   conditionalTerminalInput.initialize(id);
   const writeToPty = ptyProcess.write.bind(ptyProcess);
@@ -5379,6 +5379,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
       prepared.markSetupWritten?.();
       // 利用者の入力があれば、合図を待たずに取りやめる。
       const readiness = await deadline.race(Promise.race([prepared.ready, run.interrupted.then(() => 'user-input')]), SHELL_READY.TIMEOUT);
+      prepared.stopWaiting?.();
       if (isLaunchStillCurrent() && interruptedByUser()) return cancelByUser();
       // 後始末は、シェルが準備コマンドを読んだと確かめられた場合だけ書く（issue #843）。
       cleanupAllowed = readiness === SHELL_READY.OK || readiness === SHELL_READY.FAILED;
@@ -7033,7 +7034,16 @@ function startHttpApi() {
             resumeRollout = located.rollout || null;
           }
           // 到達確認の打ち切り時間は、AI を止める前に残しておく時間を除いた残り時間を超えない。
-          const boundedReachabilityCheck = (options) => githubReachabilityCheck({ ...options, timeoutMs: Math.max(1, Math.min(GITHUB_REACHABILITY_TIMEOUT_MS, Math.floor(deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS))) });
+          // 時間が残っていなければ確認せず、期限で打ち切りを短くした確認の失敗とあわせて、到達できない失敗と区別する。
+          let reachabilityOutOfTime = false;
+          const boundedReachabilityCheck = async (options) => {
+            const available = Math.floor(deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS);
+            if (available <= 0) { reachabilityOutOfTime = true; return { ok: false }; }
+            const result = await githubReachabilityCheck({ ...options, timeoutMs: Math.min(GITHUB_REACHABILITY_TIMEOUT_MS, available) });
+            // タイマーはわずかに早く発火するため、残り 1ms 以下も期限切れとみなす。
+            if (!result.ok && available < GITHUB_REACHABILITY_TIMEOUT_MS && deadline.remaining() - RESTART_AGENT_MIN_BEFORE_STOP_MS <= 1) reachabilityOutOfTime = true;
+            return result;
+          };
           const gate = await runGitHubReachabilityGate(policyCheck, { check: boundedReachabilityCheck, proceed: async () => {
             // 到達確認後にだけ直列化・停止・再起動へ進む。待機中に終了状態が変わった場合も再確認する。
             if (ptyShutdownGate.isPaneCreationBlocked()) {
@@ -7278,7 +7288,9 @@ function startHttpApi() {
               releaseSlot();
             }
           } });
-          if (gate && !gate.ok) {
+          if (gate && !gate.ok && reachabilityOutOfTime) {
+            replyOutOfTime({ generation: agentGenerations.get(request.termId) });
+          } else if (gate && !gate.ok) {
             res.writeHead(gate.status, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: gate.error, githubReachability: gate.githubReachability }));
           }

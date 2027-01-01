@@ -538,3 +538,46 @@ test('再起動した AI の終了の合図を受け取ったら、信頼確認�
   run.emit(run.completionSignal());
   assert.equal(responder.isAlive(), false);
 });
+
+// 到達確認が要る再起動。期限の残りは MIN_BEFORE_STOP との差で決まる。
+function callRestartWithReachability({ deadlineMs, githubCheck = { repo: 'o/r' }, check }) {
+  const { runGitHubReachabilityGate } = require('../utils/githubReachability');
+  const calls = { check: [], restart: 0 };
+  return callRestartRoute(() => { calls.restart += 1; return true; }, {
+    RESTART_AGENT_DEADLINE_MS: deadlineMs,
+    runGitHubReachabilityGate,
+    resolveCodexLaunchOptions: () => ({ ok: true, options: {}, discard() {}, ...(githubCheck ? { githubCheck } : {}) }),
+    githubReachabilityCheck: async (options) => { calls.check.push(options.timeoutMs); return check(options); },
+  }).then((reply) => { console.log(reply.body); return { ...reply, calls }; });
+}
+const unreachable = { ok: false, reason: 'unreachable' };
+
+test('到達確認に使える時間が残っていなければ、確認せずに 504 を返す', async () => {
+  const reply = await callRestartWithReachability({ deadlineMs: 9000, check: () => assert.fail('確認しない') });
+  assert.equal(reply.status, 504);
+  assert.equal(reply.body.stopped, false);
+  assert.deepEqual(reply.calls, { check: [], restart: 0 });
+});
+
+test('期限で短くした到達確認が期限切れで失敗したら、504 を返す', async () => {
+  const reply = await callRestartWithReachability({
+    deadlineMs: 10050,
+    check: ({ timeoutMs }) => new Promise((resolve) => setTimeout(() => resolve(unreachable), timeoutMs + 5)),
+  });
+  assert.equal(reply.status, 504);
+  assert.equal(reply.body.stopped, false);
+  assert.equal(reply.calls.restart, 0);
+});
+
+for (const [name, deadlineMs] of [['打ち切りを短くしていない', 25000], ['打ち切りは短いが時間が残っている', 15000]]) {
+  test(`到達できない失敗は 503 のまま返す: ${name}`, async () => {
+    const reply = await callRestartWithReachability({ deadlineMs, check: () => unreachable });
+    assert.equal(reply.status, 503);
+    assert.equal(reply.body.error, 'github unreachable');
+  });
+}
+
+test('到達確認が要らない再起動は、残り時間にかかわらず再起動の処理へ進む', async () => {
+  const reply = await callRestartWithReachability({ deadlineMs: 9000, githubCheck: null, check: () => assert.fail('確認しない') });
+  assert.equal(reply.calls.restart, 1);
+});

@@ -2398,7 +2398,7 @@ test('main.js: new-pane と restart-agent は同じ GitHub 到達確認ゲート
   // 再起動は、同じ確認を要求の残り時間で打ち切る（issue #843）。
   const restart = mainSource.slice(restartStart, closePaneStart);
   assert.equal(restart.split(gateCall('boundedReachabilityCheck')).length - 1, 1);
-  assert.match(restart, /const boundedReachabilityCheck = \(options\) => githubReachabilityCheck\(/);
+  assert.match(restart, /const boundedReachabilityCheck = async \(options\) => \{[\s\S]{0,400}?await githubReachabilityCheck\(\{ \.\.\.options, timeoutMs: /);
 });
 
 // issue #578: 引数にシェル特殊文字を含むと Codex は許可ルールに一致しないと扱い、ランチャーが sandbox 内で呼ばれて 78 で止まる。再開後に同じ 78 を繰り返さないよう案内する。

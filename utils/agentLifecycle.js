@@ -17,8 +17,14 @@ const DEFAULT_ACQUISITION_TIMEOUT_MS = 750;
 // VK Orchestrator の受領確認の時間切れ（180 秒）より十分短くする。さらに、restart-agent の応答を VK Orchestrator が
 // 打ち切る 30 秒、信頼確認の自動応答の窓と作業ペインの起動の猶予（どちらも 30 秒）より短くするため、延ばすときはこれらも確かめる。
 const DEFAULT_SHELL_READY_TIMEOUT_MS = 15_000;
-// prepare の ready が解決する値。起動コマンドを書いてよいのは、シェルが準備コマンドを読んだ OK と FAILED だけ。
+// prepare の ready が解決する値。起動コマンドを書いてよいのは、シェルが入力を読んだと確かめられた OK と FAILED だけ。
 const SHELL_READY = Object.freeze({ OK: 'ok', FAILED: 'failed', TIMEOUT: 'timeout', CANCELLED: 'cancelled' });
+// 起動時の設定が別のシェルへ exec すると、$SHELL 向けの準備コマンドでは合図が来ないため、準備の合図を待つ間に
+// PTY の PID で動いているプログラム名を確かめる。合図がすぐ届く環境ではプロセスを調べないよう、初回も間隔を空ける。
+const SHELL_SWITCH_CHECK_INTERVAL_MS = 2000;
+// 一瞬だけ動くラッパーを切り替え先と取り違えないよう、同じ名前を 2 回続けて確かめる。
+const SHELL_SWITCH_CONFIRM_MS = 500;
+const SWITCHED_SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh']);
 const MARKER_PREFIX = '\x1b]1337;VKAgentLifecycle=';
 const READY_MARKER_PREFIX = '\x1b]1337;VKAgentLifecycleReady=';
 const MOVE_MARKER_PREFIX = '\x1b]1337;VKAgentLifecycleMove=';
@@ -54,6 +60,14 @@ async function listProcessTable() {
     killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
   });
   return parseProcessTable(stdout);
+}
+
+// PID で動いているプログラムの名前（ログインシェルの先頭の "-" やパスを含まない）。
+async function readProcessName(pid) {
+  const { stdout } = await execFileAsync(getPsPath(), ['-o', 'ucomm=', '-p', String(pid)], {
+    encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
+  });
+  return stdout.trim();
 }
 
 function isDescendant(processes, pid, ancestorPid, ancestorLstart) {
@@ -295,6 +309,7 @@ function pathBasename(filePath) {
 function createAgentLifecycleStore(options = {}) {
   const platform = options.platform || process.platform;
   const listProcesses = options.listProcesses || listProcessTable;
+  const getProcessName = options.readProcessName || readProcessName;
   const pollIntervalMs = options.pollIntervalMs ?? 500;
   const fastPollIntervalMs = options.pollIntervalMs ?? 100;
   const now = options.now || Date.now;
@@ -391,9 +406,51 @@ function createAgentLifecycleStore(options = {}) {
   };
   // 準備の合図の待ちを 1 度だけ解決する。
   const settleReady = (entry, result) => {
+    stopShellSwitchCheck(entry);
     const resolve = entry.readyResolve;
     entry.readyResolve = null;
     if (resolve) resolve(result);
+  };
+  const stopShellSwitchCheck = (entry) => {
+    entry.switchCheck = null;
+    if (entry.switchTimer) clearTimer(entry.switchTimer);
+    entry.switchTimer = null;
+  };
+  // 準備の合図を待つ間、PTY の PID が別のシェルに替わっていないかを確かめる。替わっていれば短い合図の行を送り、
+  // 答えが来たら（シェルが入力を読めていれば）onRead を呼ぶ。答えが来なければ、上限の時間切れのままにする。
+  const watchShellSwitch = ({ id, entry, shellPid, shellPath, isCurrent, write, onRead }) => {
+    const resolve = entry.readyResolve;
+    const unread = unreadLines.get(id);
+    if (!resolve || !unread) return;
+    const check = {};
+    entry.switchCheck = check;
+    // 待ちが終わった・準備コマンドより後に入力があった場合は、何も書かない。
+    const isWaiting = () => entry.switchCheck === check && entry.readyResolve === resolve && isCurrent() &&
+      unreadLines.get(id) === unread && !unread.typed;
+    let seen = null;
+    const inspect = async () => {
+      entry.switchTimer = null;
+      let name = null;
+      try { name = await getProcessName(shellPid); } catch (_error) {}
+      if (!isWaiting()) return;
+      const switched = name !== pathBasename(shellPath) && SWITCHED_SHELL_NAMES.has(name) ? name : null;
+      if (!switched || switched !== seen) {
+        seen = switched;
+        entry.switchTimer = setTimer(inspect, switched ? SHELL_SWITCH_CONFIRM_MS : SHELL_SWITCH_CHECK_INTERVAL_MS);
+        return;
+      }
+      const probe = crypto.randomBytes(24).toString('hex');
+      unread.probe = probe;
+      unread.read.then(() => {
+        // 準備コマンドの合図が先に届いた場合は、そちらの結果を使う。
+        if (entry.readyResolve !== resolve) return;
+        log(`shell was switched to ${switched} in pane ${id}; launching without the prompt hook`);
+        onRead();
+      });
+      // 切れた準備コマンドが入力行に残っていると合図の行がつながるため、先に行を消す（Ctrl+U）。
+      try { write(`\x15printf %b ${markerArgument(`VKAgentLifecycleReady=${probe}:ok`)}\r`); } catch (_error) {}
+    };
+    entry.switchTimer = setTimer(inspect, SHELL_SWITCH_CHECK_INTERVAL_MS);
   };
   // 起動直後の終了待ち（waitForEarlyExit）を 1 度だけ解決する。
   const settleExitWaiter = (entry, exited) => {
@@ -585,7 +642,19 @@ function createAgentLifecycleStore(options = {}) {
         ? `type vk_agent_cleanup_${entry.marker} >/dev/null 2>&1 && vk_agent_cleanup_${entry.marker}`
         : null;
       // 呼び出し側が準備コマンドを書いた直後に呼ぶ。合図が届くまで、次の行を書かせない。
-      const markSetupWritten = () => trackUnreadLine(id, readySignals(setupMarker));
+      // write があれば、起動時の設定が別のシェルへ切り替えた場合に備える。
+      const markSetupWritten = () => {
+        trackUnreadLine(id, readySignals(setupMarker));
+        if (!write || !Number.isSafeInteger(shellPid) || shellPid <= 0) return;
+        watchShellSwitch({ id, entry, shellPid, shellPath, isCurrent, write, onRead: () => {
+          // 切り替え先のシェルには hook が無いため、後始末は書かず、準備の設定に失敗した場合と同じ扱いにする。
+          prepared.cleanupCommand = null;
+          settleReady(entry, SHELL_READY.FAILED);
+          if (entry.readyTimer) clearTimer(entry.readyTimer);
+          entry.readyTimer = null;
+          finishAcquisition(id, entry);
+        } });
+      };
       // 移動だけの行と、2 つの待ちを作る。行を書いた直後に markWritten を呼ぶ。
       // result は移動の結果（'ok' / 'failed' / 'cancelled'）、promptReady は移動後に入力を読めるようになったか（'ok' / 'cancelled'）。
       // hooked（準備の hook が設定できた）なら、同じ行で hook を掛け直し、その後のプロンプト表示で promptReady を解決する。
@@ -601,7 +670,10 @@ function createAgentLifecycleStore(options = {}) {
         const markWritten = () => trackUnreadLine(id, ['ok', 'fail'].map((result) => `${MOVE_MARKER_PREFIX}${move.marker}:${result}${MARKER_SUFFIX}`));
         return { line: `${changeDirectoryCommand}${rearm} && ${signal('ok')} || ${signal('fail')}`, result, promptReady, markWritten };
       };
-      return { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten, prepareMove };
+      // 呼び出し側が合図を待つのをやめたら呼ぶ。以後は、この起動のための行を書かない。
+      const stopWaiting = () => { if (entry.marker === setupMarker) stopShellSwitchCheck(entry); };
+      const prepared = { status: 'ready', command, setupCommand, cleanupCommand, ready, markSetupWritten, prepareMove, stopWaiting };
+      return prepared;
     },
     async activate(termId, generation, launchToken) {
       const id = String(termId);
@@ -733,6 +805,7 @@ function createAgentLifecycleStore(options = {}) {
     noteInput(termId, data) {
       const unread = unreadLines.get(String(termId));
       if (!unread || typeof data !== 'string') return;
+      if (containsUserTerminalInput(data)) unread.typed = true;
       const interruptedAt = data.lastIndexOf('\x03');
       if (interruptedAt >= 0) unread.discarded = true;
       const rest = data.slice(interruptedAt + 1);

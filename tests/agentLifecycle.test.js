@@ -172,9 +172,17 @@ test('取得待ちが時間切れで止まったときはペインIDと理由を
 });
 
 test('psはshellを介さない固定引数で必要な列を取得する', () => {
-  assert.deepEqual(PS_ARGS, ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=']);
+  assert.deepEqual(PS_ARGS, ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=,ucomm=']);
   const parsed = parseProcessTable(` 10 1 10 20 Ss ${START}\n 20 10 20 20 T ${START}\n`);
   assert.deepEqual(parsed.get(20), row(20, 10, 20, 20, 'T'));
+});
+
+test('プロセス一覧の最後の ucomm は、空白を含んでも起動時刻と分けて読み、無ければ持たない（#843）', () => {
+  const parsed = parseProcessTable(` 10 1 10 20 Ss ${START}     Web Content\n 20 10 20 20 S+ ${START}\n`);
+  assert.equal(parsed.get(10).lstart, START);
+  assert.equal(parsed.get(10).ucomm, 'Web Content');
+  assert.equal(parsed.get(20).lstart, START);
+  assert.equal('ucomm' in parsed.get(20), false);
 });
 
 test('シェルと異なる前景groupにシェル子孫がいる場合だけrunning', () => {

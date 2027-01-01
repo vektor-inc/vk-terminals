@@ -607,25 +607,37 @@ for (const [shellPath, target] of [['/bin/bash', '/bin/zsh'], ['/bin/zsh', '/bin
 }
 
 // 手で進める時計と、動いているプログラムの名前を差し替えた準備待ち。
+// checkShell の準備では、プロセス一覧のシェルの行と PID 1 つの照会の両方が found を返す。それ以外の準備の一覧は取れない。
 function createSwitchStore({ found, shellPath = '/bin/bash' }) {
   let now = 0;
   let timers = [];
+  let listed = false;
   const written = [];
   const reads = [];
+  const observe = async (kind) => {
+    reads.push(kind);
+    const value = await (typeof found === 'function' ? found(reads.length) : found);
+    return typeof value === 'string' ? { name: value, foreground: true } : value;
+  };
   const store = createAgentLifecycleStore({
-    listProcesses: () => Promise.reject(new Error('ps failed')),
-    readShellProcess: async (pid) => {
-      reads.push(pid);
-      const value = typeof found === 'function' ? found(reads.length) : found;
-      return typeof value === 'string' ? { name: value, foreground: true } : value;
+    listProcesses: async () => {
+      if (!listed) throw new Error('ps failed');
+      const value = await observe('list');
+      const ucomm = value ? { ucomm: value.name } : {};
+      const tpgid = value?.foreground === false ? 20 : 10;
+      return new Map([[10, { pid: 10, ppid: 1, pgid: 10, tpgid, stat: 'Ss', lstart: 'Fri Dec 18 09:00:00 2026', ...ucomm }]]);
     },
+    readShellProcess: () => observe('pid'),
     setTimer: (callback, delay) => { const timer = { callback, at: now + delay }; timers.push(timer); return timer; },
     clearTimer: (timer) => { timers = timers.filter((item) => item !== timer); },
     now: () => now,
   });
   const write = (data) => { written.push(data); store.noteInput('1', data); };
   const token = store.initialize('1', 1);
-  const prepare = (options) => store.prepare('1', 1, token, 10, 'agent', shellPath, options);
+  const prepare = (options) => {
+    listed = Boolean(options.checkShell);
+    return store.prepare('1', 1, token, 10, 'agent', shellPath, options);
+  };
   const advance = async (ms) => {
     for (let elapsed = 0; elapsed < ms; elapsed += 100) {
       now += 100;
@@ -635,7 +647,9 @@ function createSwitchStore({ found, shellPath = '/bin/bash' }) {
       await turn();
     }
   };
-  return { store, prepare, write, written, reads, advance };
+  // タイマーを動かさずに時計だけを進める。
+  const jump = (ms) => { now += ms; };
+  return { store, prepare, write, written, reads, advance, jump };
 }
 
 // 準備コマンドを書いたところまで進めた準備待ち。
@@ -798,6 +812,52 @@ for (const [label, foregroundAfter, status] of [
     await wait.store.close();
   });
 }
+
+for (const [label, late] of [
+  ['期限を過ぎて戻った前景は使わない', (wait, answer) => { wait.jump(1000); answer(); }],
+  ['戻らない照会は残り時間で打ち切る', () => {}],
+]) {
+  test(`前景を待つ照会は、${label}（#843）`, async () => {
+    let answer;
+    const wait = createSwitchStore({ found: (count) => (count === 1 ? { name: 'zsh', foreground: false }
+      : new Promise((resolve) => { answer = () => resolve({ name: 'zsh', foreground: true }); })) });
+    const result = track(wait.prepare({ write: wait.write, checkShell: true }));
+    await turn();
+    await wait.advance(14500);
+    assert.equal(result.value, null);
+    late(wait, answer);
+    await wait.advance(600);
+    assert.equal(result.value?.status, 'not-ready');
+    assert.deepEqual(wait.written, []);
+    await wait.store.close();
+  });
+}
+
+for (const shellPath of ['/bin/zsh', '/bin/bash']) {
+  test(`切り替えの無い再起動・起動し直しは、プロセス一覧 1 回で準備する: ${shellPath}（#843）`, async () => {
+    const wait = createSwitchStore({ found: path.basename(shellPath), shellPath });
+    const prepared = await wait.prepare({ write: wait.write, checkShell: true });
+    assert.equal(prepared.status, 'ready');
+    assert.equal(prepared.shellName, path.basename(shellPath));
+    assert.deepEqual(wait.reads, ['list']);
+    // 同じ一覧が起動前の一覧になる。
+    assert.deepEqual([...wait.store.getEntry('1', 1).baselinePgids], [10]);
+    await wait.store.close();
+  });
+}
+
+test('未読の行を待った後は、プロセス一覧を取り直す（#843）', async () => {
+  const wait = await prepareSwitchCheck({ found: 'bash' });
+  const marker = wait.prepared.setupCommand.match(/VKAgentLifecycleReady=([a-f0-9]+):ok/)[1];
+  const next = track(wait.prepare({ write: wait.write, checkShell: true }));
+  await turn();
+  assert.deepEqual(wait.reads, ['list']);
+  wait.store.filterOutput('1', `\x1b]1337;VKAgentLifecycleReady=${marker}:ok\x07`);
+  await turn();
+  assert.equal(next.value?.status, 'ready');
+  assert.deepEqual(wait.reads, ['list', 'list']);
+  await wait.store.close();
+});
 
 test('合図待ちが取り消されたあとに切り替えが分かっても、前の準備コマンドを未読として待たない（#843）', async () => {
   let actual = 'bash';

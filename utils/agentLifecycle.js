@@ -11,7 +11,8 @@ const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 
 const execFileAsync = promisify(execFile);
-const PS_ARGS = ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart='];
+// ucomm は空白を含みうるため、最後の列に置く。
+const PS_ARGS = ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=,ucomm='];
 const LSTART_TOLERANCE_MS = 2000;
 const DEFAULT_ACQUISITION_TIMEOUT_MS = 750;
 // 準備の合図（ready マーカー）を待つ上限（issue #843）。過ぎたら起動コマンドは書かず、起動していない失敗にする。
@@ -47,8 +48,10 @@ function parseProcessTable(output) {
     if (!line.trim()) continue;
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s*$/);
     if (!match) throw new Error('invalid process table');
-    const [, pid, ppid, pgid, tpgid, stat, lstart] = match;
-    processes.set(Number(pid), { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), tpgid: Number(tpgid), stat, lstart });
+    const [, pid, ppid, pgid, tpgid, stat, rest] = match;
+    // 起動時刻の年より後ろがプログラム名（ucomm）。名前の列が無い出力は、全体を起動時刻とする。
+    const [, lstart, ucomm] = rest.match(/^(.*?\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/) || [null, rest];
+    processes.set(Number(pid), { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), tpgid: Number(tpgid), stat, lstart, ...(ucomm ? { ucomm } : {}) });
   }
   if (processes.size === 0) throw new Error('invalid process table');
   return processes;
@@ -424,6 +427,11 @@ function createAgentLifecycleStore(options = {}) {
     if (platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null;
     try { return await getShellProcess(pid); } catch (_error) { return null; }
   };
+  // promise の結果を ms まで待つ。過ぎたら null。promise は失敗しないものを渡す。
+  const resolveWithin = (promise, ms) => new Promise((resolve) => {
+    const timer = setTimer(() => resolve(null), ms);
+    promise.then((value) => { clearTimer(timer); resolve(value); });
+  });
   // 名前が、準備の対象（shellPath）と違うシェルのものか。
   const isSwitchedShell = (name, shellPath) => Boolean(name) && name !== pathBasename(shellPath) && isShellName(name);
   const stopShellSwitchCheck = (entry) => {
@@ -598,22 +606,37 @@ function createAgentLifecycleStore(options = {}) {
       // 起動直後に終了した AI を同じ世代で起動し直す場合（issue #621）も、追跡を最初からやり直す。
       stop(entry);
       Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, completionReceived: false, startWaiter: null, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
+      // プロセス一覧は直接 await する。非同期の関数を 1 段挟むと、起動の取り消しの完了通知が遅れる。
+      const canReadTable = Number.isSafeInteger(shellPid) && shellPid > 0;
       let shellName = null;
-      if (checkShell) {
+      // 準備コマンドを書く前のプロセス一覧。シェルの名前と、起動前の一覧の両方に使う。undefined は未取得か、古くて取り直すもの。
+      let processes;
+      if (checkShell && platform !== 'win32') {
         const startedAt = now();
-        let found = await findShellProcess(shellPid);
+        const remainingMs = () => readyTimeoutMs - (now() - startedAt);
+        processes = null;
+        if (canReadTable) {
+          try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
+        }
+        const row = processes?.get(shellPid);
+        let found = row?.ucomm ? { name: row.ucomm, foreground: row.pgid === row.tpgid } : null;
         // 別のシェルに切り替わっていれば、そのシェルが端末の前景に来てから書く。
+        let waited = false;
         for (;;) {
           if (!isCurrent() || !canWrite()) return { status: 'cancelled' };
+          // 待った後は、前景かどうかより先に期限を確かめる。
+          if (waited && remainingMs() <= 0) return { status: 'not-ready' };
           if (!isSwitchedShell(found?.name, shellPath)) break;
           dropSwitchedSetup(id, found.name);
           if (found.foreground) break;
-          if (now() - startedAt >= readyTimeoutMs) return { status: 'not-ready' };
-          await new Promise((resolve) => { setTimer(resolve, SHELL_SWITCH_CONFIRM_MS); });
+          waited = true;
+          if (remainingMs() > 0) await new Promise((resolve) => { setTimer(resolve, Math.min(SHELL_SWITCH_CONFIRM_MS, remainingMs())); });
           // 照会に失敗した回は、直前に分かった状態のまま扱う。
-          found = await findShellProcess(shellPid) || found;
+          if (remainingMs() > 0) found = await resolveWithin(findShellProcess(shellPid), remainingMs()) || found;
         }
         shellName = found?.name ?? null;
+        // 待つ間にプロセスが入れ替わりうる。
+        if (waited) processes = undefined;
       }
       // プロンプトフックに未対応のシェルと、別のシェルに切り替わっている場合は、そのまま起動コマンドを送る。
       // 切り替わっている場合は、前の未読の行があっても待たない。
@@ -644,11 +667,15 @@ function createAgentLifecycleStore(options = {}) {
         entry.readyTimer = null;
         if (outcome !== SHELL_READY.OK) return { status: 'not-ready', reason: 'unread' };
         waitedMs = now() - startedAt;
+        // 待つ間にプロセスが入れ替わりうる。
+        processes = undefined;
       }
-      // PID が無効・プロセス一覧を取れないときも、準備の合図は待つ。AI の生死は追跡できないため「不明」になる。
-      let processes = null;
-      if (Number.isSafeInteger(shellPid) && shellPid > 0) {
-        try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
+      // プロセス一覧を取れないときも、準備の合図は待つ。AI の生死は追跡できないため「不明」になる。
+      if (processes === undefined) {
+        processes = null;
+        if (canReadTable) {
+          try { processes = await readProcesses(isCurrent); } catch (_error) { processes = null; }
+        }
       }
       if (!isCurrent()) return { status: 'cancelled' };
       const shell = processes?.get(shellPid);

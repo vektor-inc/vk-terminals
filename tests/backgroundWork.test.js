@@ -408,7 +408,7 @@ test('停止失敗時は準備した設定だけ捨て、旧監視と接続を�
   assert.equal(f.recordHookEvent({ agent_id: 'still-old' }), true);
   const handler = source.slice(source.indexOf('let stagedBackgroundWork;'), source.indexOf("if (req.method === 'POST' && url.pathname === '/api/close-pane')"));
   assert.ok(handler.indexOf('stagedBackgroundWork.commit()') > handler.indexOf("error: 'failed to stop agent'"));
-  assert.match(handler, /if \(!launchHomeInUse\) \{\s*launchResolution.discard\(\);\s*stagedBackgroundWork.discard\(\);/);
+  assert.match(handler, /if \(!launchHomeInUse && !launchAttempted\) \{[\s\S]{0,200}?else launchResolution\.discard\(\);\s*stagedBackgroundWork\.discard\(\);/);
   assert.equal(handler.includes('clearPaneBackgroundWork(request.termId)'), false);
 });
 

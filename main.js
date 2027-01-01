@@ -5507,7 +5507,7 @@ function startHttpApi() {
     const settle = () => {
       if (settled) return false;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       req.removeListener('data', onData);
       req.removeListener('end', onEnd);
       req.removeListener('close', settle);
